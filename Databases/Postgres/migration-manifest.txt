@@ -69,3 +69,4 @@ SamsaraUpdates/MapReservationAge_2026-12-27.sql
 SamsaraUpdates/AddSamsaraCharacterSessionExpiry_2026-12-25.sql
 SamsaraUpdates/AddForaas2Map_2026-12-31.sql
 SamsaraUpdates/AddCharacterSaveOrders_2027-01-01.sql
+SamsaraUpdates/GuildStorageTransfers_2026-11-11.sql
