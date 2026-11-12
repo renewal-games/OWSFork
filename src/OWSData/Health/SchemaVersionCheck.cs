@@ -16,7 +16,7 @@ namespace OWSData.Health
     public static class SchemaVersionCheck
     {
         /// <summary>The last line of migration-manifest.txt. OWSTests fails until this follows a new script.</summary>
-        public const string ExpectedLastScript = "SamsaraUpdates/AddQuestClaimSaveSeq_2026-12-20.sql";
+        public const string ExpectedLastScript = "SamsaraUpdates/GuildStorageTransfers_2026-11-11.sql";
 
         /// <summary>Tables and columns the code reads directly, as (table, column); a null column checks the table only.</summary>
         public static readonly IReadOnlyList<(string Table, string Column)> RequiredObjects = new[]
@@ -42,7 +42,8 @@ namespace OWSData.Health
             ("characterowners", "previousowneruntil"),
             ("partymutationreceipt", (string)null),
             ("partymutationregistration", (string)null),
-            ("partyformcreateintent", (string)null)
+            ("partyformcreateintent", (string)null),
+            ("guildstorage", "guildstorageid")      // GuildStorageTransfers_2026-11-11.sql, read by every guild storage transfer
         };
 
         /// <summary>Indexes the code relies on, such as the target of an ON CONFLICT upsert.</summary>
