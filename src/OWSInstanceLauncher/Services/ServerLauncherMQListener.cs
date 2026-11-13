@@ -69,6 +69,10 @@ namespace OWSInstanceLauncher.Services
         //RabbitMQ callbacks can run during BasicConsume or Abort. Never hold this lock across broker calls.
         private readonly object _readinessLock = new object();
         private IConnection _consumerConnection;
+        //Makes a spin-up's last _disposed check, process start and tracking one step that disposal can't land inside.
+        //Not _startupLock: DoWork holds that across broker calls and HTTP requests. Never await or call the broker under this one.
+        private readonly object _processLifecycleLock = new object();
+        //Set under _startupLock and _processLifecycleLock together, so holding either is enough to read it.
         private bool _disposed;
 
         //Null outside tests, which means Task.Delay.
@@ -439,6 +443,29 @@ namespace OWSInstanceLauncher.Services
                 serverArguments += " " + ExpandCustomFlags(_owsInstanceLauncherOptions.Value.OtherCustomFlags, zoneInstanceID, port);
             }
 
+            bool started;
+            lock (_processLifecycleLock)
+            {
+                //The lookup or claim may have been answered after disposal stopped the tracked servers. Nothing would stop one
+                //started now. The row is left alone: Instance Management removes this launcher's rows when it shuts down.
+                if (_disposed)
+                {
+                    Log.Warning($"HandleServerSpinUpMessage - Not starting Zone Instance {zoneInstanceID}: this launcher is shutting down.");
+                    return;
+                }
+
+                started = TryStartZoneServer(customerGUID, worldServerID, zoneInstanceID, mapName, port, serverArguments);
+            }
+
+            if (!started)
+            {
+                await CleanUpFailedSpinUp(zoneInstanceID, "start failure");
+            }
+        }
+
+        //Call with _processLifecycleLock held. False means the process could not be started.
+        private bool TryStartZoneServer(Guid customerGUID, int worldServerID, int zoneInstanceID, string mapName, int port, string serverArguments)
+        {
             System.Diagnostics.Process proc = new System.Diagnostics.Process
             {
                 StartInfo = new System.Diagnostics.ProcessStartInfo
@@ -462,8 +489,7 @@ namespace OWSInstanceLauncher.Services
                 //For example a wrong PathToDedicatedServer. No process will ever heartbeat for this row, so remove it now.
                 Log.Error(ex, $"HandleServerSpinUpMessage - Could not start {_owsInstanceLauncherOptions.Value.PathToDedicatedServer} for Zone Instance {zoneInstanceID}. Aborting spin up.");
                 proc.Dispose();
-                await CleanUpFailedSpinUp(zoneInstanceID, "start failure");
-                return;
+                return false;
             }
             //proc.WaitForInputIdle();
 
@@ -501,6 +527,7 @@ namespace OWSInstanceLauncher.Services
             }
 
             //Readiness (Status = 2) is now reported by the dedicated server itself via UpdateNumberOfPlayers (see AOWSGameMode::StartPlay).
+            return true;
         }
 
         private async Task<bool> SpinUpMatchesZoneInstanceRow(int worldServerID, int zoneInstanceID, string mapName, int port)
@@ -880,7 +907,12 @@ namespace OWSInstanceLauncher.Services
                     return;
                 }
 
-                _disposed = true;
+                //A spin-up that got the lock first is already tracked, so it is stopped below; any later one is refused.
+                lock (_processLifecycleLock)
+                {
+                    _disposed = true;
+                }
+
                 lock (_readinessLock)
                 {
                     _consumerConnection = null;
