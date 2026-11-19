@@ -39,8 +39,17 @@ namespace OWSData.Repositories.Interfaces
         // callerZoneInstanceId is the MapInstanceID of the zone server issuing the save. When supplied,
         // the write is refused if the character has since been handed to a different instance. Returns
         // false when refused. Null keeps the legacy last-write-wins behaviour.
-        Task<string> UpdateCharacterStats(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken, int? callerZoneInstanceId = null);
-        Task<string> UpdateCharacterQuests(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken, int? callerZoneInstanceId = null);
+        // saveSequence orders the stat, quest and ability saves of one owner token by when their snapshots were taken:
+        // each key keeps the version of the save that last wrote it, and a save with a lower or equal sequence from the
+        // same token leaves that key alone (an equal one is a retry), so a save that reached the database late cannot
+        // put back older values. Keys a save does not carry are kept, as before. The current owner's saves win over a
+        // replaced owner's, whatever the numbers. Null, zero or a negative value, or a null ownerToken, keeps the legacy
+        // last-write-wins behaviour. The sequence must grow with snapshot time across every one of these saves the
+        // token sends, standalone and UpdateCharacterData alike, and a retry must reuse its original number.
+        Task<string> UpdateCharacterStats(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
+            int? callerZoneInstanceId = null, long? saveSequence = null);
+        Task<string> UpdateCharacterQuests(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken,
+            int? callerZoneInstanceId = null, long? saveSequence = null);
         // Whole-bag rewrite. expectedRevision is opt-in: pass the Characters.EconomyRevision the bag
         // was computed from to have a stale snapshot rejected instead of clobbering a shop
         // transaction that committed in the meantime; pass null for legacy last-write-wins.
@@ -65,9 +74,10 @@ namespace OWSData.Repositories.Interfaces
         // and stats still commit (together), and the response reports the refusal with Success = false.
         // saveSeq works as in UpdateCharacterInventory and also skips only the bag: quests and stats still
         // commit, and the response reports "superseded" with Success = true.
+        // saveSequence orders the quests and stats as in UpdateCharacterStats; it does not affect the bag.
         Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
-            int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null);
+            int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null, long? saveSequence = null);
         // A dialogue reward claim: the whole bag, quest rows and one custom data field in one transaction, all or
         // nothing. expectedRevision is required and every bag refusal (revision_required, superseded, stale_revision)
         // refuses the whole claim. operationId makes a retry safe: a committed claim replays its stored result.
@@ -83,7 +93,7 @@ namespace OWSData.Repositories.Interfaces
         Task<UpdateCharacterCurrencyResponse> UpdateCharacterCurrency(Guid customerGUID, string characterName, int gold, Guid? ownerToken, long? expectedRevision = null);
         Task<string> UpdateCharacterClass(Guid customerGUID, string characterName, string className, Guid? ownerToken);
         /// <summary>Upserts the abilities in <paramref name="characterAbilities"/> (a camelCase JSON array).</summary>
-        Task<string> UpdateCharacterAbilities(Guid customerGUID, string characterName, string characterAbilities, Guid? ownerToken);
+        Task<string> UpdateCharacterAbilities(Guid customerGUID, string characterName, string characterAbilities, Guid? ownerToken, long? saveSequence = null);
         // False when nothing was written: the character is unknown, or (Postgres) it has an owner and ownerToken is
         // neither that owner nor the one a running handover replaced. The ownership check is part of the write.
         Task<bool> UpdatePosition(Guid customerGUID, string characterName, string mapName, float X, float Y, float Z, float RX, float RY, float RZ, Guid? ownerToken = null);
