@@ -30,9 +30,9 @@ namespace OWSData.Health
             ("partymutationreceipt", (string)null),
             ("partymutationregistration", (string)null),
             ("partyformcreateintent", (string)null),
-            ("charstats", "savesequence"),          // AddCharacterSaveOrdering_2026-11-19.sql, written by every stats save
-            ("charquests", "savesequence"),         // AddCharacterSaveOrdering_2026-11-19.sql, written by every quest save
-            ("charabilities", "savesequence")       // AddCharacterSaveOrdering_2026-11-19.sql, written by every ability save
+            ("charstats", "savereceivedat"),        // AddCharacterSaveOrdering_2026-11-19.sql, written by every stats save
+            ("charquests", "savereceivedat"),       // AddCharacterSaveOrdering_2026-11-19.sql, written by every quest save
+            ("charabilities", "savereceivedat")     // AddCharacterSaveOrdering_2026-11-19.sql, written by every ability save
         };
 
         /// <summary>Indexes the code relies on, such as the target of an ON CONFLICT upsert.</summary>
