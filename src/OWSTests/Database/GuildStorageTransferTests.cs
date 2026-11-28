@@ -1,15 +1,18 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Dapper;
 using Grpc.Core;
 using GuildServiceApp.Protos;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using OWSCharacterPersistence.Requests.Characters;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Implementations.Postgres;
+using OWSGuild.Service;
 using OWSShared.Grpc;
 using OWSShared.Implementations;
 using OWSShared.Options;
@@ -19,13 +22,15 @@ using static OWSTests.Guild.GuildStorageTestDoubles;
 namespace OWSTests.Database
 {
     /// <summary>
-    /// Code issue #188, end to end: GuildService on the real GuildStorageRepository and the migrated schema. Guild G has
-    /// members A and B; O is in guild H; N is in no guild. Every character has its own bag.
+    /// Code issue #188, end to end: GuildService on the real GuildStorageRepository, UsersRepository and the migrated
+    /// schema. Guild G has members A and B; O is in guild H; N is in no guild. Every character has its own account, a
+    /// live session that selected it, and its own bag, and the service resolves the caller through GetUserSession.
     /// </summary>
     [Collection(OWSTests.Grpc.SessionAuthEnvironmentCollection.Name)]
     public class GuildStorageTransferTests : IClassFixture<PostgresTestDatabases>, IDisposable
     {
         private const string Potion = "Item.Potion";
+        private const string Sword = "Item.Sword";
 
         private readonly PostgresTestDatabases _databases;
         private readonly string _previous = Environment.GetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable);
@@ -48,7 +53,7 @@ namespace OWSTests.Database
             Assert.Equal(StatusCode.InvalidArgument, ex.StatusCode);
 
             // The repository refuses it too, whoever calls it.
-            GuildStorageTransferResult direct = await world.Repository.Transfer(world.Customer, "A", world.G, false,
+            GuildStorageTransferResult direct = await world.Repository.Transfer(world.Caller("A"), world.G, false,
                 new[] { new GuildStorageTransferItem { ItemIDTag = Potion, Quantity = -5, CustomData = "" } });
             Assert.False(direct.Success);
             Assert.Equal("bad_request", direct.ReasonCode);
@@ -75,18 +80,62 @@ namespace OWSTests.Database
             Assert.Equal(7, await world.InBag(outsider, Potion));
         }
 
+        /// <summary>
+        /// Character names are unique per customer case-insensitively but not trimmed, so another account can own "A "
+        /// beside guild member "A". Its session selects "A ". The transfer acts for the CharacterID the session resolved
+        /// (exact name, same user) and never for a trimmed name, so it neither drains A's bag nor fills it.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnotherAccountsCharacterNamedLikeAMemberButForSpaces_CannotUseTheMembersBagOrGuild(bool deposit)
+        {
+            var world = await World.Create(_databases);
+            await world.AddCharacter("A ");
+            await world.Store(Potion, 10);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.PutInBag("A ", Potion, 7, slot: 0);
+
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A ", deposit, Potion, 5));
+
+            Assert.Equal(StatusCode.PermissionDenied, ex.StatusCode);
+            Assert.Equal(10, await world.Stored(Potion));
+            Assert.Equal(7, await world.InBag("A", Potion));
+            Assert.Equal(7, await world.InBag("A ", Potion));
+        }
+
+        /// <summary>The repository checks the character against the user as well, so a caller cannot pair one account's
+        /// user with another account's CharacterID.</summary>
+        [PostgresFact]
+        public async Task CharacterIDOfAnotherUser_IsRefusedByTheRepository_AndNothingMoves()
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            GuildStorageCaller forged = world.Caller("A");
+            forged.UserGUID = world.Caller("B").UserGUID;
+
+            GuildStorageTransferResult result = await world.Repository.Transfer(forged, world.G, true,
+                new[] { new GuildStorageTransferItem { ItemIDTag = Potion, Quantity = 5, CustomData = "" } });
+
+            Assert.False(result.Success);
+            Assert.Equal("not_owner", result.ReasonCode);
+            Assert.Equal(7, await world.InBag("A", Potion));
+            Assert.Equal(0, await world.Stored(Potion));
+            Assert.Null(await world.Repository.GetSnapshotForCharacter(forged));
+        }
+
         [PostgresFact]
         public async Task DepositOfItemsTheCharacterDoesNotHold_IsRejected_AndNothingMoves()
         {
             var world = await World.Create(_databases);
             await world.PutInBag("A", Potion, 3, slot: 0);
 
-            var notOwned = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: true, "Item.Sword", 1));
+            var notOwned = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: true, Sword, 1));
             var tooMany = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: true, Potion, 5));
 
             Assert.Equal(StatusCode.FailedPrecondition, notOwned.StatusCode);
             Assert.Equal(StatusCode.FailedPrecondition, tooMany.StatusCode);
-            Assert.Equal(0, await world.Stored("Item.Sword"));
+            Assert.Equal(0, await world.Stored(Sword));
             Assert.Equal(0, await world.Stored(Potion));
             Assert.Equal(3, await world.InBag("A", Potion));
         }
@@ -109,18 +158,18 @@ namespace OWSTests.Database
         {
             var world = await World.Create(_databases);
             await world.Store(Potion, 10);
-            using var a = Register(world.Customer, "A");
-            using var b = Register(world.Customer, "B");
-            using var o = Register(world.Customer, "O");
-            using var n = Register(world.Customer, "N");
+            using var a = Register(world.Customer, world.Id("A"));
+            using var b = Register(world.Customer, world.Id("B"));
+            using var o = Register(world.Customer, world.Id("O"));
+            using var n = Register(world.Customer, world.Id("N"));
 
             await world.Send("A", deposit: false, Potion, 4, claimedMembers: new[] { "O", "N" });
 
-            Assert.Empty(o.Written);
-            Assert.Empty(n.Written);
+            Assert.Empty(await o.Delivered());
+            Assert.Empty(await n.Delivered());
             foreach (var member in new[] { a, b })
             {
-                GuildToSend update = Assert.Single(member.Written);
+                GuildToSend update = Assert.Single(await member.Delivered());
                 Assert.Equal(6, Assert.Single(update.GuildBank.GuildCurrentStoredItems).GuildItemQuantity);
                 Assert.Equal(new[] { "A", "B" }, update.GuildMembers.Select(m => m.CharName));
             }
@@ -146,27 +195,33 @@ namespace OWSTests.Database
             Assert.True(await world.Revision("A") > revisionBefore);
 
             // Storage is in the database now, so a fresh repository (a restarted service) still sees it.
-            var reloaded = await new GuildStorageRepository(world.Options).GetStoredItems(world.Customer, world.G);
-            Assert.Equal(5, Assert.Single(reloaded).Quantity);
+            GuildStorageSnapshot reloaded = await new GuildStorageRepository(world.Options).GetSnapshotForCharacter(world.Caller("B"));
+            Assert.Equal(world.G, reloaded.GuildGuid);
+            Assert.Equal(5, Assert.Single(reloaded.StoredItems).Quantity);
+            Assert.Equal(1, reloaded.StorageVersion);
 
-            // Another member withdraws it into the lowest free slot of their own bag.
+            // Another member withdraws it into the lowest free slots of their own bag. The largest bag stack storage
+            // took potions from held 4, so no withdrawn slot holds more than 4.
             await world.PutInBag("B", "Item.Herb", 1, slot: 0);
             await world.Send("B", deposit: false, Potion, 5);
 
-            Assert.Equal(new[] { (0, "Item.Herb", 1), (1, Potion, 5) }, await world.Bag("B"));
+            Assert.Equal(new[] { (0, "Item.Herb", 1), (1, Potion, 4), (2, Potion, 1) }, await world.Bag("B"));
             Assert.Equal(0, await world.Stored(Potion));
-            Assert.Empty(await world.Repository.GetStoredItems(world.Customer, world.G));
+            Assert.Empty((await world.Repository.GetSnapshotForCharacter(world.Caller("A"))).StoredItems);
         }
 
         /// <summary>
         /// The zone server still holds the pre-transfer bag and saves it afterwards, by each bag-saving path, revision-less
-        /// and with the revision it last saw. With RequireExpectedRevision on (the only setting OWSGuild opens storage
-        /// under) every such save is refused, so a deposit is not re-minted and a withdrawal is not erased.
+        /// and with the revision it last saw. Every such save is refused whether or not the character persistence API
+        /// itself requires a revision: the transfer marked the character, so a deposit is not re-minted and a withdrawal
+        /// is not erased even when the two services' RequireExpectedRevision settings differ.
         /// </summary>
         [PostgresTheory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task PreTransferBagSnapshot_CannotOverwriteTheTransfer(bool deposit)
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        public async Task PreTransferBagSnapshot_CannotOverwriteTheTransfer(bool deposit, bool persistenceRequiresRevision)
         {
             var world = await World.Create(_databases);
             if (deposit)
@@ -178,9 +233,7 @@ namespace OWSTests.Database
                 await world.Store(Potion, 10);
             }
             long before = await world.Revision("A");
-            var snapshot = (await world.Bag("A"))
-                .Select(s => new UpdateCharacterInventory { InSlotNumber = s.Item1, ItemIDTag = s.Item2, Quantity = s.Item3, CustomData = "" })
-                .ToList();
+            var snapshot = await world.Snapshot("A");
 
             await world.Send("A", deposit, Potion, deposit ? 5 : 4);
             int bagAfter = deposit ? 2 : 4;
@@ -188,13 +241,14 @@ namespace OWSTests.Database
             Assert.Equal(bagAfter, await world.InBag("A", Potion));
             Assert.Equal(storedAfter, await world.Stored(Potion));
 
-            var required = new EconomyOptions { RequireExpectedRevision = true };
+            var persistence = new EconomyOptions { RequireExpectedRevision = persistenceRequiresRevision };
             foreach (long? sentRevision in new long?[] { null, before })
             {
-                UpdateCharacterInventoryResponse inventorySave = await world.InventorySave("A", snapshot, sentRevision, required).Handle();
-                UpdateCharacterDataResponse dataSave = await world.DataSave("A", snapshot, sentRevision, required).Handle();
+                UpdateCharacterInventoryResponse inventorySave = await world.InventorySave("A", snapshot, sentRevision, persistence).Handle();
+                UpdateCharacterDataResponse dataSave = await world.DataSave("A", snapshot, sentRevision, persistence).Handle();
 
                 string expected = sentRevision == null ? "revision_required" : "stale_revision";
+                Assert.False(inventorySave.Success);
                 Assert.Equal(expected, inventorySave.ReasonCode);
                 Assert.Equal(expected, dataSave.ReasonCode);
                 Assert.Equal(bagAfter, await world.InBag("A", Potion));
@@ -204,12 +258,24 @@ namespace OWSTests.Database
             // A zone server that resyncs to the bumped revision saves normally again.
             long current = await world.Revision("A");
             Assert.True(current > before);
-            var resynced = (await world.Bag("A"))
-                .Select(s => new UpdateCharacterInventory { InSlotNumber = s.Item1, ItemIDTag = s.Item2, Quantity = s.Item3, CustomData = "" })
-                .ToList();
-            UpdateCharacterInventoryResponse resyncedSave = await world.InventorySave("A", resynced, current, required).Handle();
+            UpdateCharacterInventoryResponse resyncedSave = await world.InventorySave("A", await world.Snapshot("A"), current, persistence).Handle();
             Assert.True(resyncedSave.Success, resyncedSave.ReasonCode);
             Assert.Equal(bagAfter, await world.InBag("A", Potion));
+        }
+
+        /// <summary>Only a character a transfer touched needs the revision; everyone else keeps saving as before.</summary>
+        [PostgresFact]
+        public async Task CharacterThatNeverUsedStorage_StillSavesWithoutARevision()
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.Send("A", deposit: true, Potion, 5);
+            await world.PutInBag("B", Potion, 3, slot: 0);
+
+            var lenient = new EconomyOptions { RequireExpectedRevision = false };
+            UpdateCharacterInventoryResponse save = await world.InventorySave("B", await world.Snapshot("B"), null, lenient).Handle();
+
+            Assert.True(save.Success, save.ReasonCode);
         }
 
         [PostgresFact]
@@ -220,7 +286,7 @@ namespace OWSTests.Database
             await world.PutInBag("A", "Item.Herb", 1, slot: 0);
             await world.PutInBag("A", "Item.Herb", 1, slot: 1);
             await world.PutInBag("A", "Item.Herb", 1, slot: 2);
-            await world.PutInBag("A", "Item.Sword", 1, slot: 1000); // equipped: not a bag slot, and no room for one
+            await world.PutInBag("A", Sword, 1, slot: 1000); // equipped: not a bag slot, and no room for one
             await world.Store(Potion, 10);
             var bagBefore = await world.Bag("A");
 
@@ -242,8 +308,7 @@ namespace OWSTests.Database
 
             GuildToSend message = StorageMessage(world.Customer, world.G, false, "Item.Elixir", 2);
             message.GuildBank.GuildStorageItems.Add(new GuildStorageItem { GuildItemId = Potion, GuildItemQuantity = 3, GuildItemCustomData = "" });
-            var ex = await Assert.ThrowsAsync<RpcException>(() =>
-                CreateService(world.Repository, "A").SendGuildMsg(message, new CallContext(world.Customer)));
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Service().SendGuildMsg(message, world.Context("A")));
 
             Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
             Assert.Equal(5, await world.Stored("Item.Elixir"));
@@ -251,29 +316,151 @@ namespace OWSTests.Database
             Assert.Equal(new[] { (0, "Item.Herb", 1) }, await world.Bag("A"));
         }
 
+        /// <summary>Two identified items need two slots; with one free the whole withdrawal is refused.</summary>
+        [PostgresFact]
+        public async Task WithdrawOfDistinctItemsNeedingMoreSlotsThanAreFree_MovesNothing()
+        {
+            var world = await World.Create(_databases);
+            await world.SetBagSize("A", 2);
+            await world.PutInBag("A", "Item.Herb", 1, slot: 0);
+            await world.Store(Sword, 1, instanceId: Guid.NewGuid());
+            await world.Store(Sword, 1, instanceId: Guid.NewGuid());
+
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: false, Sword, 2));
+
+            Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
+            Assert.Equal(2, await world.Stored(Sword));
+            Assert.Equal(new[] { (0, "Item.Herb", 1) }, await world.Bag("A"));
+        }
+
         [PostgresFact]
         public async Task DepositNeverTakesEquippedRows()
         {
             var world = await World.Create(_databases);
-            await world.PutInBag("A", "Item.Sword", 1, slot: 1000);
+            await world.PutInBag("A", Sword, 1, slot: 1000);
 
-            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: true, "Item.Sword", 1));
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: true, Sword, 1));
 
             Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
-            Assert.Equal(new[] { (1000, "Item.Sword", 1) }, await world.Bag("A"));
-            Assert.Equal(0, await world.Stored("Item.Sword"));
+            Assert.Equal(new[] { (1000, Sword, 1) }, await world.Bag("A"));
+            Assert.Equal(0, await world.Stored(Sword));
         }
 
-        /// <summary>One customer's characters, guilds and bags in the shared migrated database.</summary>
+        /// <summary>
+        /// Two swords with their own identities go through storage and come out as two one-sword slots with the same
+        /// identities: never one slot holding both, never an identity dropped or held twice.
+        /// </summary>
+        [PostgresFact]
+        public async Task DistinctInstances_RoundTripWithTheirIdentities_EachInItsOwnSlot()
+        {
+            var world = await World.Create(_databases);
+            Guid first = Guid.NewGuid(), second = Guid.NewGuid();
+            await world.PutInBag("A", Sword, 1, slot: 0, instanceId: first);
+            await world.PutInBag("A", Sword, 1, slot: 3, instanceId: second);
+
+            await world.Send("A", deposit: true, Sword, 2);
+            Assert.Empty(await world.Bag("A"));
+            Assert.Equal(new Guid?[] { first, second }.OrderBy(g => g), (await world.StoredInstances(Sword)).OrderBy(g => g));
+
+            await world.Send("B", deposit: false, Sword, 2);
+
+            var bag = await world.BagWithInstances("B");
+            Assert.Equal(new[] { 0, 1 }, bag.Select(s => s.Slot));
+            Assert.All(bag, s => Assert.Equal(1, s.Quantity));
+            Assert.Equal(new Guid?[] { first, second }.OrderBy(g => g), bag.Select(s => s.InstanceId).OrderBy(g => g));
+            Assert.Equal(0, await world.Stored(Sword));
+            Assert.Equal(1, await world.CopiesOf(first));
+            Assert.Equal(1, await world.CopiesOf(second));
+        }
+
+        /// <summary>Part of an identified stack leaves the identity with the bag row; the part split off carries none.</summary>
+        [PostgresFact]
+        public async Task PartOfAnIdentifiedStack_LeavesItsIdentityInTheBag()
+        {
+            var world = await World.Create(_databases);
+            Guid stackId = Guid.NewGuid();
+            await world.PutInBag("A", Potion, 5, slot: 0, instanceId: stackId);
+
+            await world.Send("A", deposit: true, Potion, 2);
+            await world.Send("B", deposit: false, Potion, 2);
+
+            Assert.Equal(new[] { (0, 3, (Guid?)stackId) }, (await world.BagWithInstances("A")).Select(s => (s.Slot, s.Quantity, s.InstanceId)));
+            Assert.Equal(new[] { (0, 2, (Guid?)null) }, (await world.BagWithInstances("B")).Select(s => (s.Slot, s.Quantity, s.InstanceId)));
+            Assert.Equal(1, await world.CopiesOf(stackId));
+        }
+
+        /// <summary>
+        /// A withdrawal never builds a bag slot larger than a bag stack the game made: storage packs to the largest
+        /// SourceStackQuantity it holds for the item, and never past 65535 (the game loads a slot's quantity as uint16).
+        /// </summary>
+        [PostgresFact]
+        public async Task Withdrawal_IsPackedIntoStacksNoLargerThanTheGameMade()
+        {
+            var world = await World.Create(_databases);
+
+            // Potions taken one at a time from a stack of 20: one slot of 3 comes back, not three slots of 1.
+            await world.PutInBag("A", Potion, 20, slot: 0);
+            for (int i = 0; i < 3; i++)
+            {
+                await world.Send("A", deposit: true, Potion, 1);
+            }
+            await world.Send("B", deposit: false, Potion, 3);
+            Assert.Equal(new[] { (0, Potion, 3) }, await world.Bag("B"));
+
+            // Unidentified items that only ever sat one to a slot come back one to a slot.
+            for (int i = 0; i < 3; i++)
+            {
+                await world.Store(Sword, 1);
+            }
+            await world.Send("B", deposit: false, Sword, 3);
+            Assert.Equal(new[] { (0, Potion, 3), (1, Sword, 1), (2, Sword, 1), (3, Sword, 1) }, await world.Bag("B"));
+
+            // A balance beyond one uint16 stack is split at 65535.
+            await world.Store("Item.Arrow", 40000, sourceStackQuantity: 65535);
+            await world.Store("Item.Arrow", 40000, sourceStackQuantity: 65535);
+            await world.Send("A", deposit: false, "Item.Arrow", 80000);
+            Assert.Equal(new[] { (0, Potion, 17), (1, "Item.Arrow", 65535), (2, "Item.Arrow", 14465) }, await world.Bag("A"));
+        }
+
+        /// <summary>
+        /// RegisterGuild on the migrated schema, through the real repositories. The legacy settings read calls routines
+        /// Postgres does not define and fails; the member still receives its guild, members and the storage an earlier
+        /// transfer left, and no error text.
+        /// </summary>
+        [PostgresFact]
+        public async Task RegisterGuild_DeliversThePersistedStorageToARealMember()
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.Send("A", deposit: true, Potion, 5);
+
+            GuildToSend initial = await world.RegisterAndReadFirst("B");
+            GuildToSend outsider = await world.RegisterAndReadFirst("O");
+
+            Assert.Equal(GuildAction.MessageTypeInitial, initial.GuildAction);
+            Assert.Equal(world.G.ToString("N"), initial.GuildInfo.GuildGuid);
+            Assert.Equal(new[] { "A", "B" }, initial.GuildMembers.Select(m => m.CharName));
+            GuildStorageItem stored = Assert.Single(initial.GuildBank.GuildCurrentStoredItems);
+            Assert.Equal((Potion, 5), (stored.GuildItemId, stored.GuildItemQuantity));
+            Assert.Equal(1, initial.GuildBank.GuildStorageVersion);
+            Assert.Equal("", initial.GuildError);
+
+            // O's own guild, which holds nothing; never G's storage.
+            Assert.Equal(world.H.ToString("N"), outsider.GuildInfo.GuildGuid);
+            Assert.Empty(outsider.GuildBank.GuildCurrentStoredItems);
+        }
+
+        /// <summary>One customer's accounts, characters, guilds and bags in the shared migrated database.</summary>
         private sealed class World
         {
             private readonly string _connectionString;
-            private readonly Dictionary<string, int> _inventoryIds = new();
+            private readonly Dictionary<string, (int CharacterID, Guid UserGUID, Guid SessionGUID, int CharInventoryID)> _characters = new();
+            private int _classId;
 
             private World(string connectionString)
             {
                 _connectionString = connectionString;
-                Options = Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBConnectionString = connectionString });
+                Options = Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = connectionString });
                 Repository = new GuildStorageRepository(Options);
             }
 
@@ -290,17 +477,13 @@ namespace OWSTests.Database
                 await using var connection = new NpgsqlConnection(world._connectionString);
                 var args = new { world.Customer, world.G, world.H, Suffix = world.Customer.ToString("N") };
 
-                int classId = await connection.QuerySingleAsync<int>(@"
+                world._classId = await connection.QuerySingleAsync<int>(@"
                     INSERT INTO Class (CustomerGUID, ClassName, StartingMapName, X, Y, Z)
                     VALUES (@Customer, 'GuildStorageClass', 'TestMap', 0, 0, 0) RETURNING ClassID", args);
-                await connection.ExecuteAsync(@"
-                    INSERT INTO Characters (CustomerGUID, CharName, ClassID, X, Y, Z)
-                    VALUES (@Customer, 'A', @ClassID, 0, 0, 0), (@Customer, 'B', @ClassID, 0, 0, 0),
-                           (@Customer, 'O', @ClassID, 0, 0, 0), (@Customer, 'N', @ClassID, 0, 0, 0)",
-                    new { world.Customer, ClassID = classId });
-                await connection.ExecuteAsync(@"
-                    INSERT INTO CharInventory (CustomerGUID, CharacterID, InventoryName, InventorySize)
-                    SELECT CustomerGUID, CharacterID, 'Bag', 16 FROM Characters WHERE CustomerGUID = @Customer", args);
+                foreach (string name in new[] { "A", "B", "O", "N" })
+                {
+                    await world.AddCharacter(name);
+                }
 
                 world.GuildIdG = await connection.QuerySingleAsync<int>(@"
                     INSERT INTO Guild (CustomerGUID, GuildGuid, GuildName, GuildDate)
@@ -311,41 +494,90 @@ namespace OWSTests.Database
                 await connection.ExecuteAsync(@"
                     INSERT INTO GuildMember (CustomerGUID, GuildID, CharacterID, GuildRank, GuildJoinedDate)
                     SELECT CustomerGUID, CASE WHEN CharName = 'O' THEN @H ELSE @G END, CharacterID, 1, NOW()
-                    FROM Characters WHERE CustomerGUID = @Customer AND CharName <> 'N'",
+                    FROM Characters WHERE CustomerGUID = @Customer AND CharName IN ('A', 'B', 'O')",
                     new { world.Customer, G = world.GuildIdG, H = guildIdH });
-
-                foreach (var row in await connection.QueryAsync<(string CharName, int CharInventoryID)>(@"
-                    SELECT C.CharName, CI.CharInventoryID FROM Characters C
-                    INNER JOIN CharInventory CI ON CI.CustomerGUID = C.CustomerGUID AND CI.CharacterID = C.CharacterID
-                    WHERE C.CustomerGUID = @Customer", args))
-                {
-                    world._inventoryIds[row.CharName] = row.CharInventoryID;
-                }
 
                 return world;
             }
 
-            public Task Send(string sessionCharacter, bool deposit, string itemId, int quantity, string[] claimedMembers = null) =>
-                CreateService(Repository, sessionCharacter).SendGuildMsg(
-                    StorageMessage(Customer, G, deposit, itemId, quantity, claimedMembers ?? Array.Empty<string>()),
-                    new CallContext(Customer));
-
-            public async Task Store(string itemId, int quantity)
+            /// <summary>A character on an account of its own, with a 16-slot bag and a live session that selected it.</summary>
+            public async Task AddCharacter(string name)
             {
                 await using var connection = new NpgsqlConnection(_connectionString);
-                await connection.ExecuteAsync(@"
-                    INSERT INTO GuildStorage (CustomerGUID, GuildID, ItemIDTag, Quantity, CustomData)
-                    VALUES (@Customer, @GuildID, @ItemIDTag, @Quantity, '')",
-                    new { Customer, GuildID = GuildIdG, ItemIDTag = itemId, Quantity = quantity });
+                Guid userGUID = Guid.NewGuid();
+                await connection.ExecuteAsync(@"INSERT INTO Users
+                    (UserGUID, CustomerGUID, FirstName, LastName, Email, PasswordHash, Role)
+                    VALUES (@UserGUID, @Customer, 'Test', 'Owner', @Email, 'x', 'Player')",
+                    new { UserGUID = userGUID, Customer, Email = $"{userGUID:N}@example.com" });
+                int characterID = await connection.QuerySingleAsync<int>(@"
+                    INSERT INTO Characters (CustomerGUID, UserGUID, CharName, ClassID, X, Y, Z)
+                    VALUES (@Customer, @UserGUID, @Name, @ClassID, 0, 0, 0) RETURNING CharacterID",
+                    new { Customer, UserGUID = userGUID, Name = name, ClassID = _classId });
+                int inventoryID = await connection.QuerySingleAsync<int>(@"
+                    INSERT INTO CharInventory (CustomerGUID, CharacterID, InventoryName, InventorySize)
+                    VALUES (@Customer, @CharacterID, 'Bag', 16) RETURNING CharInventoryID",
+                    new { Customer, CharacterID = characterID });
+                Guid sessionGUID = await connection.QuerySingleAsync<Guid>(@"
+                    INSERT INTO UserSessions (CustomerGUID, UserGUID, LoginDate, SelectedCharacterName)
+                    VALUES (@Customer, @UserGUID, LOCALTIMESTAMP, @Name) RETURNING UserSessionGUID",
+                    new { Customer, UserGUID = userGUID, Name = name });
+                _characters[name] = (characterID, userGUID, sessionGUID, inventoryID);
             }
 
-            public async Task PutInBag(string character, string itemId, int quantity, int slot)
+            public int Id(string character) => _characters[character].CharacterID;
+
+            public GuildStorageCaller Caller(string character) => new GuildStorageCaller
+            {
+                CustomerGUID = Customer,
+                UserGUID = _characters[character].UserGUID,
+                CharacterID = _characters[character].CharacterID
+            };
+
+            public CallContext Context(string character, CancellationToken cancellationToken = default) =>
+                new CallContext(Customer, _characters[character].SessionGUID, cancellationToken);
+
+            /// <summary>GuildService as OWSGuild builds it on Postgres: sessions resolved by the real GetUserSession.</summary>
+            public GuildService Service() =>
+                CreateService(Repository, new UsersRepository(Options, NullLogger<UsersRepository>.Instance),
+                    characters: new CharactersRepository(Options));
+
+            public Task Send(string sessionCharacter, bool deposit, string itemId, int quantity, string[] claimedMembers = null) =>
+                Service().SendGuildMsg(
+                    StorageMessage(Customer, G, deposit, itemId, quantity, claimedMembers ?? Array.Empty<string>()),
+                    Context(sessionCharacter));
+
+            /// <summary>Opens a RegisterGuild stream as <paramref name="character"/>, reads its first message, and closes it.</summary>
+            public async Task<GuildToSend> RegisterAndReadFirst(string character)
+            {
+                using var cancel = new CancellationTokenSource();
+                var stream = new RecordingStream();
+                Task registration = Service().RegisterGuild(
+                    new GuildRegister { CustomerGuid = Customer.ToString(), UserId = character, UserName = character },
+                    stream, Context(character, cancel.Token));
+                List<GuildToSend> written = await stream.WaitFor(1);
+                cancel.Cancel();
+                await registration.WaitAsync(TimeSpan.FromSeconds(30));
+                return Assert.Single(written);
+            }
+
+            public async Task Store(string itemId, int quantity, int? sourceStackQuantity = null, Guid? instanceId = null)
             {
                 await using var connection = new NpgsqlConnection(_connectionString);
                 await connection.ExecuteAsync(@"
-                    INSERT INTO CharInventoryItems (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData)
-                    VALUES (@Customer, @CharInventoryID, @ItemIDTag, @Quantity, @Slot, '')",
-                    new { Customer, CharInventoryID = _inventoryIds[character], ItemIDTag = itemId, Quantity = quantity, Slot = slot });
+                    INSERT INTO GuildStorage (CustomerGUID, GuildID, ItemIDTag, Quantity, CustomData, InstanceId, SourceStackQuantity)
+                    VALUES (@Customer, @GuildID, @ItemIDTag, @Quantity, '', @InstanceId, @SourceStackQuantity)",
+                    new { Customer, GuildID = GuildIdG, ItemIDTag = itemId, Quantity = quantity, InstanceId = instanceId,
+                        SourceStackQuantity = sourceStackQuantity ?? quantity });
+            }
+
+            public async Task PutInBag(string character, string itemId, int quantity, int slot, Guid? instanceId = null)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                await connection.ExecuteAsync(@"
+                    INSERT INTO CharInventoryItems (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
+                    VALUES (@Customer, @CharInventoryID, @ItemIDTag, @Quantity, @Slot, '', @InstanceId)",
+                    new { Customer, CharInventoryID = _characters[character].CharInventoryID, ItemIDTag = itemId, Quantity = quantity,
+                        Slot = slot, InstanceId = instanceId });
             }
 
             public async Task<int> Stored(string itemId)
@@ -357,6 +589,25 @@ namespace OWSTests.Database
                     new { Customer, GuildID = GuildIdG, ItemIDTag = itemId });
             }
 
+            public async Task<List<Guid?>> StoredInstances(string itemId)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                return (await connection.QueryAsync<Guid?>(@"
+                    SELECT InstanceId FROM GuildStorage
+                    WHERE CustomerGUID = @Customer AND GuildID = @GuildID AND ItemIDTag = @ItemIDTag",
+                    new { Customer, GuildID = GuildIdG, ItemIDTag = itemId })).ToList();
+            }
+
+            /// <summary>How many rows, in any bag or guild storage of this customer, carry this identity.</summary>
+            public async Task<int> CopiesOf(Guid instanceId)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                return await connection.ExecuteScalarAsync<int>(@"
+                    SELECT (SELECT COUNT(*) FROM CharInventoryItems WHERE CustomerGUID = @Customer AND InstanceId = @InstanceId)
+                         + (SELECT COUNT(*) FROM GuildStorage WHERE CustomerGUID = @Customer AND InstanceId = @InstanceId)",
+                    new { Customer, InstanceId = instanceId });
+            }
+
             public async Task<int> InBag(string character, string itemId) =>
                 (await Bag(character)).Where(s => s.Item2 == itemId).Sum(s => s.Item3);
 
@@ -366,20 +617,33 @@ namespace OWSTests.Database
                 return (await connection.QueryAsync<(int, string, int)>(@"
                     SELECT InSlotNumber, ItemIDTag, Quantity FROM CharInventoryItems
                     WHERE CustomerGUID = @Customer AND CharInventoryID = @CharInventoryID ORDER BY InSlotNumber",
-                    new { Customer, CharInventoryID = _inventoryIds[character] })).ToArray();
+                    new { Customer, CharInventoryID = _characters[character].CharInventoryID })).ToArray();
             }
+
+            public async Task<List<(int Slot, int Quantity, Guid? InstanceId)>> BagWithInstances(string character)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                return (await connection.QueryAsync<(int Slot, int Quantity, Guid? InstanceId)>(@"
+                    SELECT InSlotNumber, Quantity, InstanceId FROM CharInventoryItems
+                    WHERE CustomerGUID = @Customer AND CharInventoryID = @CharInventoryID ORDER BY InSlotNumber",
+                    new { Customer, CharInventoryID = _characters[character].CharInventoryID })).ToList();
+            }
+
+            /// <summary>The bag as the zone server would save it.</summary>
+            public async Task<List<UpdateCharacterInventory>> Snapshot(string character) =>
+                (await Bag(character))
+                    .Select(s => new UpdateCharacterInventory { InSlotNumber = s.Item1, ItemIDTag = s.Item2, Quantity = s.Item3, CustomData = "" })
+                    .ToList();
 
             public async Task SetBagSize(string character, int size)
             {
                 await using var connection = new NpgsqlConnection(_connectionString);
                 await connection.ExecuteAsync(
                     "UPDATE CharInventory SET InventorySize = @Size WHERE CustomerGUID = @Customer AND CharInventoryID = @CharInventoryID",
-                    new { Customer, CharInventoryID = _inventoryIds[character], Size = size });
+                    new { Customer, CharInventoryID = _characters[character].CharInventoryID, Size = size });
             }
 
-            private CharactersRepository Characters() =>
-                new CharactersRepository(Microsoft.Extensions.Options.Options.Create(
-                    new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _connectionString }));
+            private CharactersRepository Characters() => new CharactersRepository(Options);
 
             /// <summary>The zone server's api/Characters/UpdateCharacterInventory save.</summary>
             public UpdateCharacterInventoryRequest InventorySave(string character, List<UpdateCharacterInventory> bag, long? expectedRevision,
@@ -410,8 +674,8 @@ namespace OWSTests.Database
             {
                 await using var connection = new NpgsqlConnection(_connectionString);
                 return await connection.ExecuteScalarAsync<long>(
-                    "SELECT EconomyRevision FROM Characters WHERE CustomerGUID = @Customer AND CharName = @CharName",
-                    new { Customer, CharName = character });
+                    "SELECT EconomyRevision FROM Characters WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID",
+                    new { Customer, CharacterID = _characters[character].CharacterID });
             }
         }
     }

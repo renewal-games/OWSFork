@@ -72,6 +72,9 @@ message GuildStorage
 {
 	repeated GuildStorageItem guild_storage_items = 1;
 	repeated GuildStorageItem guild_current_stored_items = 2;
+	// Guild.StorageVersion of guild_current_stored_items: one more with every transfer. A stream never receives a
+	// snapshot older than one it already sent; a client that reorders messages keeps the largest.
+	int64 guild_storage_version = 3;
 }
 
 //Client Messages:

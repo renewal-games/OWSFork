@@ -10,15 +10,18 @@ namespace OWSData.Repositories.Interfaces
     /// </summary>
     public interface IGuildStorageRepository
     {
-        /// <summary>The storage of the guild with this GUID; empty when it holds nothing or does not exist.</summary>
-        Task<List<GuildStorageEntry>> GetStoredItems(Guid customerGUID, Guid guildGuid);
+        /// <summary>
+        /// The storage and members of <paramref name="caller"/>'s guild; null when the character is not the caller's user's
+        /// or is in no guild.
+        /// </summary>
+        Task<GuildStorageSnapshot> GetSnapshotForCharacter(GuildStorageCaller caller);
 
         /// <summary>
-        /// Moves <paramref name="items"/> between <paramref name="characterName"/>'s bag and guild storage in one
-        /// transaction: a deposit debits the bag and credits storage, a withdrawal the reverse. The character must be a
-        /// member of the guild <paramref name="guildGuid"/>. All or nothing: any refusal writes nothing.
+        /// Moves <paramref name="items"/> between <paramref name="caller"/>'s bag and guild storage in one transaction: a
+        /// deposit debits the bag and credits storage, a withdrawal the reverse. The character must belong to the caller's
+        /// user and be a member of the guild <paramref name="guildGuid"/>. All or nothing: any refusal writes nothing.
         /// </summary>
-        Task<GuildStorageTransferResult> Transfer(Guid customerGUID, string characterName, Guid guildGuid, bool deposit,
+        Task<GuildStorageTransferResult> Transfer(GuildStorageCaller caller, Guid guildGuid, bool deposit,
             IReadOnlyList<GuildStorageTransferItem> items);
     }
 }

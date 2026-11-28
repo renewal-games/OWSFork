@@ -16,17 +16,20 @@ namespace OWSData.Repositories.Implementations.Postgres
 {
     /// <summary>
     /// Guild storage as a transfer the server owns (code issue #188). The caller names only what to move; the
-    /// membership, the bag it comes from or goes to, and the stored balance are all read and changed here, under the
-    /// same locks, in one transaction.
+    /// character, its membership, the bag it comes from or goes to, and the stored balance are all read and changed
+    /// here, under the same locks, in one transaction.
     /// </summary>
     public class GuildStorageRepository : IGuildStorageRepository
     {
+        // The game caps a bag stack at the item's MaxStacks, which is a uint16.
+        private const int MaxBagStack = ushort.MaxValue;
+
         // Same row the inventory saves and shop transactions lock (UpdateCharacterInventory, PlayerShopsRepository), so a
-        // transfer serializes with every other write to this bag. Names are unique per customer case-insensitively
-        // (UniqueCharacterNames), and the session check compares them that way too.
+        // transfer serializes with every other write to this bag. The character is the session's own: its ID, and the
+        // user the session belongs to. Never a name, which can differ from another account's only in case or spaces.
         private const string LockCharacter = @"SELECT CharacterID
                 FROM Characters
-                WHERE CustomerGUID = @CustomerGUID AND LOWER(CharName) = LOWER(@CharName)
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND UserGUID = @UserGUID
                 FOR UPDATE";
 
         // The guild row lock serializes storage writes from different members; the membership row is held shared so a
@@ -37,6 +40,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                 WHERE GM.CustomerGUID = @CustomerGUID AND GM.CharacterID = @CharacterID AND G.GuildGuid = @GuildGuid
                 FOR UPDATE OF G FOR SHARE OF GM";
 
+        // The caller's own guild for a snapshot. FOR SHARE waits for a transfer holding the guild row, so the storage,
+        // version and members read after it all belong to one committed state.
+        private const string ShareOwnGuild = @"SELECT G.GuildID, G.GuildGuid, G.StorageVersion
+                FROM Characters C
+                INNER JOIN GuildMember GM ON GM.CustomerGUID = C.CustomerGUID AND GM.CharacterID = C.CharacterID
+                INNER JOIN Guild G ON G.CustomerGUID = GM.CustomerGUID AND G.GuildID = GM.GuildID
+                WHERE C.CustomerGUID = @CustomerGUID AND C.CharacterID = @CharacterID AND C.UserGUID = @UserGUID
+                FOR SHARE OF G";
+
         // CharInventory.InventorySize is the backend's record of the bag's capacity. Slots 0..InventorySize-1 are the
         // bag; rows outside it (the game persists equipped items at slot 1000 and up) are never taken or filled here.
         private const string GetInventory = @"SELECT CharInventoryID, InventorySize
@@ -45,7 +57,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 ORDER BY CharInventoryID
                 LIMIT 1";
 
-        private const string GetBagStacks = @"SELECT InSlotNumber, Quantity
+        private const string GetBagStacks = @"SELECT InSlotNumber, Quantity, InstanceId
                 FROM CharInventoryItems
                 WHERE CustomerGUID = @CustomerGUID AND CharInventoryID = @CharInventoryID
                   AND InSlotNumber >= 0 AND InSlotNumber < @InventorySize
@@ -59,40 +71,42 @@ namespace OWSData.Repositories.Implementations.Postgres
                 SET Quantity = Quantity - @Take
                 WHERE CustomerGUID = @CustomerGUID AND CharInventoryID = @CharInventoryID AND InSlotNumber = @InSlotNumber";
 
-        // Lowest empty bag slot; no row when the bag is full.
-        private const string FirstFreeSlot = @"SELECT s
+        // The lowest empty bag slots, at most @Needed of them.
+        private const string FreeSlots = @"SELECT s
                 FROM generate_series(0, @InventorySize - 1) AS s
                 WHERE NOT EXISTS (SELECT 1 FROM CharInventoryItems
                         WHERE CustomerGUID = @CustomerGUID AND CharInventoryID = @CharInventoryID AND InSlotNumber = s)
                 ORDER BY s
-                LIMIT 1";
+                LIMIT @Needed";
 
-        private const string GetStoredStack = @"SELECT GuildStorageID, Quantity
+        private const string GetStoredRows = @"SELECT GuildStorageID, Quantity, InstanceId, SourceStackQuantity
                 FROM GuildStorage
                 WHERE CustomerGUID = @CustomerGUID AND GuildID = @GuildID AND ItemIDTag = @ItemIDTag
-                  AND md5(CustomData) = md5(@CustomData) AND CustomData = @CustomData";
+                  AND md5(CustomData) = md5(@CustomData) AND CustomData = @CustomData
+                ORDER BY GuildStorageID";
 
-        private const string InsertStoredStack = @"INSERT INTO GuildStorage (CustomerGUID, GuildID, ItemIDTag, Quantity, CustomData)
-                VALUES (@CustomerGUID, @GuildID, @ItemIDTag, @Quantity, @CustomData)";
+        private const string InsertStoredRow = @"INSERT INTO GuildStorage
+                (CustomerGUID, GuildID, ItemIDTag, Quantity, CustomData, InstanceId, SourceStackQuantity)
+                VALUES (@CustomerGUID, @GuildID, @ItemIDTag, @Quantity, @CustomData, @InstanceId, @SourceStackQuantity)";
 
         private const string SetStoredQuantity = @"UPDATE GuildStorage SET Quantity = @Quantity
                 WHERE CustomerGUID = @CustomerGUID AND GuildStorageID = @GuildStorageID";
 
-        private const string DeleteStoredStack = @"DELETE FROM GuildStorage
+        private const string DeleteStoredRow = @"DELETE FROM GuildStorage
                 WHERE CustomerGUID = @CustomerGUID AND GuildStorageID = @GuildStorageID";
 
-        private const string GetStorageByGuildID = @"SELECT ItemIDTag, Quantity, CustomData
+        private const string BumpStorageVersion = @"UPDATE Guild SET StorageVersion = StorageVersion + 1
+                WHERE CustomerGUID = @CustomerGUID AND GuildID = @GuildID
+                RETURNING StorageVersion";
+
+        // A deposit keeps each stack's total within int range, so the sum fits.
+        private const string GetStorageByGuildID = @"SELECT ItemIDTag, CustomData, SUM(Quantity)::INT AS Quantity
                 FROM GuildStorage
                 WHERE CustomerGUID = @CustomerGUID AND GuildID = @GuildID
+                GROUP BY ItemIDTag, CustomData
                 ORDER BY ItemIDTag, CustomData";
 
-        private const string GetStorageByGuildGuid = @"SELECT S.ItemIDTag, S.Quantity, S.CustomData
-                FROM GuildStorage S
-                INNER JOIN Guild G ON G.CustomerGUID = S.CustomerGUID AND G.GuildID = S.GuildID
-                WHERE G.CustomerGUID = @CustomerGUID AND G.GuildGuid = @GuildGuid
-                ORDER BY S.ItemIDTag, S.CustomData";
-
-        private const string GetMembers = @"SELECT C.CharName, GM.GuildRank
+        private const string GetMembers = @"SELECT C.CharacterID, C.CharName, GM.GuildRank
                 FROM GuildMember GM
                 INNER JOIN Characters C ON C.CustomerGUID = GM.CustomerGUID AND C.CharacterID = GM.CharacterID
                 WHERE GM.CustomerGUID = @CustomerGUID AND GM.GuildID = @GuildID
@@ -118,42 +132,70 @@ namespace OWSData.Repositories.Implementations.Postgres
         {
             public int InSlotNumber { get; set; }
             public int Quantity { get; set; }
+            public Guid? InstanceId { get; set; }
         }
 
         private sealed class StoredRow
         {
             public long GuildStorageID { get; set; }
             public int Quantity { get; set; }
+            public Guid? InstanceId { get; set; }
+            public int SourceStackQuantity { get; set; }
         }
 
-        public async Task<List<GuildStorageEntry>> GetStoredItems(Guid customerGUID, Guid guildGuid)
+        private sealed class GuildRow
         {
-            await using DbConnection conn = CreateConnection();
-            return (await conn.QueryAsync<GuildStorageEntry>(GetStorageByGuildGuid,
-                new { CustomerGUID = customerGUID, GuildGuid = guildGuid }, commandType: CommandType.Text)).ToList();
+            public int GuildID { get; set; }
+            public Guid GuildGuid { get; set; }
+            public long StorageVersion { get; set; }
         }
 
-        public async Task<GuildStorageTransferResult> Transfer(Guid customerGUID, string characterName, Guid guildGuid, bool deposit,
+        public async Task<GuildStorageSnapshot> GetSnapshotForCharacter(GuildStorageCaller caller)
+        {
+            if (caller == null || caller.CharacterID <= 0 || caller.UserGUID == Guid.Empty)
+            {
+                return null;
+            }
+
+            await using DbConnection conn = CreateConnection();
+            await conn.OpenAsync();
+            await using DbTransaction tx = await conn.BeginTransactionAsync();
+            GuildRow guild = await conn.QuerySingleOrDefaultAsync<GuildRow>(ShareOwnGuild,
+                new { caller.CustomerGUID, caller.CharacterID, caller.UserGUID },
+                transaction: tx, commandType: CommandType.Text);
+            if (guild == null)
+            {
+                await tx.RollbackAsync();
+                return null;
+            }
+
+            GuildStorageSnapshot snapshot = await ReadSnapshot(conn, tx, caller.CustomerGUID, guild.GuildID, guild.GuildGuid, guild.StorageVersion);
+            await tx.CommitAsync();
+            return snapshot;
+        }
+
+        public async Task<GuildStorageTransferResult> Transfer(GuildStorageCaller caller, Guid guildGuid, bool deposit,
             IReadOnlyList<GuildStorageTransferItem> items)
         {
             List<GuildStorageTransferItem> stacks = Normalize(items);
-            if (stacks == null || string.IsNullOrWhiteSpace(characterName))
+            if (stacks == null || caller == null || caller.CharacterID <= 0 || caller.UserGUID == Guid.Empty)
             {
                 return Fail("bad_request");
             }
 
+            Guid customerGUID = caller.CustomerGUID;
             await using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
             await using DbTransaction tx = await conn.BeginTransactionAsync();
             try
             {
                 int? characterID = await conn.QuerySingleOrDefaultAsync<int?>(LockCharacter,
-                    new { CustomerGUID = customerGUID, CharName = characterName.Trim() },
+                    new { CustomerGUID = customerGUID, caller.CharacterID, caller.UserGUID },
                     transaction: tx, commandType: CommandType.Text);
                 if (characterID == null)
                 {
                     await tx.RollbackAsync();
-                    return Fail("not_member");
+                    return Fail("not_owner");
                 }
 
                 int? guildID = await conn.QuerySingleOrDefaultAsync<int?>(LockMembership,
@@ -187,21 +229,24 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 // The bag changed outside the zone server's save, so a zone server on the revision protocol must see its
-                // snapshot as stale rather than write the pre-transfer bag back over this.
+                // snapshot as stale rather than write the pre-transfer bag back over this. BagSaveNeedsRevision makes the
+                // bag-save paths refuse a revision-less save for this character too, whatever the character persistence
+                // API's RequireExpectedRevision says: the zone server may still hold the pre-transfer bag.
+                var characterArgs = new { CustomerGUID = customerGUID, CharacterID = characterID.Value };
                 long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevision,
-                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value },
+                    characterArgs, transaction: tx, commandType: CommandType.Text);
+                await conn.ExecuteAsync(PlayerShopQueries.SetBagSaveNeedsRevision,
+                    characterArgs, transaction: tx, commandType: CommandType.Text);
+
+                long storageVersion = await conn.ExecuteScalarAsync<long>(BumpStorageVersion,
+                    new { CustomerGUID = customerGUID, GuildID = guildID.Value },
                     transaction: tx, commandType: CommandType.Text);
 
                 var result = new GuildStorageTransferResult
                 {
                     Success = true,
                     NewEconomyRevision = newRevision,
-                    StoredItems = (await conn.QueryAsync<GuildStorageEntry>(GetStorageByGuildID,
-                        new { CustomerGUID = customerGUID, GuildID = guildID.Value },
-                        transaction: tx, commandType: CommandType.Text)).ToList(),
-                    Members = (await conn.QueryAsync<GuildStorageMember>(GetMembers,
-                        new { CustomerGUID = customerGUID, GuildID = guildID.Value },
-                        transaction: tx, commandType: CommandType.Text)).ToList()
+                    Snapshot = await ReadSnapshot(conn, tx, customerGUID, guildID.Value, guildGuid, storageVersion)
                 };
 
                 await tx.CommitAsync();
@@ -214,7 +259,24 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
+        private static async Task<GuildStorageSnapshot> ReadSnapshot(DbConnection conn, DbTransaction tx, Guid customerGUID,
+            int guildID, Guid guildGuid, long storageVersion)
+        {
+            var args = new { CustomerGUID = customerGUID, GuildID = guildID };
+            return new GuildStorageSnapshot
+            {
+                GuildGuid = guildGuid,
+                StorageVersion = storageVersion,
+                StoredItems = (await conn.QueryAsync<GuildStorageEntry>(GetStorageByGuildID, args,
+                    transaction: tx, commandType: CommandType.Text)).ToList(),
+                Members = (await conn.QueryAsync<GuildStorageMember>(GetMembers, args,
+                    transaction: tx, commandType: CommandType.Text)).ToList()
+            };
+        }
+
         // Bag -> storage. Takes from the matching bag stacks in slot order; refuses if the bag holds less than asked.
+        // Each bag stack taken becomes its own stored row: a whole stack keeps its InstanceId, a part split off one gets
+        // none (the bag row keeps it). SourceStackQuantity records how large the bag stack was.
         private static async Task<string> Deposit(DbConnection conn, DbTransaction tx, Guid customerGUID, int guildID,
             InventoryRow bag, GuildStorageTransferItem stack)
         {
@@ -228,11 +290,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                 return "insufficient_items";
             }
 
-            StoredRow stored = await conn.QuerySingleOrDefaultAsync<StoredRow>(GetStoredStack,
+            List<StoredRow> stored = (await conn.QueryAsync<StoredRow>(GetStoredRows,
                 new { CustomerGUID = customerGUID, GuildID = guildID, stack.ItemIDTag, stack.CustomData },
-                transaction: tx, commandType: CommandType.Text);
-            long newStored = (stored?.Quantity ?? 0L) + stack.Quantity;
-            if (newStored > int.MaxValue)
+                transaction: tx, commandType: CommandType.Text)).ToList();
+            if (stored.Sum(s => (long)s.Quantity) + stack.Quantity > int.MaxValue)
             {
                 return "storage_full";
             }
@@ -246,67 +307,102 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 int take = Math.Min(slot.Quantity, remaining);
-                await conn.ExecuteAsync(take == slot.Quantity ? DeleteBagSlot : DebitBagSlot,
+                bool whole = take == slot.Quantity;
+                await conn.ExecuteAsync(whole ? DeleteBagSlot : DebitBagSlot,
                     new { CustomerGUID = customerGUID, CharInventoryID = inventoryID, slot.InSlotNumber, Take = take },
                     transaction: tx, commandType: CommandType.Text);
+                await conn.ExecuteAsync(InsertStoredRow,
+                    new
+                    {
+                        CustomerGUID = customerGUID,
+                        GuildID = guildID,
+                        stack.ItemIDTag,
+                        Quantity = take,
+                        stack.CustomData,
+                        InstanceId = whole ? slot.InstanceId : null,
+                        SourceStackQuantity = slot.Quantity
+                    },
+                    transaction: tx, commandType: CommandType.Text);
                 remaining -= take;
-            }
-
-            if (stored == null)
-            {
-                await conn.ExecuteAsync(InsertStoredStack,
-                    new { CustomerGUID = customerGUID, GuildID = guildID, stack.ItemIDTag, stack.Quantity, stack.CustomData },
-                    transaction: tx, commandType: CommandType.Text);
-            }
-            else
-            {
-                await conn.ExecuteAsync(SetStoredQuantity,
-                    new { CustomerGUID = customerGUID, stored.GuildStorageID, Quantity = (int)newStored },
-                    transaction: tx, commandType: CommandType.Text);
             }
 
             return null;
         }
 
-        // Storage -> bag. Refuses if storage holds less than asked or the bag has no empty slot; the withdrawn stack goes
-        // into the lowest empty bag slot. The caller rolls back on any refusal, so a list that only partly fits moves
-        // nothing.
+        // Storage -> bag. Refuses if storage holds less than asked or the bag lacks the empty slots; the caller rolls
+        // back on any refusal, so a list that only partly fits moves nothing. Stored rows are taken oldest first. A whole
+        // row with an InstanceId goes back into a slot of its own with that identity. Everything else of the stack is
+        // unidentified and is packed into the lowest empty slots, none larger than the largest bag stack of this item
+        // that storage holds a row from (SourceStackQuantity): the game made that stack, so it fits the item's MaxStacks.
         private static async Task<string> Withdraw(DbConnection conn, DbTransaction tx, Guid customerGUID, int guildID,
             InventoryRow bag, GuildStorageTransferItem stack)
         {
-            StoredRow stored = await conn.QuerySingleOrDefaultAsync<StoredRow>(GetStoredStack,
+            List<StoredRow> stored = (await conn.QueryAsync<StoredRow>(GetStoredRows,
                 new { CustomerGUID = customerGUID, GuildID = guildID, stack.ItemIDTag, stack.CustomData },
-                transaction: tx, commandType: CommandType.Text);
-            if (stored == null || stored.Quantity < stack.Quantity)
+                transaction: tx, commandType: CommandType.Text)).ToList();
+            if (stored.Sum(s => (long)s.Quantity) < stack.Quantity)
             {
                 return "insufficient_storage";
             }
 
-            int? slot = await conn.QuerySingleOrDefaultAsync<int?>(FirstFreeSlot,
-                new { CustomerGUID = customerGUID, bag.CharInventoryID, bag.InventorySize },
-                transaction: tx, commandType: CommandType.Text);
-            if (slot == null)
+            int slotLimit = Math.Clamp(stored.Max(s => s.SourceStackQuantity), 1, MaxBagStack);
+
+            var identified = new List<(int Quantity, Guid InstanceId)>();
+            long unidentified = 0;
+            int remaining = stack.Quantity;
+            foreach (StoredRow row in stored)
+            {
+                if (remaining == 0)
+                {
+                    break;
+                }
+
+                int take = Math.Min(row.Quantity, remaining);
+                bool whole = take == row.Quantity;
+                await conn.ExecuteAsync(whole ? DeleteStoredRow : SetStoredQuantity,
+                    new { CustomerGUID = customerGUID, row.GuildStorageID, Quantity = row.Quantity - take },
+                    transaction: tx, commandType: CommandType.Text);
+
+                if (whole && row.InstanceId.HasValue)
+                {
+                    identified.Add((take, row.InstanceId.Value));
+                }
+                else
+                {
+                    unidentified += take;
+                }
+                remaining -= take;
+            }
+
+            var newStacks = identified.Select(i => (i.Quantity, (Guid?)i.InstanceId)).ToList();
+            for (long left = unidentified; left > 0; left -= slotLimit)
+            {
+                newStacks.Add(((int)Math.Min(left, slotLimit), null));
+            }
+
+            List<int> free = (await conn.QueryAsync<int>(FreeSlots,
+                new { CustomerGUID = customerGUID, bag.CharInventoryID, bag.InventorySize, Needed = newStacks.Count },
+                transaction: tx, commandType: CommandType.Text)).ToList();
+            if (free.Count < newStacks.Count)
             {
                 return "inventory_full";
             }
 
-            int left = stored.Quantity - stack.Quantity;
-            await conn.ExecuteAsync(left == 0 ? DeleteStoredStack : SetStoredQuantity,
-                new { CustomerGUID = customerGUID, stored.GuildStorageID, Quantity = left },
-                transaction: tx, commandType: CommandType.Text);
-
-            await conn.ExecuteAsync(PlayerShopQueries.InsertInventoryItem,
-                new
-                {
-                    CustomerGUID = customerGUID,
-                    bag.CharInventoryID,
-                    stack.ItemIDTag,
-                    stack.Quantity,
-                    InSlotNumber = slot.Value,
-                    stack.CustomData,
-                    InstanceId = (Guid?)null
-                },
-                transaction: tx, commandType: CommandType.Text);
+            for (int i = 0; i < newStacks.Count; i++)
+            {
+                await conn.ExecuteAsync(PlayerShopQueries.InsertInventoryItem,
+                    new
+                    {
+                        CustomerGUID = customerGUID,
+                        bag.CharInventoryID,
+                        stack.ItemIDTag,
+                        Quantity = newStacks[i].Item1,
+                        InSlotNumber = free[i],
+                        stack.CustomData,
+                        InstanceId = newStacks[i].Item2
+                    },
+                    transaction: tx, commandType: CommandType.Text);
+            }
 
             return null;
         }

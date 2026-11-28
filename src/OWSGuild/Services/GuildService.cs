@@ -1,9 +1,11 @@
 ﻿using Grpc.Core;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
@@ -25,7 +27,12 @@ namespace OWSGuild.Service
 
     public class GuildService : GuildApp.GuildAppBase
     {
-        public static List<ClientInfo> _guildClients = new List<ClientInfo>();
+        /// <summary>Every open RegisterGuild stream. Each one is written only by its own RegisterGuild call.</summary>
+        public static readonly GuildClientRegistry Clients = new GuildClientRegistry();
+
+        // A registration that keeps being outrun by newer storage updates while it reads its first snapshot gives up
+        // after this many reads; the updates it lost to already carry the newer storage.
+        private const int InitialSnapshotAttempts = 5;
 
         private readonly ICharactersRepository _charactersRepository;
         private readonly IUsersRepository _usersRepository;
@@ -48,60 +55,118 @@ namespace OWSGuild.Service
 
         public override async Task RegisterGuild(GuildRegister request, IServerStreamWriter<GuildToSend> responseStream, ServerCallContext context)
         {
-            string id = request.UserId;
-            string userName = request.UserName;
-
             // Registration is bound to the session's character, so a client cannot register the stream as someone else.
-            Guid customerGuid = await ResolveCustomerGuid(request.CustomerGuid, context, userName);
+            (Guid customerGuid, GetUserSession session) = await ResolveCaller(request.CustomerGuid, context, request.UserName);
+            GuildStorageCaller storageCaller = StorageCaller(customerGuid, session);
 
-            _guildClients.Add(new ClientInfo
+            // With session auth on, the stream belongs to the character the session resolved (its exact stored name and
+            // CharacterID), not to the name in the request. Without it nothing is verified: the stream keeps the request
+            // name for the legacy guild messages and receives no storage.
+            var client = new ClientInfo
             {
-                Id = id,
-                UserName = userName,
+                Id = request.UserId,
+                UserName = storageCaller != null ? session.CharName : request.UserName,
                 CustomerGuid = customerGuid,
+                CharacterID = storageCaller?.CharacterID ?? 0,
                 serverStreamWriter = responseStream
-            });
+            };
 
+            // Registered before the first snapshot is read, so a transfer that commits after that read still reaches it.
+            Clients.Add(client);
+            try
+            {
+                await QueueInitialGuildSettings(client, customerGuid, storageCaller);
+                await client.RunAsync(context.CancellationToken);
+            }
+            finally
+            {
+                Clients.Remove(client);
+            }
+        }
+
+        private async Task QueueInitialGuildSettings(ClientInfo client, Guid customerGuid, GuildStorageCaller storageCaller)
+        {
             _customerGuid.CustomerGUID = customerGuid;
-            GetInitialGuildSettingsRequest getInitalGuildSettings = new GetInitialGuildSettingsRequest();
-            getInitalGuildSettings.SetData(_charactersRepository, _customerGuid, userName);
-
-            GuildToSend guildInformation = await getInitalGuildSettings.Handle();
-            if (!guildInformation.GuildInfo.GuildGuid.IsNullOrEmpty() && Guid.TryParse(guildInformation.GuildInfo.GuildGuid, out Guid guildGuid))
+            GuildToSend legacy;
+            try
             {
-                guildInformation.GuildBank.GuildCurrentStoredItems.Add(
-                    ToProto(await _guildStorageRepository.GetStoredItems(customerGuid, guildGuid)));
+                GetInitialGuildSettingsRequest getInitalGuildSettings = new GetInitialGuildSettingsRequest();
+                getInitalGuildSettings.SetData(_charactersRepository, _customerGuid, client.UserName);
+                legacy = await getInitalGuildSettings.Handle();
+            }
+            catch
+            {
+                legacy = null;
+            }
+            legacy ??= new GuildToSend();
+
+            if (storageCaller == null)
+            {
+                if (legacy.GuildMembers.Count != 0)
+                {
+                    client.Enqueue(legacy);
+                }
+                return;
             }
 
-            if (guildInformation != null && guildInformation != default && guildInformation.GuildMembers.Count != 0)
+            // The settings, members and abilities above come from routines the Postgres schema does not define, so on
+            // Postgres that read fails and carries only an error. Guild, members and storage come from a query of their
+            // own, checked against the session's character, so a member still receives the persisted storage.
+            for (int attempt = 1; ; attempt++)
             {
-                await responseStream.WriteAsync(guildInformation);
-            }
+                GuildStorageSnapshot snapshot = await _guildStorageRepository.GetSnapshotForCharacter(storageCaller);
+                if (snapshot == null)
+                {
+                    if (legacy.GuildMembers.Count != 0)
+                    {
+                        client.Enqueue(legacy);
+                    }
+                    return;
+                }
 
-            Func<bool> isCancelled = () => context.CancellationToken.IsCancellationRequested;
-            SpinWait.SpinUntil(isCancelled);
-            _guildClients.RemoveAll(x => x.Id == id);
-            return;
+                GuildToSend initial = legacy.Clone();
+                initial.CustomerGuid = customerGuid.ToString();
+                initial.GuildAction = GuildAction.MessageTypeInitial;
+                initial.GuildInfo ??= new GuildInfo();
+                if (initial.GuildInfo.GuildGuid.IsNullOrEmpty())
+                {
+                    initial.GuildInfo.GuildGuid = snapshot.GuildGuid.ToString("N");
+                }
+                if (initial.GuildMembers.Count == 0)
+                {
+                    initial.GuildMembers.Add(ToProto(snapshot.Members));
+                }
+                // The failed legacy read leaves its exception text here; it is not for the client.
+                initial.GuildError = "";
+                initial.GuildBank = new GuildStorage { GuildStorageVersion = snapshot.StorageVersion };
+                initial.GuildBank.GuildCurrentStoredItems.Add(ToProto(snapshot.StoredItems));
+
+                // A transfer that committed after this read may already have queued a newer snapshot; then read again so
+                // this one does not take the stream back to older storage.
+                if (client.EnqueueStorage(initial, snapshot.GuildGuid, snapshot.StorageVersion, allowSameVersion: true) != StorageEnqueue.Outdated
+                    || attempt == InitialSnapshotAttempts)
+                {
+                    return;
+                }
+            }
         }
 
 
         public override async Task<Empty> SendGuildMsg(GuildToSend request, ServerCallContext context)
         {
             ClientInfo client = null;
-            List<Task> guildTasks = new List<Task>();
             GuildToSend GuildInformation = null;
-            (Guid customerGuid, string sessionCharacter) = await ResolveCaller(request.CustomerGuid, context, null);
+            (Guid customerGuid, GetUserSession session) = await ResolveCaller(request.CustomerGuid, context, null);
             _customerGuid.CustomerGUID = customerGuid;
             switch (request.GuildAction)
             {
                 case GuildAction.MessageTypeAsk:
-                    client = _guildClients.Find(client => client.UserName == request.GuildMembers[1].CharName);
+                    client = Clients.FindByUserName(request.GuildMembers[1].CharName);
                     if (client == null || client == default)
                     {
                         break;
                     }
-                    guildTasks.Add(client.serverStreamWriter.WriteAsync(request));
-                    await Task.WhenAll(guildTasks);
+                    client.Enqueue(request);
                     break;
                 case GuildAction.MessageTypeCreate:
                 case GuildAction.MessageTypeAdd:
@@ -113,14 +178,8 @@ namespace OWSGuild.Service
 
                     foreach (var guildMember in GuildInformation.GuildMembers)
                     {
-                        client = _guildClients.Find(client => client.UserName == guildMember.CharName);
-                        if (client == null || client == default)
-                        {
-                            continue;
-                        }
-                        guildTasks.Add(client.serverStreamWriter.WriteAsync(GuildInformation));
+                        Clients.FindByUserName(guildMember.CharName)?.Enqueue(GuildInformation);
                     }
-                    await Task.WhenAll(guildTasks);
                     break;
                 case GuildAction.MessageTypeAbility:
                     AddGuildAbilitiesRequest addGuildAbilities = new AddGuildAbilitiesRequest();
@@ -130,18 +189,12 @@ namespace OWSGuild.Service
 
                     foreach (var guildMember in GuildInformation.GuildMembers)
                     {
-                        client = _guildClients.Find(client => client.UserName == guildMember.CharName);
-                        if (client == null || client == default)
-                        {
-                            continue;
-                        }
-                        guildTasks.Add(client.serverStreamWriter.WriteAsync(GuildInformation));
+                        Clients.FindByUserName(guildMember.CharName)?.Enqueue(GuildInformation);
                     }
-                    await Task.WhenAll(guildTasks);
                     break;
                 case GuildAction.MessageTypeStorageDeposit:
                 case GuildAction.MessageTypeStorageWithdraw:
-                    await TransferStorage(request, customerGuid, sessionCharacter);
+                    await TransferStorage(request, customerGuid, StorageCaller(customerGuid, session));
                     break;
             }
             return new Empty();
@@ -149,28 +202,30 @@ namespace OWSGuild.Service
 
         /// <summary>
         /// Deposit or withdraw for the session's own character (code issue #188). The request only names the guild and
-        /// the stacks to move: the guild must be the character's own, every quantity must be positive, and the items
-        /// move between the character's bag and the persisted guild storage in one transaction, so a deposit has to come
-        /// out of the bag and a withdrawal can never exceed the stored balance. The update goes to the guild's members
-        /// as the database lists them; request.GuildMembers is ignored.
+        /// the stacks to move: the character is the session's (by CharacterID and user), the guild must be its own, every
+        /// quantity must be positive, and the items move between the character's bag and the persisted guild storage in
+        /// one transaction, so a deposit has to come out of the bag and a withdrawal can never exceed the stored balance.
+        /// The update is queued for the guild's members as the database lists them; request.GuildMembers is ignored.
+        /// Once the transaction commits the call succeeds: delivery happens on each member's own stream and cannot fail
+        /// it, so a caller never retries a transfer that already moved the items.
         /// </summary>
-        private async Task TransferStorage(GuildToSend request, Guid customerGuid, string sessionCharacter)
+        private async Task TransferStorage(GuildToSend request, Guid customerGuid, GuildStorageCaller caller)
         {
-            // A transfer rewrites the bag in the database while the zone server still holds the old bag in memory. Only
-            // the economy-revision guard stops that stale bag being saved back over the transfer (re-minting a deposit,
-            // erasing a withdrawal): the transfer bumps EconomyRevision, and with RequireExpectedRevision on, every bag
-            // save must carry the revision it was computed from, so the stale save is refused and the zone server has to
-            // resync. With it off, revision-less saves still win, so storage stays closed. This must be set together with
-            // the character persistence API's OWSEconomyConfig, after the zone server sends ExpectedRevision
-            // (docs/mvp-hardening-spec.md item 2).
+            // An operator switch, not the safety: open storage once the zone server sends ExpectedRevision on its bag
+            // saves (docs/mvp-hardening-spec.md item 2). A transfer rewrites the bag in the database while the zone server
+            // still holds the old bag in memory; the transfer bumps EconomyRevision and sets
+            // Characters.BagSaveNeedsRevision, and the bag-save paths then refuse that character's revision-less saves
+            // whatever the character persistence API's own RequireExpectedRevision says. Opening storage before the zone
+            // server sends revisions would leave a storage user's bag unsaveable, so it stays closed until then.
             if (!_economyOptions.RequireExpectedRevision)
             {
                 throw new RpcException(new Status(StatusCode.FailedPrecondition,
                     "Guild storage is disabled until inventory saves require an economy revision (OWSEconomyConfig:RequireExpectedRevision)."));
             }
 
-            // With session auth off there is no trusted character to debit or credit.
-            if (string.IsNullOrWhiteSpace(sessionCharacter))
+            // With session auth off, or a session whose selected character is not one of its user's, there is no trusted
+            // character to debit or credit.
+            if (caller == null)
             {
                 throw new RpcException(new Status(StatusCode.Unauthenticated, "Sign in with a selected character to use guild storage."));
             }
@@ -207,29 +262,31 @@ namespace OWSGuild.Service
             }
 
             bool deposit = request.GuildAction == GuildAction.MessageTypeStorageDeposit;
-            GuildStorageTransferResult result = await _guildStorageRepository.Transfer(customerGuid, sessionCharacter, guildGuid, deposit, items);
+            GuildStorageTransferResult result = await _guildStorageRepository.Transfer(caller, guildGuid, deposit, items);
             if (!result.Success)
             {
                 throw new RpcException(result.ReasonCode switch
                 {
+                    "not_owner" => new Status(StatusCode.PermissionDenied, "That character is not yours."),
                     "not_member" => new Status(StatusCode.PermissionDenied, "Your character is not a member of this guild."),
                     "bad_request" => new Status(StatusCode.InvalidArgument, "Invalid guild storage request."),
                     "insufficient_items" => new Status(StatusCode.FailedPrecondition, "Your inventory does not hold those items."),
                     "insufficient_storage" => new Status(StatusCode.FailedPrecondition, "Guild storage does not hold those items."),
                     "storage_full" => new Status(StatusCode.FailedPrecondition, "Guild storage cannot hold that many."),
-                    "inventory_full" => new Status(StatusCode.FailedPrecondition, "Your inventory has no free slot."),
+                    "inventory_full" => new Status(StatusCode.FailedPrecondition, "Your inventory has no room for those items."),
                     "no_inventory" => new Status(StatusCode.FailedPrecondition, "Your character has no inventory."),
                     _ => new Status(StatusCode.Internal, "Guild storage transfer failed.")
                 });
             }
 
+            GuildStorageSnapshot snapshot = result.Snapshot;
             var update = new GuildToSend
             {
                 CustomerGuid = customerGuid.ToString(),
                 GuildAction = request.GuildAction,
                 // Same dash-less form GetInitialGuildSettings sends.
                 GuildInfo = new GuildInfo { GuildGuid = guildGuid.ToString("N") },
-                GuildBank = new GuildStorage()
+                GuildBank = new GuildStorage { GuildStorageVersion = snapshot.StorageVersion }
             };
             update.GuildBank.GuildStorageItems.Add(items.Select(i => new GuildStorageItem
             {
@@ -237,20 +294,27 @@ namespace OWSGuild.Service
                 GuildItemQuantity = i.Quantity,
                 GuildItemCustomData = i.CustomData
             }));
-            update.GuildBank.GuildCurrentStoredItems.Add(ToProto(result.StoredItems));
-            update.GuildMembers.Add(result.Members.Select(m => new GuildMemberInfo
-            {
-                CharName = m.CharName ?? "",
-                GuildRank = (GuildRank)m.GuildRank
-            }));
+            update.GuildBank.GuildCurrentStoredItems.Add(ToProto(snapshot.StoredItems));
+            update.GuildMembers.Add(ToProto(snapshot.Members));
 
-            var members = new HashSet<string>(result.Members.Select(m => m.CharName), StringComparer.OrdinalIgnoreCase);
-            List<Task> writes = _guildClients
-                .ToArray()
-                .Where(c => c.CustomerGuid == customerGuid && c.UserName != null && members.Contains(c.UserName))
-                .Select(c => c.serverStreamWriter.WriteAsync(update))
-                .ToList();
-            await Task.WhenAll(writes);
+            PublishStorage(customerGuid, update, snapshot);
+        }
+
+        /// <summary>
+        /// Queues a storage snapshot for every open stream of a member, by CharacterID within the tenant. Each stream keeps
+        /// the newest version it was given: a snapshot older than one already queued for it (two transfers that committed
+        /// in one order and reached this point in the other) is dropped, since the newer one already holds its storage.
+        /// </summary>
+        private static void PublishStorage(Guid customerGuid, GuildToSend update, GuildStorageSnapshot snapshot)
+        {
+            var members = new HashSet<int>(snapshot.Members.Select(m => m.CharacterID));
+            foreach (ClientInfo client in Clients.Snapshot())
+            {
+                if (client.CustomerGuid == customerGuid && client.CharacterID > 0 && members.Contains(client.CharacterID))
+                {
+                    client.EnqueueStorage(update, snapshot.GuildGuid, snapshot.StorageVersion);
+                }
+            }
         }
 
         private static IEnumerable<GuildStorageItem> ToProto(IEnumerable<GuildStorageEntry> stored) =>
@@ -261,20 +325,30 @@ namespace OWSGuild.Service
                 GuildItemCustomData = s.CustomData ?? ""
             });
 
+        private static IEnumerable<GuildMemberInfo> ToProto(IEnumerable<GuildStorageMember> members) =>
+            members.Select(m => new GuildMemberInfo
+            {
+                CharName = m.CharName ?? "",
+                GuildRank = (GuildRank)m.GuildRank
+            });
+
+        /// <summary>
+        /// The character storage acts for: the session's user and the CharacterID GetUserSession resolved for its selected
+        /// character (exact name, same user). Null with session auth off or when the session has no such character.
+        /// </summary>
+        private static GuildStorageCaller StorageCaller(Guid customerGuid, GetUserSession session) =>
+            session?.UserGuid is Guid userGuid && userGuid != Guid.Empty && session.CharacterID > 0
+                ? new GuildStorageCaller { CustomerGUID = customerGuid, UserGUID = userGuid, CharacterID = session.CharacterID }
+                : null;
+
         /// <summary>
         /// Parses the customer_guid the message carries; a malformed or empty one is InvalidArgument. Session auth is gated
         /// like Chat and Party (on unless OWS_GRPC_REQUIRE_SESSION_AUTH is "false").
         /// When it is on, the customerguid/usersessionguid metadata must resolve to a live session of that same customer,
-        /// and, when characterName is given, the session's selected character must be that character.
+        /// and, when characterName is given, the session's selected character must be that character. Returns the session,
+        /// or null when session auth is off, since then nothing about the caller is verified.
         /// </summary>
-        private async Task<Guid> ResolveCustomerGuid(string requestCustomerGuid, ServerCallContext context, string characterName) =>
-            (await ResolveCaller(requestCustomerGuid, context, characterName)).CustomerGuid;
-
-        /// <summary>
-        /// <see cref="ResolveCustomerGuid"/>, plus the session's selected character: null when session auth is off, since
-        /// then nothing about the caller is verified.
-        /// </summary>
-        private async Task<(Guid CustomerGuid, string SessionCharacter)> ResolveCaller(string requestCustomerGuid, ServerCallContext context, string characterName)
+        private async Task<(Guid CustomerGuid, GetUserSession Session)> ResolveCaller(string requestCustomerGuid, ServerCallContext context, string characterName)
         {
             if (!Guid.TryParse(requestCustomerGuid, out Guid customerGuid) || customerGuid == Guid.Empty)
             {
@@ -293,7 +367,7 @@ namespace OWSGuild.Service
                 throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for guild."));
             }
 
-            return (customerGuid, session.SelectedCharacterName?.Trim());
+            return (customerGuid, session);
         }
 
         private async Task<GetUserSession> GetAuthorizedSession(ServerCallContext context, Guid requestCustomerGuid, string characterName)
@@ -322,14 +396,130 @@ namespace OWSGuild.Service
 
     }
 
+    /// <summary>The open guild streams, safe to change and read from any thread.</summary>
+    public sealed class GuildClientRegistry
+    {
+        private readonly ConcurrentDictionary<Guid, ClientInfo> _clients = new ConcurrentDictionary<Guid, ClientInfo>();
+
+        public void Add(ClientInfo client) => _clients[client.ConnectionId] = client;
+
+        /// <summary>Removes this registration only, never another stream that shares its user ID or name.</summary>
+        public void Remove(ClientInfo client) =>
+            ((ICollection<KeyValuePair<Guid, ClientInfo>>)_clients).Remove(new KeyValuePair<Guid, ClientInfo>(client.ConnectionId, client));
+
+        public IReadOnlyList<ClientInfo> Snapshot() => _clients.Values.ToArray();
+
+        public ClientInfo FindByUserName(string userName) =>
+            _clients.Values.FirstOrDefault(c => c.UserName == userName);
+    }
+
+    public enum StorageEnqueue
+    {
+        Queued,
+
+        /// <summary>The stream was already given a newer snapshot of that guild's storage; this one was dropped.</summary>
+        Outdated,
+
+        /// <summary>The stream is closed or too far behind; nothing was queued.</summary>
+        Closed
+    }
+
     public class ClientInfo
     {
+        // A stream this far behind is closed rather than left to grow without bound; the client reconnects and gets a
+        // fresh snapshot.
+        private const int OutboxCapacity = 256;
+
+        private readonly Channel<GuildToSend> _outbox = Channel.CreateBounded<GuildToSend>(
+            new BoundedChannelOptions(OutboxCapacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+
+        private readonly object _gate = new object();
+
+        // The newest storage version queued for this stream, per guild GUID.
+        private readonly Dictionary<Guid, long> _storageVersions = new Dictionary<Guid, long>();
+
+        /// <summary>This registration, unique even when two streams share a user ID or name.</summary>
+        public Guid ConnectionId { get; } = Guid.NewGuid();
+
         public string Id { get; set; }
         public string UserName { get; set; }
 
         /// <summary>The tenant the stream registered under; storage updates go only to streams of the same tenant.</summary>
         public Guid CustomerGuid { get; set; }
 
+        /// <summary>The character the session verified at registration; 0 when nothing was verified (session auth off).</summary>
+        public int CharacterID { get; set; }
+
         public IServerStreamWriter<GuildToSend> serverStreamWriter { get; set; }
+
+        /// <summary>Queues a message for this stream. False when the stream is closed or too far behind.</summary>
+        public bool Enqueue(GuildToSend message)
+        {
+            lock (_gate)
+            {
+                return Offer(message);
+            }
+        }
+
+        /// <summary>
+        /// Queues a storage snapshot unless this stream was already given a newer one of the same guild. The check and the
+        /// queueing happen under one lock, so the stream receives each guild's snapshots in version order.
+        /// </summary>
+        public StorageEnqueue EnqueueStorage(GuildToSend message, Guid guildGuid, long version, bool allowSameVersion = false)
+        {
+            lock (_gate)
+            {
+                if (_storageVersions.TryGetValue(guildGuid, out long queued)
+                    && (version < queued || (version == queued && !allowSameVersion)))
+                {
+                    return StorageEnqueue.Outdated;
+                }
+
+                if (!Offer(message))
+                {
+                    return StorageEnqueue.Closed;
+                }
+
+                _storageVersions[guildGuid] = version;
+                return StorageEnqueue.Queued;
+            }
+        }
+
+        private bool Offer(GuildToSend message)
+        {
+            if (_outbox.Writer.TryWrite(message))
+            {
+                return true;
+            }
+
+            _outbox.Writer.TryComplete();
+            return false;
+        }
+
+        /// <summary>
+        /// The stream's only writer: sends what was queued, in order, until the call is cancelled, the stream fails, or the
+        /// outbox is closed. A failed write ends only this stream; whoever queued the message has already returned.
+        /// </summary>
+        public async Task RunAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                await foreach (GuildToSend message in _outbox.Reader.ReadAllAsync(cancellationToken))
+                {
+                    await serverStreamWriter.WriteAsync(message);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception)
+            {
+                // The client went away during delivery.
+            }
+            finally
+            {
+                _outbox.Writer.TryComplete();
+            }
+        }
     }
 }

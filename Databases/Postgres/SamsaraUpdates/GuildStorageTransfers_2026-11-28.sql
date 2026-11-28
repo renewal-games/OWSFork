@@ -1,0 +1,59 @@
+-- Guild storage becomes a persisted, server-owned transfer (code issue #188).
+--
+-- OWSGuild kept guild storage in a static in-memory dictionary and trusted the caller's guild, items and
+-- quantities. Deposits and withdrawals now move items between CharInventoryItems and this table in one
+-- transaction (GuildStorageRepository), so the table has to hold what the bag holds:
+--   * a row is one stack taken out of a bag, not a running total per item. Rows are never merged, so a
+--     withdrawal gives back stacks no larger than the game itself put in a bag slot;
+--   * InstanceId is the bag row's item identity (CharInventoryItems.InstanceId). A whole bag row keeps it through
+--     storage and back; a part split off a stack gets none, so no identity is ever held twice;
+--   * SourceStackQuantity is the size of the bag stack the row came from. The game caps a bag stack at the item's
+--     MaxStacks (at most 65535), so it is evidence of how large a stack of that item may be: a withdrawal packs
+--     unidentified items of one kind into bag slots no larger than the largest SourceStackQuantity it takes from;
+--   * a stack is matched by ItemIDTag *and* CustomData (refine/star/cards ride in CustomData), and CustomData is
+--     TEXT, like CharInventoryItems.CustomData, with '' for "no custom data" so it has no NULLs;
+--   * a stored row always has a positive quantity.
+-- The lookup index uses md5(CustomData) so a long CustomData cannot exceed the btree row limit.
+--
+-- Guild.StorageVersion goes up by one with every transfer, under the guild row lock, so storage snapshots sent to
+-- the members can be put in commit order.
+--
+-- Characters.BagSaveNeedsRevision is set by a transfer. From then on a whole-bag save for that character
+-- (UpdateCharacterInventory, the bag half of UpdateCharacterData) must carry the EconomyRevision it was computed
+-- from, whatever the character persistence API's OWSEconomyConfig:RequireExpectedRevision says: a revision-less
+-- save could be the zone server's pre-transfer bag, and writing it would re-mint a deposit or erase a withdrawal.
+--
+-- Nothing wrote GuildStorage before this change, so there is no data to carry over; the statements below still
+-- keep any existing rows. Idempotent: safe to run more than once, and on a database that ran the earlier draft of
+-- this change (GuildStorageTransfers_2026-11-11.sql, never on main).
+
+ALTER TABLE GuildStorage ALTER COLUMN CustomData TYPE TEXT;
+UPDATE GuildStorage SET CustomData = '' WHERE CustomData IS NULL;
+ALTER TABLE GuildStorage ALTER COLUMN CustomData SET DEFAULT '';
+ALTER TABLE GuildStorage ALTER COLUMN CustomData SET NOT NULL;
+
+DELETE FROM GuildStorage WHERE Quantity <= 0;
+ALTER TABLE GuildStorage DROP CONSTRAINT IF EXISTS CK_GuildStorage_Quantity;
+ALTER TABLE GuildStorage ADD CONSTRAINT CK_GuildStorage_Quantity CHECK (Quantity > 0);
+
+ALTER TABLE GuildStorage DROP CONSTRAINT IF EXISTS guildstorage_pkey;
+ALTER TABLE GuildStorage DROP CONSTRAINT IF EXISTS PK_GuildStorage;
+ALTER TABLE GuildStorage ADD COLUMN IF NOT EXISTS GuildStorageID BIGINT GENERATED ALWAYS AS IDENTITY;
+ALTER TABLE GuildStorage ADD CONSTRAINT PK_GuildStorage PRIMARY KEY (GuildStorageID);
+
+ALTER TABLE GuildStorage ADD COLUMN IF NOT EXISTS InstanceId UUID NULL;
+
+ALTER TABLE GuildStorage ADD COLUMN IF NOT EXISTS SourceStackQuantity INT NULL;
+UPDATE GuildStorage SET SourceStackQuantity = Quantity WHERE SourceStackQuantity IS NULL OR SourceStackQuantity < Quantity;
+ALTER TABLE GuildStorage ALTER COLUMN SourceStackQuantity SET NOT NULL;
+ALTER TABLE GuildStorage DROP CONSTRAINT IF EXISTS CK_GuildStorage_SourceStackQuantity;
+ALTER TABLE GuildStorage ADD CONSTRAINT CK_GuildStorage_SourceStackQuantity CHECK (SourceStackQuantity >= Quantity);
+
+-- One row per stored stack, so the lookup key is no longer unique.
+DROP INDEX IF EXISTS UX_GuildStorage_Stack;
+CREATE INDEX IF NOT EXISTS IX_GuildStorage_Stack
+    ON GuildStorage (CustomerGUID, GuildID, ItemIDTag, md5(CustomData));
+
+ALTER TABLE Guild ADD COLUMN IF NOT EXISTS StorageVersion BIGINT NOT NULL DEFAULT 0;
+
+ALTER TABLE Characters ADD COLUMN IF NOT EXISTS BagSaveNeedsRevision BOOLEAN NOT NULL DEFAULT FALSE;

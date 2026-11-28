@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -17,16 +18,29 @@ namespace OWSTests.Guild
     /// <summary>Doubles shared by the guild storage tests.</summary>
     internal static class GuildStorageTestDoubles
     {
+        /// <summary>A live session whose selected character GetUserSession resolved to <paramref name="characterID"/>.</summary>
+        public static GetUserSession Session(string characterName, int characterID, Guid? userGuid = null) =>
+            new GetUserSession
+            {
+                UserGuid = userGuid ?? Guid.NewGuid(),
+                SelectedCharacterName = characterName,
+                CharName = characterID > 0 ? characterName : null,
+                CharacterID = characterID
+            };
+
         /// <param name="requireExpectedRevision">OWSGuild's OWSEconomyConfig:RequireExpectedRevision; storage is closed without it.</param>
-        public static GuildService CreateService(IGuildStorageRepository storage, string sessionCharacter, bool requireExpectedRevision = true)
+        public static GuildService CreateService(IGuildStorageRepository storage, GetUserSession session, bool requireExpectedRevision = true,
+            ICharactersRepository characters = null)
         {
             var users = DispatchProxy.Create<IUsersRepository, SessionStub>();
-            ((SessionStub)(object)users).Session = sessionCharacter == null
-                ? null
-                : new GetUserSession { UserGuid = Guid.NewGuid(), SelectedCharacterName = sessionCharacter };
-            return new GuildService(DispatchProxy.Create<ICharactersRepository, Unused>(), users, new HeaderCustomerGUID(), storage,
-                Microsoft.Extensions.Options.Options.Create(new EconomyOptions { RequireExpectedRevision = requireExpectedRevision }));
+            ((SessionStub)(object)users).Session = session;
+            return CreateService(storage, users, requireExpectedRevision, characters);
         }
+
+        public static GuildService CreateService(IGuildStorageRepository storage, IUsersRepository users, bool requireExpectedRevision = true,
+            ICharactersRepository characters = null) =>
+            new GuildService(characters ?? DispatchProxy.Create<ICharactersRepository, Unused>(), users, new HeaderCustomerGUID(), storage,
+                Microsoft.Extensions.Options.Options.Create(new EconomyOptions { RequireExpectedRevision = requireExpectedRevision }));
 
         public static GuildToSend StorageMessage(Guid customer, Guid guildGuid, bool deposit, string itemId, int quantity,
             params string[] claimedMembers)
@@ -46,24 +60,37 @@ namespace OWSTests.Guild
             return message;
         }
 
-        /// <summary>Adds a registered guild stream; dispose to remove it from the static client list.</summary>
-        public static RegisteredStream Register(Guid customer, string userName)
+        /// <summary>
+        /// Adds an open guild stream for <paramref name="characterID"/>, with its writer loop running as RegisterGuild runs
+        /// it. Dispose to close it and remove it from the registry.
+        /// </summary>
+        public static RegisteredStream Register(Guid customer, int characterID, string userName = null)
         {
             var stream = new RegisteredStream(new ClientInfo
             {
                 Id = Guid.NewGuid().ToString(),
-                UserName = userName,
-                CustomerGuid = customer
+                UserName = userName ?? $"char-{characterID}",
+                CustomerGuid = customer,
+                CharacterID = characterID
             });
-            lock (GuildService._guildClients)
-            {
-                GuildService._guildClients.Add(stream.Client);
-            }
+            GuildService.Clients.Add(stream.Client);
+            stream.Start();
             return stream;
         }
 
+        /// <summary>
+        /// A guild stream that records what reached it. <see cref="Delivered"/> queues a marker behind everything already
+        /// queued and waits for it, so what it returns is everything queued before the call, with no sleeps.
+        /// </summary>
         public sealed class RegisteredStream : IServerStreamWriter<GuildToSend>, IDisposable
         {
+            private const string MarkerPrefix = "test-marker:";
+
+            private readonly List<GuildToSend> _written = new List<GuildToSend>();
+            private readonly CancellationTokenSource _closed = new CancellationTokenSource();
+            private int _inFlight;
+            private Task _run = Task.CompletedTask;
+
             public RegisteredStream(ClientInfo client)
             {
                 Client = client;
@@ -71,24 +98,81 @@ namespace OWSTests.Guild
             }
 
             public ClientInfo Client { get; }
-            public List<GuildToSend> Written { get; } = new List<GuildToSend>();
             public WriteOptions WriteOptions { get; set; }
 
-            public Task WriteAsync(GuildToSend message)
+            /// <summary>Runs before each write is recorded; throw to make the write fail, delay to keep it in flight.</summary>
+            public Func<GuildToSend, Task> BeforeWrite { get; set; }
+
+            /// <summary>How many times a write began while another was still in flight on this stream.</summary>
+            public int OverlappingWrites;
+
+            /// <summary>The writer loop; finished once the stream is closed or a write failed.</summary>
+            public Task Run => _run;
+
+            internal void Start() => _run = Task.Run(() => Client.RunAsync(_closed.Token));
+
+            public async Task WriteAsync(GuildToSend message)
             {
-                lock (Written)
+                if (Interlocked.Increment(ref _inFlight) > 1)
                 {
-                    Written.Add(message.Clone());
+                    Interlocked.Increment(ref OverlappingWrites);
                 }
-                return Task.CompletedTask;
+
+                try
+                {
+                    if (BeforeWrite != null && !IsMarker(message))
+                    {
+                        await BeforeWrite(message);
+                    }
+
+                    lock (_written)
+                    {
+                        _written.Add(message.Clone());
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _inFlight);
+                }
             }
+
+            /// <summary>Everything written so far, waiting first for whatever is already queued.</summary>
+            public async Task<List<GuildToSend>> Delivered()
+            {
+                string marker = MarkerPrefix + Guid.NewGuid().ToString("N");
+                if (Client.Enqueue(new GuildToSend { GuildError = marker }))
+                {
+                    var deadline = DateTime.UtcNow.AddSeconds(30);
+                    while (!Contains(marker))
+                    {
+                        if (_run.IsCompleted || DateTime.UtcNow > deadline)
+                        {
+                            break;
+                        }
+                        await Task.Delay(5);
+                    }
+                }
+
+                lock (_written)
+                {
+                    return _written.Where(m => !IsMarker(m)).ToList();
+                }
+            }
+
+            private bool Contains(string marker)
+            {
+                lock (_written)
+                {
+                    return _written.Any(m => m.GuildError == marker);
+                }
+            }
+
+            private static bool IsMarker(GuildToSend message) => message.GuildError?.StartsWith(MarkerPrefix, StringComparison.Ordinal) == true;
 
             public void Dispose()
             {
-                lock (GuildService._guildClients)
-                {
-                    GuildService._guildClients.Remove(Client);
-                }
+                _closed.Cancel();
+                GuildService.Clients.Remove(Client);
             }
         }
 
@@ -116,11 +200,13 @@ namespace OWSTests.Guild
         public sealed class CallContext : ServerCallContext
         {
             private readonly Metadata _headers = new Metadata();
+            private readonly CancellationToken _cancellationToken;
 
-            public CallContext(Guid customerGuid)
+            public CallContext(Guid customerGuid, Guid? userSessionGuid = null, CancellationToken cancellationToken = default)
             {
                 _headers.Add(GrpcSessionAuth.CustomerGuidHeader, customerGuid.ToString());
-                _headers.Add(GrpcSessionAuth.UserSessionGuidHeader, Guid.NewGuid().ToString());
+                _headers.Add(GrpcSessionAuth.UserSessionGuidHeader, (userSessionGuid ?? Guid.NewGuid()).ToString());
+                _cancellationToken = cancellationToken;
             }
 
             protected override string MethodCore => "/guild.GuildApp/SendGuildMsg";
@@ -128,7 +214,7 @@ namespace OWSTests.Guild
             protected override string PeerCore => "ipv4:127.0.0.1:1";
             protected override DateTime DeadlineCore => DateTime.MaxValue;
             protected override Metadata RequestHeadersCore => _headers;
-            protected override CancellationToken CancellationTokenCore => CancellationToken.None;
+            protected override CancellationToken CancellationTokenCore => _cancellationToken;
             protected override Metadata ResponseTrailersCore { get; } = new Metadata();
             protected override Status StatusCore { get; set; }
             protected override WriteOptions WriteOptionsCore { get; set; }
@@ -138,6 +224,42 @@ namespace OWSTests.Guild
                 throw new NotSupportedException();
 
             protected override Task WriteResponseHeadersAsyncCore(Metadata responseHeaders) => Task.CompletedTask;
+        }
+
+        /// <summary>A RegisterGuild response stream: records writes and signals when one arrives.</summary>
+        public sealed class RecordingStream : IServerStreamWriter<GuildToSend>
+        {
+            private readonly List<GuildToSend> _written = new List<GuildToSend>();
+            private readonly SemaphoreSlim _arrived = new SemaphoreSlim(0);
+
+            public WriteOptions WriteOptions { get; set; }
+
+            public Task WriteAsync(GuildToSend message)
+            {
+                lock (_written)
+                {
+                    _written.Add(message.Clone());
+                }
+                _arrived.Release();
+                return Task.CompletedTask;
+            }
+
+            /// <summary>Waits until at least <paramref name="count"/> messages were written, then returns them all.</summary>
+            public async Task<List<GuildToSend>> WaitFor(int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (!await _arrived.WaitAsync(TimeSpan.FromSeconds(30)))
+                    {
+                        break;
+                    }
+                }
+
+                lock (_written)
+                {
+                    return _written.ToList();
+                }
+            }
         }
     }
 }
