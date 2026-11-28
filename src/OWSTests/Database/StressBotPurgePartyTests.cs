@@ -141,6 +141,55 @@ namespace OWSTests.Database
             Assert.Equal("Party actor character was not found.", rejected.Message);
         }
 
+        // A real character leads a party with no bot in it and adds a bot while the purge is held after it has deleted
+        // the bots' memberships and decided which parties to delete, before it deletes the bots' characters. The purge
+        // never locks this party: no bot was in it. Before the fix the add committed the bot's membership, which has no
+        // foreign key to Characters, and the purge then deleted the bot's character under it. With it the add waits on
+        // the bot's character row and, once the purge commits, finds the bot gone; the real leader's party is untouched.
+        [PostgresFact]
+        public async Task BotAddedToARealPartyDuringPurge_IsRefused_AndLeavesNoMemberWithoutACharacter()
+        {
+            Guid customer = Guid.NewGuid();
+            await RegisterBot(Users(), customer, 1);
+            int classId = await SeedClass(customer);
+            await SeedCharacter(customer, BotEmail(1), "SSBot1", classId);
+            await SeedCharacter(customer, null, "Real", classId);
+            Guid partyGuid = await CreateParty(customer, "Real");
+            await ClaimOwner(customer, "SSBot1");
+            await AssertReadCommitted();
+
+            await using var gate = new NpgsqlConnection(Db);
+            await gate.OpenAsync();
+            await using NpgsqlTransaction gateTx = await gate.BeginTransactionAsync();
+            Assert.Equal(1, (await gate.QueryAsync<int>(@"SELECT O.CharacterID FROM CharacterOwners O
+                JOIN Characters C ON C.CustomerGUID = O.CustomerGUID AND C.CharacterID = O.CharacterID
+                WHERE O.CustomerGUID = @Customer AND C.CharName = 'SSBot1'
+                FOR UPDATE OF O", new { Customer = customer }, gateTx)).Count());
+
+            // Parked at its CharacterOwners step: past the PartyMember and Party steps, before the Characters delete.
+            Task<List<(string What, long Removed)>> purge = Purge();
+            await WaitForLockWaiters(1, purge);
+
+            Task<PartyToSend> add = Characters().CreatePartyOrAddMember(customer, AddRequest(partyGuid, "Real", "SSBot1"));
+            await WaitForFinishOrSecondWaiter(add);
+            await gateTx.CommitAsync();
+            await purge;
+            Exception addFailure = (await Outcomes(add))[0];
+
+            Assert.Equal(0, await Scalar<int>(@"SELECT COUNT(*)::INT FROM PartyMember PM
+                WHERE PM.CustomerGUID = @Customer
+                  AND NOT EXISTS (SELECT 1 FROM Characters C WHERE C.CustomerGUID = PM.CustomerGUID AND C.CharacterID = PM.CharacterID)",
+                new { Customer = customer }));
+            string[] members = (await Query<string>(@"SELECT C.CharName || ':' || PM.PartyLeader::TEXT FROM PartyMember PM
+                JOIN Party P ON P.CustomerGUID = PM.CustomerGUID AND P.PartyID = PM.PartyID
+                JOIN Characters C ON C.CustomerGUID = PM.CustomerGUID AND C.CharacterID = PM.CharacterID
+                WHERE PM.CustomerGUID = @Customer AND P.PartyGuid = @PartyGuid",
+                new { Customer = customer, PartyGuid = partyGuid })).ToArray();
+            Assert.Equal(new[] { "Real:true" }, members);
+            InvalidOperationException rejected = Assert.IsType<InvalidOperationException>(addFailure);
+            Assert.Equal("Party member character was not found.", rejected.Message);
+        }
+
         // A bot leads a party with two real members. The first real member's character deletion has removed its
         // membership but not committed when the purge runs. Before the fix the purge chose that member as the new
         // leader from what it could see, then skipped its row once the deletion committed, so the remaining member was
@@ -266,6 +315,12 @@ namespace OWSTests.Database
         private Task PutOnMap(Guid customer, string charName) => Execute(
             @"INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID)
             SELECT CustomerGUID, CharacterID, 1 FROM Characters WHERE CustomerGUID = @Customer AND CharName = @CharName",
+            new { Customer = customer, CharName = charName });
+
+        // A row in CharacterOwners, which the purge deletes after the party steps and before the characters.
+        private Task ClaimOwner(Guid customer, string charName) => Execute(
+            @"INSERT INTO CharacterOwners (CustomerGUID, CharacterID, OwnerToken, MapInstanceID, ClaimKind)
+            SELECT CustomerGUID, CharacterID, gen_random_uuid(), 1, 1 FROM Characters WHERE CustomerGUID = @Customer AND CharName = @CharName",
             new { Customer = customer, CharName = charName });
 
         private static async Task LockMapRow(NpgsqlConnection gate, NpgsqlTransaction gateTx, Guid customer, string charName) =>
