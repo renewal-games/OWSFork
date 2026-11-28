@@ -215,6 +215,100 @@ namespace OWSTests.Database
             Assert.Equal(3, await Stat(customerGUID, "Agility"));
         }
 
+        // The zone server's own request bodies, read as model binding reads them: the claim SSGameMode::ClaimCharacter
+        // posts (its CharacterName form, as in PIE; the ticket form takes the same SequencedSaves), and the stats, quest
+        // and ability saves SSPlayerCharacterPersistenceComponent builds once UOWSPlayerControllerComponent::WithOwnerToken
+        // has stamped OwnerToken. A sequenced zone server adds SequencedSaves to the claim, and to each save a SaveSequence
+        // from one counter, taken when the snapshot is built. A is built first and B second; B is delivered and written
+        // first, then A, then A again as a retry with the same numbers. B keeps the keys both carry and A's other keys land.
+        [PostgresFact]
+        public async Task ZoneServerBodies_DeliveredNewestFirst_KeepTheNewerSharedKeys_AndTheOlderOnes()
+        {
+            Guid customerGUID = await SeedCharacter();
+            var header = new HeaderCustomerGUID { CustomerGUID = customerGUID };
+
+            var claim = Bind<ClaimCharacterRequest>("{\"characterName\":\"" + CharName + "\",\"mapInstanceID\":" + OwningZone + ",\"sequencedSaves\":true}");
+            claim.SetData(Owners(), header);
+            var claimed = Assert.IsType<ClaimCharacterResult>(Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(await claim.Handle()).Value);
+            Assert.True(claimed.Success, claimed.ErrorMessage);
+            Guid token = claimed.OwnerToken;
+
+            // Snapshot order: A's three saves take 1-3, B's take 4-6.
+            string StatsBody(long sequence, string stats) =>
+                "{\"characterName\":\"" + CharName + "\",\"characterStats\":[" + stats + "],\"OwnerToken\":\"" + token + "\",\"SaveSequence\":" + sequence + "}";
+            string QuestsBody(long sequence, string quests) =>
+                "{\"characterName\":\"" + CharName + "\",\"characterQuests\":[" + quests + "],\"OwnerToken\":\"" + token + "\",\"SaveSequence\":" + sequence + "}";
+            string AbilitiesBody(long sequence, string abilities) =>
+                "{\"characterName\":\"" + CharName + "\",\"characterAbilities\":[" + abilities + "],\"OwnerToken\":\"" + token + "\",\"SaveSequence\":" + sequence + "}";
+            static string StatJson(string id, int value) => "{\"statIdentifier\":\"" + id + "\",\"value\":" + value + "}";
+            static string QuestJson(string id, string journal) =>
+                "{\"questIDTag\":\"" + id + "\",\"questJournalTagContainer\":\"" + journal + "\",\"customData\":\"\",\"questClassName\":\"\"}";
+            static string AbilityJson(string id, int level) =>
+                "{\"abilityIDTag\":\"" + id + "\",\"currentAbilityLevel\":" + level + ",\"actualAbilityLevel\":" + level + ",\"customData\":\"\"}";
+
+            string[] a =
+            {
+                StatsBody(1, StatJson("Strength", 10) + "," + StatJson("Agility", 3)),
+                QuestsBody(2, QuestJson("Quest.Main", "Step1") + "," + QuestJson("Quest.Side", "Started")),
+                AbilitiesBody(3, AbilityJson("Ability.Fire", 1) + "," + AbilityJson("Ability.Ice", 2))
+            };
+            string[] b =
+            {
+                StatsBody(4, StatJson("Strength", 11)),
+                QuestsBody(5, QuestJson("Quest.Main", "Step2")),
+                AbilitiesBody(6, AbilityJson("Ability.Fire", 2))
+            };
+
+            foreach (string body in b.Concat(a).Concat(a))
+            {
+                AssertWritten(await SendZoneServerSave(body, header));
+            }
+
+            Assert.Equal(11, await Stat(customerGUID, "Strength"));
+            Assert.Equal(3, await Stat(customerGUID, "Agility"));
+            Assert.Equal("Step2", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal("Started", await Journal(customerGUID, "Quest.Side"));
+            Assert.Equal(2, await AbilityLevel(customerGUID, "Ability.Fire"));
+            Assert.Equal(2, await AbilityLevel(customerGUID, "Ability.Ice"));
+
+            // The same bodies without the sequence fields, as today's zone server sends them: the token is ordered by
+            // receipt, so A, received last, puts Strength back to 10 (the client half of issue #247 is still open).
+            customerGUID = await SeedCharacter();
+            header = new HeaderCustomerGUID { CustomerGUID = customerGUID };
+            claim = Bind<ClaimCharacterRequest>("{\"characterName\":\"" + CharName + "\",\"mapInstanceID\":" + OwningZone + "}");
+            claim.SetData(Owners(), header);
+            claimed = Assert.IsType<ClaimCharacterResult>(Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(await claim.Handle()).Value);
+            Assert.True(claimed.Success, claimed.ErrorMessage);
+            string Today(string body) => body.Replace(token.ToString(), claimed.OwnerToken.ToString())
+                .Replace(",\"SaveSequence\":", ",\"Unused\":");
+            AssertWritten(await SendZoneServerSave(Today(b[0]), header));
+            AssertWritten(await SendZoneServerSave(Today(a[0]), header));
+            Assert.Equal(10, await Stat(customerGUID, "Strength"));
+        }
+
+        private static readonly System.Text.Json.JsonSerializerOptions Web = new(System.Text.Json.JsonSerializerDefaults.Web);
+
+        private static T Bind<T>(string body) => System.Text.Json.JsonSerializer.Deserialize<T>(body, Web);
+
+        private Task<SuccessAndErrorMessage> SendZoneServerSave(string body, HeaderCustomerGUID header)
+        {
+            if (body.Contains("\"characterStats\""))
+            {
+                var stats = Bind<UpdateCharacterStatsRequest>(body);
+                stats.SetData(Characters(), header);
+                return stats.Handle();
+            }
+            if (body.Contains("\"characterQuests\""))
+            {
+                var quests = Bind<UpdateCharacterQuestsRequest>(body);
+                quests.SetData(Characters(), header);
+                return quests.Handle();
+            }
+            var abilities = Bind<UpdateCharacterAbilitiesRequest>(body);
+            abilities.SetData(Characters(), header);
+            return abilities.Handle();
+        }
+
         private static Task AssertRequired(SuccessAndErrorMessage reply)
         {
             Assert.False(reply.Success);
