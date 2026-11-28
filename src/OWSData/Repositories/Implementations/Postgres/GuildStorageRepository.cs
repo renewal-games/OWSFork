@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Data;
 using System.Data.Common;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 using Dapper;
 using Microsoft.Extensions.Options;
@@ -17,7 +19,9 @@ namespace OWSData.Repositories.Implementations.Postgres
     /// <summary>
     /// Guild storage as a transfer the server owns (code issue #188). The caller names only what to move; the
     /// character, its membership, the bag it comes from or goes to, and the stored balance are all read and changed
-    /// here, under the same locks, in one transaction.
+    /// here, under the same locks, in one transaction. A transfer is only for a character no zone server holds (the bag a
+    /// zone server holds in memory would overwrite it), and it fences off any older copy by revoking its owner token. Each
+    /// transfer carries a TransferID, and its receipt commits with it, so a retry never moves the items twice.
     /// </summary>
     public class GuildStorageRepository : IGuildStorageRepository
     {
@@ -112,6 +116,24 @@ namespace OWSData.Repositories.Implementations.Postgres
                 WHERE GM.CustomerGUID = @CustomerGUID AND GM.GuildID = @GuildID
                 ORDER BY C.CharName";
 
+        // A committed transfer's receipt, keyed by the caller's character and the TransferID it chose. Read and written
+        // with the character row locked, so a retry waits for the attempt it repeats and then sees its receipt.
+        private const string GetReceipt = @"SELECT RequestDigest, EconomyRevision
+                FROM GuildStorageTransferReceipts
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND TransferID = @TransferID";
+
+        private const string InsertReceipt = @"INSERT INTO GuildStorageTransferReceipts
+                (CustomerGUID, CharacterID, TransferID, RequestDigest, GuildID, StorageVersion, EconomyRevision)
+                VALUES (@CustomerGUID, @CharacterID, @TransferID, @RequestDigest, @GuildID, @StorageVersion, @EconomyRevision)";
+
+        // Receipts outlive any retry by far; older ones of this character are dropped as it makes new transfers.
+        private const string PruneReceipts = @"DELETE FROM GuildStorageTransferReceipts
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
+                  AND CreatedAt < NOW() - make_interval(days => @ReceiptDays)";
+
+        /// <summary>How long a transfer's receipt is kept, so how long a retry of it is recognised.</summary>
+        public const int ReceiptRetentionDays = 7;
+
         private readonly IOptions<StorageOptions> _storageOptions;
 
         public GuildStorageRepository(IOptions<StorageOptions> storageOptions)
@@ -150,6 +172,12 @@ namespace OWSData.Repositories.Implementations.Postgres
             public long StorageVersion { get; set; }
         }
 
+        private sealed class ReceiptRow
+        {
+            public string RequestDigest { get; set; }
+            public long EconomyRevision { get; set; }
+        }
+
         public async Task<GuildStorageSnapshot> GetSnapshotForCharacter(GuildStorageCaller caller)
         {
             if (caller == null || caller.CharacterID <= 0 || caller.UserGUID == Guid.Empty)
@@ -174,16 +202,17 @@ namespace OWSData.Repositories.Implementations.Postgres
             return snapshot;
         }
 
-        public async Task<GuildStorageTransferResult> Transfer(GuildStorageCaller caller, Guid guildGuid, bool deposit,
+        public async Task<GuildStorageTransferResult> Transfer(GuildStorageCaller caller, Guid transferID, Guid guildGuid, bool deposit,
             IReadOnlyList<GuildStorageTransferItem> items)
         {
             List<GuildStorageTransferItem> stacks = Normalize(items);
-            if (stacks == null || caller == null || caller.CharacterID <= 0 || caller.UserGUID == Guid.Empty)
+            if (stacks == null || caller == null || caller.CharacterID <= 0 || caller.UserGUID == Guid.Empty || transferID == Guid.Empty)
             {
                 return Fail("bad_request");
             }
 
             Guid customerGUID = caller.CustomerGUID;
+            string digest = RequestDigest(guildGuid, deposit, stacks);
             await using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
             await using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -196,6 +225,33 @@ namespace OWSData.Repositories.Implementations.Postgres
                 {
                     await tx.RollbackAsync();
                     return Fail("not_owner");
+                }
+
+                var characterArgs = new { CustomerGUID = customerGUID, CharacterID = characterID.Value };
+
+                // A retry of a transfer that already committed (its response was lost, or its deadline passed) gets that
+                // outcome back and moves nothing. The same TransferID for a different transfer is refused.
+                ReceiptRow receipt = await conn.QuerySingleOrDefaultAsync<ReceiptRow>(GetReceipt,
+                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value, TransferID = transferID },
+                    transaction: tx, commandType: CommandType.Text);
+                if (receipt != null)
+                {
+                    await tx.RollbackAsync();
+                    return receipt.RequestDigest == digest
+                        ? new GuildStorageTransferResult { Success = true, Replayed = true, NewEconomyRevision = receipt.EconomyRevision }
+                        : Fail("transfer_id_reused");
+                }
+
+                // A zone server holding this character has its bag in memory and saves it whole, so a transfer then would
+                // be undone by its next save, or by a shop write built from that bag. Storage is for a character no zone
+                // server holds; one that may still hold an older copy is fenced off below.
+                bool inWorld = await conn.ExecuteScalarAsync<bool>(CharacterOwnersRepository.HeldInWorldSql,
+                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value, LeaseSeconds = CharacterOwnersRepository.OwnershipLeaseSeconds },
+                    transaction: tx, commandType: CommandType.Text);
+                if (inWorld)
+                {
+                    await tx.RollbackAsync();
+                    return Fail("in_world");
                 }
 
                 int? guildID = await conn.QuerySingleOrDefaultAsync<int?>(LockMembership,
@@ -228,18 +284,35 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
-                // The bag changed outside the zone server's save, so a zone server on the revision protocol must see its
-                // snapshot as stale rather than write the pre-transfer bag back over this. BagSaveNeedsRevision makes the
-                // bag-save paths refuse a revision-less save for this character too, whatever the character persistence
-                // API's RequireExpectedRevision says: the zone server may still hold the pre-transfer bag.
-                var characterArgs = new { CustomerGUID = customerGUID, CharacterID = characterID.Value };
+                // The bag changed outside any zone server. A copy loaded before this (a session that logged out but
+                // whose token still writes, a zone server that stopped confirming) would save its older bag, wallet or shop
+                // over it, whatever revision it had adopted since. Its owner token is replaced by one nobody holds, so
+                // every write it sends is refused as stale_owner; the next claim loads this bag. The revision bump also
+                // tells any revision-carrying save that the bag moved.
+                await conn.ExecuteAsync(CharacterOwnersRepository.FenceOwnerSql,
+                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value, UnheldToken = Guid.NewGuid() },
+                    transaction: tx, commandType: CommandType.Text);
                 long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevision,
-                    characterArgs, transaction: tx, commandType: CommandType.Text);
-                await conn.ExecuteAsync(PlayerShopQueries.SetBagSaveNeedsRevision,
                     characterArgs, transaction: tx, commandType: CommandType.Text);
 
                 long storageVersion = await conn.ExecuteScalarAsync<long>(BumpStorageVersion,
                     new { CustomerGUID = customerGUID, GuildID = guildID.Value },
+                    transaction: tx, commandType: CommandType.Text);
+
+                await conn.ExecuteAsync(PruneReceipts,
+                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value, ReceiptDays = ReceiptRetentionDays },
+                    transaction: tx, commandType: CommandType.Text);
+                await conn.ExecuteAsync(InsertReceipt,
+                    new
+                    {
+                        CustomerGUID = customerGUID,
+                        CharacterID = characterID.Value,
+                        TransferID = transferID,
+                        RequestDigest = digest,
+                        GuildID = guildID.Value,
+                        StorageVersion = storageVersion,
+                        EconomyRevision = newRevision
+                    },
                     transaction: tx, commandType: CommandType.Text);
 
                 var result = new GuildStorageTransferResult
@@ -440,6 +513,23 @@ namespace OWSData.Repositories.Implementations.Postgres
                 .ThenBy(t => t.Key.Item2, StringComparer.Ordinal)
                 .Select(t => new GuildStorageTransferItem { ItemIDTag = t.Key.Item1, CustomData = t.Key.Item2, Quantity = (int)t.Value })
                 .ToList();
+        }
+
+        /// <summary>
+        /// What a transfer asked for, as its receipt records it: the guild, the direction and the normalized stacks. Each
+        /// text field is length-prefixed, so no two different requests share a digest.
+        /// </summary>
+        private static string RequestDigest(Guid guildGuid, bool deposit, IEnumerable<GuildStorageTransferItem> stacks)
+        {
+            var text = new StringBuilder();
+            text.Append(guildGuid.ToString("N")).Append(deposit ? "|deposit" : "|withdraw");
+            foreach (GuildStorageTransferItem stack in stacks)
+            {
+                text.Append('|').Append(stack.ItemIDTag.Length).Append(':').Append(stack.ItemIDTag)
+                    .Append('|').Append(stack.CustomData.Length).Append(':').Append(stack.CustomData)
+                    .Append('|').Append(stack.Quantity);
+            }
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
         }
 
         private static GuildStorageTransferResult Fail(string reasonCode) =>

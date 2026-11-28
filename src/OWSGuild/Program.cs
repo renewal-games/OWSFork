@@ -82,9 +82,6 @@ builder.Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName).B
 builder.Services.Configure<OWSShared.Options.PublicAPIOptions>(builder.Configuration.GetSection(OWSShared.Options.PublicAPIOptions.SectionName));
 builder.Services.Configure<OWSShared.Options.APIPathOptions>(builder.Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName));
 builder.Services.AddPostgresStorage(builder.Configuration);
-// Guild storage stays closed until RequireExpectedRevision is on: turn it on once the zone server sends ExpectedRevision
-// (GuildService.TransferStorage, docs/mvp-hardening-spec.md item 3).
-builder.Services.Configure<OWSShared.Options.EconomyOptions>(builder.Configuration.GetSection(OWSShared.Options.EconomyOptions.SectionName));
 
 // Register And Validate External Login Provider Options
 // services.ConfigureAndValidate<EpicOnlineServicesOptions>(ExternalLoginProviderOptions.EpicOnlineServices, Configuration.GetSection($"{ExternalLoginProviderOptions.SectionName}:{ExternalLoginProviderOptions.EpicOnlineServices}"));

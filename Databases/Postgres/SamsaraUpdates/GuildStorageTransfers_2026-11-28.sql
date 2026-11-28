@@ -18,10 +18,16 @@
 -- Guild.StorageVersion goes up by one with every transfer, under the guild row lock, so storage snapshots sent to
 -- the members can be put in commit order.
 --
--- Characters.BagSaveNeedsRevision is set by a transfer. From then on a whole-bag save for that character
--- (UpdateCharacterInventory, the bag half of UpdateCharacterData) must carry the EconomyRevision it was computed
--- from, whatever the character persistence API's OWSEconomyConfig:RequireExpectedRevision says: a revision-less
--- save could be the zone server's pre-transfer bag, and writing it would re-mint a deposit or erase a withdrawal.
+-- A transfer is refused while a zone server may hold the character, and it replaces the character's owner token with
+-- one nobody holds (CharacterOwners, creating the row if needed), so an older copy's bag cannot be saved over it. That
+-- needs no column here. An earlier draft of this script added Characters.BagSaveNeedsRevision for the same purpose;
+-- nothing reads it any more, so it is dropped where that draft ran.
+--
+-- GuildStorageTransferReceipts holds one row per committed transfer, keyed by the caller's character and the
+-- TransferID the client chose, written in the transfer's transaction. A retry of the same TransferID (a lost response,
+-- a passed deadline) finds it and moves nothing; a different request under that ID is refused. RequestDigest is the
+-- SHA-256 of the guild, direction and normalized stacks. Receipts older than 7 days are pruned per character by that
+-- character's later transfers.
 --
 -- Nothing wrote GuildStorage before this change, so there is no data to carry over; the statements below still
 -- keep any existing rows. Idempotent: safe to run more than once, and on a database that ran the earlier draft of
@@ -56,4 +62,19 @@ CREATE INDEX IF NOT EXISTS IX_GuildStorage_Stack
 
 ALTER TABLE Guild ADD COLUMN IF NOT EXISTS StorageVersion BIGINT NOT NULL DEFAULT 0;
 
-ALTER TABLE Characters ADD COLUMN IF NOT EXISTS BagSaveNeedsRevision BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE Characters DROP COLUMN IF EXISTS BagSaveNeedsRevision;
+
+CREATE TABLE IF NOT EXISTS GuildStorageTransferReceipts
+(
+    CustomerGUID    UUID        NOT NULL,
+    CharacterID     INT         NOT NULL,
+    TransferID      UUID        NOT NULL,
+    RequestDigest   TEXT        NOT NULL,
+    GuildID         INT         NOT NULL,
+    StorageVersion  BIGINT      NOT NULL,
+    EconomyRevision BIGINT      NOT NULL,
+    CreatedAt       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT PK_GuildStorageTransferReceipts PRIMARY KEY (CustomerGUID, CharacterID, TransferID),
+    CONSTRAINT FK_GuildStorageTransferReceipts_Characters FOREIGN KEY (CustomerGUID, CharacterID)
+        REFERENCES Characters (CustomerGUID, CharacterID) ON DELETE CASCADE
+);

@@ -53,7 +53,7 @@ namespace OWSTests.Database
             Assert.Equal(StatusCode.InvalidArgument, ex.StatusCode);
 
             // The repository refuses it too, whoever calls it.
-            GuildStorageTransferResult direct = await world.Repository.Transfer(world.Caller("A"), world.G, false,
+            GuildStorageTransferResult direct = await world.Repository.Transfer(world.Caller("A"), Guid.NewGuid(), world.G, false,
                 new[] { new GuildStorageTransferItem { ItemIDTag = Potion, Quantity = -5, CustomData = "" } });
             Assert.False(direct.Success);
             Assert.Equal("bad_request", direct.ReasonCode);
@@ -114,7 +114,7 @@ namespace OWSTests.Database
             GuildStorageCaller forged = world.Caller("A");
             forged.UserGUID = world.Caller("B").UserGUID;
 
-            GuildStorageTransferResult result = await world.Repository.Transfer(forged, world.G, true,
+            GuildStorageTransferResult result = await world.Repository.Transfer(forged, Guid.NewGuid(), world.G, true,
                 new[] { new GuildStorageTransferItem { ItemIDTag = Potion, Quantity = 5, CustomData = "" } });
 
             Assert.False(result.Success);
@@ -211,59 +211,212 @@ namespace OWSTests.Database
         }
 
         /// <summary>
-        /// The zone server still holds the pre-transfer bag and saves it afterwards, by each bag-saving path, revision-less
-        /// and with the revision it last saw. Every such save is refused whether or not the character persistence API
-        /// itself requires a revision: the transfer marked the character, so a deposit is not re-minted and a withdrawal
-        /// is not erased even when the two services' RequireExpectedRevision settings differ.
+        /// A zone server that may hold the character keeps its bag in memory and saves it whole, so a transfer then would
+        /// be undone. Each sign that one does refuses the transfer before anything moves, and leaves the owner's token.
         /// </summary>
         [PostgresTheory]
-        [InlineData(true, true)]
-        [InlineData(false, true)]
-        [InlineData(true, false)]
-        [InlineData(false, false)]
-        public async Task PreTransferBagSnapshot_CannotOverwriteTheTransfer(bool deposit, bool persistenceRequiresRevision)
+        [InlineData("live_owner", true)]
+        [InlineData("live_owner", false)]
+        [InlineData("handover", true)]
+        [InlineData("on_map_instance", false)]
+        [InlineData("recent_position", true)]
+        public async Task TransferWhileAZoneServerMayHoldTheCharacter_IsRefused_AndNothingMoves(string held, bool deposit)
         {
             var world = await World.Create(_databases);
-            if (deposit)
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.Store(Potion, 10);
+            Guid token = await world.Claim("A");
+            switch (held)
             {
-                await world.PutInBag("A", Potion, 7, slot: 0);
+                case "live_owner":
+                    break; // a claim counts as a confirmation
+                case "handover":
+                    await world.Execute(@"UPDATE CharacterOwners SET LastConfirmedAt = NOW() - INTERVAL '1 minute',
+                            PreviousOwnerToken = @Other, PreviousOwnerUntil = NOW() + INTERVAL '20 seconds'
+                        WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID", new { Other = Guid.NewGuid() }, "A");
+                    break;
+                case "on_map_instance":
+                    await world.EndSession("A", token);
+                    await world.Execute(@"INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID)
+                        VALUES (@Customer, @CharacterID, 1)", null, "A");
+                    break;
+                case "recent_position":
+                    await world.EndSession("A", token);
+                    await world.Execute(@"INSERT INTO LivePositions (CustomerGUID, CharacterName, MapInstanceID, MapName, X, Y, Z, UpdatedAt)
+                        VALUES (@Customer, 'a', 1, 'TestMap', 0, 0, 0, NOW())", null, "A");
+                    break;
             }
-            else
-            {
-                await world.Store(Potion, 10);
-            }
-            long before = await world.Revision("A");
-            var snapshot = await world.Snapshot("A");
+            long revision = await world.Revision("A");
 
-            await world.Send("A", deposit, Potion, deposit ? 5 : 4);
-            int bagAfter = deposit ? 2 : 4;
-            int storedAfter = deposit ? 5 : 6;
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit, Potion, 3));
+
+            Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
+            Assert.Equal(7, await world.InBag("A", Potion));
+            Assert.Equal(10, await world.Stored(Potion));
+            Assert.Equal(revision, await world.Revision("A"));
+            Assert.Equal(token, await world.OwnerToken("A"));
+        }
+
+        /// <summary>
+        /// The reviewer's case. A zone server loaded A's bag under owner token T, and A has left the world, but T still
+        /// writes (logout keeps it, so late saves land). After the transfer that copy tries every write it has: a currency
+        /// save, which before this change advanced the shared revision without reloading the bag, then its pre-transfer
+        /// bag by both bag-save paths, with no revision, the old one, and the fresh one it would adopt from that currency
+        /// save. All are refused as stale_owner, so no deposit is re-minted and no withdrawal erased. A new claim loads
+        /// the changed bag and saves normally.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ZoneCopyLoadedBeforeTheTransfer_CannotWriteAfterIt_EvenWithAFreshRevision(bool deposit)
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.Store(Potion, 10);
+            Guid token = await world.Claim("A");
+            List<UpdateCharacterInventory> zoneBag = await world.Snapshot("A");
+            long loadedRevision = await world.Revision("A");
+            await world.EndSession("A", token);
+
+            await world.Send("A", deposit, Potion, 3);
+            int bagAfter = deposit ? 4 : 10;
+            int storedAfter = deposit ? 13 : 7;
+            long revisionAfter = await world.Revision("A");
+            Assert.True(revisionAfter > loadedRevision);
+
+            UpdateCharacterCurrencyResponse currency = await world.CharactersRepository().UpdateCharacterCurrency(world.Customer, "A", 500, token, revisionAfter);
+            Assert.False(currency.Success);
+            Assert.Equal("stale_owner", currency.ReasonCode);
+            Assert.Equal(revisionAfter, await world.Revision("A"));
+
+            var lenient = new EconomyOptions { RequireExpectedRevision = false };
+            foreach (long? sentRevision in new long?[] { null, loadedRevision, revisionAfter })
+            {
+                foreach (Guid? sentToken in new Guid?[] { token, null })
+                {
+                    UpdateCharacterInventoryResponse inventorySave = await world.InventorySave("A", zoneBag, sentRevision, lenient, sentToken).Handle();
+                    UpdateCharacterDataResponse dataSave = await world.DataSave("A", zoneBag, sentRevision, lenient, sentToken).Handle();
+
+                    Assert.False(inventorySave.Success);
+                    Assert.Equal("stale_owner", inventorySave.ReasonCode);
+                    Assert.Equal("stale_owner", dataSave.ReasonCode);
+                }
+            }
             Assert.Equal(bagAfter, await world.InBag("A", Potion));
             Assert.Equal(storedAfter, await world.Stored(Potion));
 
-            var persistence = new EconomyOptions { RequireExpectedRevision = persistenceRequiresRevision };
-            foreach (long? sentRevision in new long?[] { null, before })
-            {
-                UpdateCharacterInventoryResponse inventorySave = await world.InventorySave("A", snapshot, sentRevision, persistence).Handle();
-                UpdateCharacterDataResponse dataSave = await world.DataSave("A", snapshot, sentRevision, persistence).Handle();
-
-                string expected = sentRevision == null ? "revision_required" : "stale_revision";
-                Assert.False(inventorySave.Success);
-                Assert.Equal(expected, inventorySave.ReasonCode);
-                Assert.Equal(expected, dataSave.ReasonCode);
-                Assert.Equal(bagAfter, await world.InBag("A", Potion));
-                Assert.Equal(storedAfter, await world.Stored(Potion));
-            }
-
-            // A zone server that resyncs to the bumped revision saves normally again.
-            long current = await world.Revision("A");
-            Assert.True(current > before);
-            UpdateCharacterInventoryResponse resyncedSave = await world.InventorySave("A", await world.Snapshot("A"), current, persistence).Handle();
-            Assert.True(resyncedSave.Success, resyncedSave.ReasonCode);
+            Guid next = await world.Claim("A");
+            List<UpdateCharacterInventory> loaded = await world.Snapshot("A");
+            UpdateCharacterInventoryResponse save = await world.InventorySave("A", loaded, await world.Revision("A"), lenient, next).Handle();
+            Assert.True(save.Success, save.ReasonCode);
             Assert.Equal(bagAfter, await world.InBag("A", Potion));
         }
 
-        /// <summary>Only a character a transfer touched needs the revision; everyone else keeps saving as before.</summary>
+        /// <summary>
+        /// A character nobody has claimed takes any token's saves. The transfer gives it an owner nobody holds, so a
+        /// token-less copy of the pre-transfer bag (a build from before owner tokens) cannot be saved over it either.
+        /// </summary>
+        [PostgresFact]
+        public async Task CharacterNobodyClaimed_IsFencedByTheTransferToo()
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            List<UpdateCharacterInventory> zoneBag = await world.Snapshot("A");
+            Assert.Null(await world.OwnerToken("A"));
+
+            await world.Send("A", deposit: true, Potion, 5);
+
+            Assert.NotNull(await world.OwnerToken("A"));
+            var lenient = new EconomyOptions { RequireExpectedRevision = false };
+            UpdateCharacterInventoryResponse save = await world.InventorySave("A", zoneBag, await world.Revision("A"), lenient).Handle();
+            Assert.Equal("stale_owner", save.ReasonCode);
+            Assert.Equal(2, await world.InBag("A", Potion));
+            Assert.Equal(5, await world.Stored(Potion));
+        }
+
+        /// <summary>
+        /// The transfer committed but its response never arrived, so the client retries the same transfer ID. The retry
+        /// succeeds without moving anything, bumping either version or notifying anyone again, even though A has since
+        /// entered the world.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RetryOfACommittedTransfer_ReturnsItsOutcome_AndMovesNothingAgain(bool deposit)
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 10, slot: 0);
+            await world.Store(Potion, 10);
+            using var b = Register(world.Customer, world.Id("B"));
+            GuildToSend request = StorageMessage(world.Customer, world.G, deposit, Potion, 4);
+
+            await world.Service().SendGuildMsg(request, world.Context("A"));
+            var bag = await world.Bag("A");
+            int stored = await world.Stored(Potion);
+            long revision = await world.Revision("A");
+            long storageVersion = await world.StorageVersion();
+            await world.Execute(@"INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID)
+                VALUES (@Customer, @CharacterID, 1)", null, "A");
+
+            await world.Service().SendGuildMsg(request.Clone(), world.Context("A"));
+            GuildStorageTransferResult direct = await world.Repository.Transfer(world.Caller("A"),
+                Guid.Parse(request.GuildBank.GuildStorageTransferId), world.G, deposit,
+                new[] { new GuildStorageTransferItem { ItemIDTag = Potion, Quantity = 4, CustomData = "" } });
+
+            Assert.True(direct.Success);
+            Assert.True(direct.Replayed);
+            Assert.Equal(revision, direct.NewEconomyRevision);
+            Assert.Equal(bag, await world.Bag("A"));
+            Assert.Equal(stored, await world.Stored(Potion));
+            Assert.Equal(deposit ? 14 : 6, stored);
+            Assert.Equal(revision, await world.Revision("A"));
+            Assert.Equal(storageVersion, await world.StorageVersion());
+            Assert.Single(await b.Delivered());
+        }
+
+        /// <summary>A used transfer ID names that transfer only: a different one under it is refused and moves nothing.</summary>
+        [PostgresTheory]
+        [InlineData(true, 5)]   // same direction, another quantity
+        [InlineData(false, 4)]  // same quantity, the other direction
+        public async Task TransferIdReusedForADifferentTransfer_IsAlreadyExists_AndNothingMoves(bool secondDeposit, int secondQuantity)
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 10, slot: 0);
+            await world.Store(Potion, 10);
+            GuildToSend first = StorageMessage(world.Customer, world.G, true, Potion, 4);
+            await world.Service().SendGuildMsg(first, world.Context("A"));
+            long storageVersion = await world.StorageVersion();
+
+            GuildToSend second = StorageMessage(world.Customer, world.G, secondDeposit, Potion, secondQuantity);
+            second.GuildBank.GuildStorageTransferId = first.GuildBank.GuildStorageTransferId;
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Service().SendGuildMsg(second, world.Context("A")));
+
+            Assert.Equal(StatusCode.AlreadyExists, ex.StatusCode);
+            Assert.Equal(6, await world.InBag("A", Potion));
+            Assert.Equal(14, await world.Stored(Potion));
+            Assert.Equal(storageVersion, await world.StorageVersion());
+        }
+
+        /// <summary>A receipt belongs to the character that made the transfer; another member's same ID is its own transfer.</summary>
+        [PostgresFact]
+        public async Task TransferIds_AreScopedToTheCallersCharacter()
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 10, slot: 0);
+            await world.PutInBag("B", Potion, 10, slot: 0);
+            GuildToSend fromA = StorageMessage(world.Customer, world.G, true, Potion, 4);
+            await world.Service().SendGuildMsg(fromA, world.Context("A"));
+
+            GuildToSend fromB = StorageMessage(world.Customer, world.G, true, Potion, 4);
+            fromB.GuildBank.GuildStorageTransferId = fromA.GuildBank.GuildStorageTransferId;
+            await world.Service().SendGuildMsg(fromB, world.Context("B"));
+
+            Assert.Equal(6, await world.InBag("A", Potion));
+            Assert.Equal(6, await world.InBag("B", Potion));
+            Assert.Equal(8, await world.Stored(Potion));
+        }
+
+        /// <summary>Only the character a transfer touched is fenced; everyone else keeps saving as before.</summary>
         [PostgresFact]
         public async Task CharacterThatNeverUsedStorage_StillSavesWithoutARevision()
         {
@@ -643,20 +796,65 @@ namespace OWSTests.Database
                     new { Customer, CharInventoryID = _characters[character].CharInventoryID, Size = size });
             }
 
-            private CharactersRepository Characters() => new CharactersRepository(Options);
+            public CharactersRepository CharactersRepository() => new CharactersRepository(Options);
+
+            /// <summary>A zone server's api/Characters/ClaimCharacter for this character; returns its owner token.</summary>
+            public async Task<Guid> Claim(string character)
+            {
+                ClaimCharacterResult claim = await new CharacterOwnersRepository(Options).ClaimByName(Customer, character, 1);
+                Assert.True(claim.Success, claim.ErrorMessage);
+                Assert.Equal(0, claim.HandoverSeconds);
+                return claim.OwnerToken;
+            }
+
+            /// <summary>The owner's PlayerLogout: no longer live, but its token still writes (late saves land).</summary>
+            public Task EndSession(string character, Guid ownerToken) =>
+                new CharacterOwnersRepository(Options).EndOwnerSession(Customer, character, ownerToken);
+
+            public async Task<Guid?> OwnerToken(string character)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                return await connection.ExecuteScalarAsync<Guid?>(
+                    "SELECT OwnerToken FROM CharacterOwners WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID",
+                    new { Customer, CharacterID = _characters[character].CharacterID });
+            }
+
+            /// <summary>Runs <paramref name="sql"/> with @Customer and @CharacterID (of <paramref name="character"/>) bound.</summary>
+            public async Task Execute(string sql, object args, string character)
+            {
+                var parameters = new DynamicParameters(args);
+                parameters.Add("Customer", Customer);
+                parameters.Add("CharacterID", _characters[character].CharacterID);
+                await using var connection = new NpgsqlConnection(_connectionString);
+                await connection.ExecuteAsync(sql, parameters);
+            }
+
+            public async Task<long> StorageVersion()
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                return await connection.ExecuteScalarAsync<long>(
+                    "SELECT StorageVersion FROM Guild WHERE CustomerGUID = @Customer AND GuildID = @GuildID",
+                    new { Customer, GuildID = GuildIdG });
+            }
 
             /// <summary>The zone server's api/Characters/UpdateCharacterInventory save.</summary>
             public UpdateCharacterInventoryRequest InventorySave(string character, List<UpdateCharacterInventory> bag, long? expectedRevision,
-                EconomyOptions economy)
+                EconomyOptions economy, Guid? ownerToken = null)
             {
-                var request = new UpdateCharacterInventoryRequest { CharacterName = character, Inventory = bag, ExpectedRevision = expectedRevision };
-                request.SetData(Characters(), new HeaderCustomerGUID { CustomerGUID = Customer }, economy);
+                var request = new UpdateCharacterInventoryRequest
+                {
+                    CharacterName = character,
+                    Inventory = bag,
+                    ExpectedRevision = expectedRevision,
+                    OwnerToken = ownerToken
+                };
+                request.SetData(CharactersRepository(), new HeaderCustomerGUID { CustomerGUID = Customer }, economy);
                 return request;
             }
 
             /// <summary>The zone server's periodic api/Characters/UpdateCharacterData autosave.</summary>
             public UpdateCharacterDataRequest DataSave(string character, List<UpdateCharacterInventory> bag, long? expectedRevision,
-                EconomyOptions economy)
+                EconomyOptions economy, Guid? ownerToken = null)
             {
                 var request = new UpdateCharacterDataRequest
                 {
@@ -664,9 +862,10 @@ namespace OWSTests.Database
                     CharQuests = new List<UpdateCharacterQuest>(),
                     CharInventory = bag,
                     CharStats = new List<UpdateCharacterStats>(),
-                    ExpectedRevision = expectedRevision
+                    ExpectedRevision = expectedRevision,
+                    OwnerToken = ownerToken
                 };
-                request.SetData(Characters(), new HeaderCustomerGUID { CustomerGUID = Customer }, economy);
+                request.SetData(CharactersRepository(), new HeaderCustomerGUID { CustomerGUID = Customer }, economy);
                 return request;
             }
 

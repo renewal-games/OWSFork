@@ -49,20 +49,47 @@ namespace OWSTests.Guild
             Assert.Empty(storage.Calls);
         }
 
+        /// <summary>A transfer without its own ID could not be told apart from a retry, so it is refused before storage.</summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task WithoutRequiredEconomyRevision_StorageIsClosed_AndNeverReachesStorage(bool deposit)
+        [InlineData("")]
+        [InlineData("not-a-uuid")]
+        [InlineData("00000000-0000-0000-0000-000000000000")]
+        public async Task MissingOrInvalidTransferId_IsInvalidArgument_AndNeverReachesStorage(string transferId)
         {
             var storage = new FakeStorage();
+            GuildToSend message = StorageMessage(Customer, GuildGuid, true, "Item.Potion", 1);
+            message.GuildBank.GuildStorageTransferId = transferId;
+
+            var ex = await Assert.ThrowsAsync<RpcException>(() => CreateService(storage, Session("A", A))
+                .SendGuildMsg(message, new CallContext(Customer)));
+
+            Assert.Equal(StatusCode.InvalidArgument, ex.StatusCode);
+            Assert.Contains("guild_storage_transfer_id", ex.Status.Detail);
+            Assert.Empty(storage.Calls);
+        }
+
+        [Fact]
+        public async Task TransferId_IsPassedToStorage()
+        {
+            var storage = new FakeStorage();
+            GuildToSend message = StorageMessage(Customer, GuildGuid, true, "Item.Potion", 1);
+
+            await CreateService(storage, Session("A", A)).SendGuildMsg(message, new CallContext(Customer));
+
+            Assert.Equal(Guid.Parse(message.GuildBank.GuildStorageTransferId), Assert.Single(storage.Calls).TransferID);
+        }
+
+        /// <summary>A retry of a committed transfer succeeds and notifies nobody: the first attempt already did.</summary>
+        [Fact]
+        public async Task ReplayedTransfer_Succeeds_AndNotifiesNobody()
+        {
+            var storage = new FakeStorage { Fixed = new GuildStorageTransferResult { Success = true, Replayed = true }, Members = { (A, "A") } };
             using var a = Register(Customer, A);
 
-            var ex = await Assert.ThrowsAsync<RpcException>(() => CreateService(storage, Session("A", A), requireExpectedRevision: false)
-                .SendGuildMsg(StorageMessage(Customer, GuildGuid, deposit, "Item.Potion", 1, "A"), new CallContext(Customer)));
+            await CreateService(storage, Session("A", A))
+                .SendGuildMsg(StorageMessage(Customer, GuildGuid, true, "Item.Potion", 1), new CallContext(Customer));
 
-            Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
-            Assert.Contains("RequireExpectedRevision", ex.Status.Detail);
-            Assert.Empty(storage.Calls);
+            Assert.Single(storage.Calls);
             Assert.Empty(await a.Delivered());
         }
 
@@ -120,6 +147,8 @@ namespace OWSTests.Guild
         [InlineData("insufficient_storage", StatusCode.FailedPrecondition)]
         [InlineData("inventory_full", StatusCode.FailedPrecondition)]
         [InlineData("bad_request", StatusCode.InvalidArgument)]
+        [InlineData("in_world", StatusCode.FailedPrecondition)]
+        [InlineData("transfer_id_reused", StatusCode.AlreadyExists)]
         public async Task RepositoryRefusal_MapsToStatus_AndNotifiesNobody(string reason, StatusCode expected)
         {
             var storage = new FakeStorage { Fixed = new GuildStorageTransferResult { Success = false, ReasonCode = reason } };
@@ -258,7 +287,7 @@ namespace OWSTests.Guild
             private long _version;
             private int _snapshotReads;
 
-            public ConcurrentQueue<(GuildStorageCaller Caller, Guid Guild, bool Deposit, IReadOnlyList<GuildStorageTransferItem> Items)> Calls { get; } = new();
+            public ConcurrentQueue<(GuildStorageCaller Caller, Guid TransferID, Guid Guild, bool Deposit, IReadOnlyList<GuildStorageTransferItem> Items)> Calls { get; } = new();
 
             public GuildStorageTransferResult Fixed { get; set; }
             public List<(int CharacterID, string CharName)> Members { get; } = new();
@@ -286,10 +315,10 @@ namespace OWSTests.Guild
                 return Snapshot(SnapshotVersionOverride ?? Interlocked.Read(ref _version));
             }
 
-            public async Task<GuildStorageTransferResult> Transfer(GuildStorageCaller caller, Guid guildGuid, bool deposit,
+            public async Task<GuildStorageTransferResult> Transfer(GuildStorageCaller caller, Guid transferID, Guid guildGuid, bool deposit,
                 IReadOnlyList<GuildStorageTransferItem> items)
             {
-                Calls.Enqueue((caller, guildGuid, deposit, items));
+                Calls.Enqueue((caller, transferID, guildGuid, deposit, items));
                 if (Fixed != null)
                 {
                     return Fixed;
