@@ -45,18 +45,6 @@ namespace OWSData.SQL
                 WHERE CustomerGUID = @CustomerGUID AND CharName = @CharName
                 RETURNING EconomyRevision";
 
-        // Characters.BagSaveNeedsRevision (GuildStorageTransfers_2026-11-28.sql). A guild storage transfer rewrites the
-        // bag outside the zone server's save and sets it; from then on a whole-bag save for that character must carry an
-        // ExpectedRevision, whatever OWSEconomyConfig:RequireExpectedRevision says, because a revision-less save could be
-        // the pre-transfer bag. Read only by revision-less saves, with the Characters row already locked.
-        public static readonly string GetBagSaveNeedsRevision = @"SELECT BagSaveNeedsRevision
-                FROM Characters
-                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
-
-        public static readonly string SetBagSaveNeedsRevision = @"UPDATE Characters
-                SET BagSaveNeedsRevision = TRUE
-                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
-
         public static readonly string GetCharInventoryIDByCharacterID = @"SELECT CI.CharInventoryID
                 FROM CharInventory CI
                 WHERE CI.CharacterID = @CharacterID

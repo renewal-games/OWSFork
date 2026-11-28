@@ -60,8 +60,11 @@ namespace OWSData.Models.Composites
 
         /// <summary>
         /// "" on success. Otherwise nothing was written:
-        /// "bad_request" (empty list, quantity &lt;= 0, missing item ID, totals past int range),
+        /// "bad_request" (empty list, quantity &lt;= 0, missing item ID, totals past int range, empty TransferID),
         /// "not_owner" (the character does not exist or is not the session user's),
+        /// "transfer_id_reused" (this character already committed a different transfer under that TransferID),
+        /// "in_world" (a zone server may hold the character: its owner is live or handing over, it is on a map
+        /// instance, or it sent a position in the last minute),
         /// "not_member" (the character is not in the named guild),
         /// "no_inventory" (the character has no bag row),
         /// "insufficient_items" (deposit: the bag holds less than asked),
@@ -71,10 +74,16 @@ namespace OWSData.Models.Composites
         /// </summary>
         public string ReasonCode { get; set; } = "";
 
-        /// <summary>The guild's storage and members after the transfer, read in its transaction.</summary>
+        /// <summary>
+        /// True when this TransferID had already committed with the same request: nothing moved this time, no version
+        /// changed, and <see cref="Snapshot"/> is null (the original commit already published its update).
+        /// </summary>
+        public bool Replayed { get; set; }
+
+        /// <summary>The guild's storage and members after the transfer, read in its transaction. Null for a replay.</summary>
         public GuildStorageSnapshot Snapshot { get; set; }
 
-        /// <summary>The character's Characters.EconomyRevision after the transfer bumped it.</summary>
+        /// <summary>The character's Characters.EconomyRevision after the transfer bumped it (for a replay, as it committed).</summary>
         public long NewEconomyRevision { get; set; }
     }
 }

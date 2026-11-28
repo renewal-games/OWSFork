@@ -75,6 +75,9 @@ message GuildStorage
 	// Guild.StorageVersion of guild_current_stored_items: one more with every transfer. A stream never receives a
 	// snapshot older than one it already sent; a client that reorders messages keeps the largest.
 	int64 guild_storage_version = 3;
+	// Required on a storage deposit or withdraw: a fresh UUID per transfer, sent again only to retry that same transfer.
+	// A retry of one that committed returns success and moves nothing; a different transfer under a used ID is refused.
+	string guild_storage_transfer_id = 4;
 }
 
 //Client Messages:

@@ -28,20 +28,17 @@ namespace OWSTests.Guild
                 CharacterID = characterID
             };
 
-        /// <param name="requireExpectedRevision">OWSGuild's OWSEconomyConfig:RequireExpectedRevision; storage is closed without it.</param>
-        public static GuildService CreateService(IGuildStorageRepository storage, GetUserSession session, bool requireExpectedRevision = true,
-            ICharactersRepository characters = null)
+        public static GuildService CreateService(IGuildStorageRepository storage, GetUserSession session, ICharactersRepository characters = null)
         {
             var users = DispatchProxy.Create<IUsersRepository, SessionStub>();
             ((SessionStub)(object)users).Session = session;
-            return CreateService(storage, users, requireExpectedRevision, characters);
+            return CreateService(storage, users, characters);
         }
 
-        public static GuildService CreateService(IGuildStorageRepository storage, IUsersRepository users, bool requireExpectedRevision = true,
-            ICharactersRepository characters = null) =>
-            new GuildService(characters ?? DispatchProxy.Create<ICharactersRepository, Unused>(), users, new HeaderCustomerGUID(), storage,
-                Microsoft.Extensions.Options.Options.Create(new EconomyOptions { RequireExpectedRevision = requireExpectedRevision }));
+        public static GuildService CreateService(IGuildStorageRepository storage, IUsersRepository users, ICharactersRepository characters = null) =>
+            new GuildService(characters ?? DispatchProxy.Create<ICharactersRepository, Unused>(), users, new HeaderCustomerGUID(), storage);
 
+        /// <summary>A storage request with a fresh guild_storage_transfer_id; set it again to send a retry.</summary>
         public static GuildToSend StorageMessage(Guid customer, Guid guildGuid, bool deposit, string itemId, int quantity,
             params string[] claimedMembers)
         {
@@ -50,7 +47,7 @@ namespace OWSTests.Guild
                 CustomerGuid = customer.ToString(),
                 GuildAction = deposit ? GuildAction.MessageTypeStorageDeposit : GuildAction.MessageTypeStorageWithdraw,
                 GuildInfo = new GuildInfo { GuildGuid = guildGuid.ToString("N") },
-                GuildBank = new GuildStorage()
+                GuildBank = new GuildStorage { GuildStorageTransferId = Guid.NewGuid().ToString() }
             };
             message.GuildBank.GuildStorageItems.Add(new GuildStorageItem { GuildItemId = itemId, GuildItemQuantity = quantity, GuildItemCustomData = "" });
             foreach (string name in claimedMembers)

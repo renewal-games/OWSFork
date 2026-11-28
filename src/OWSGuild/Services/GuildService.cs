@@ -12,8 +12,6 @@ using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSShared.Interfaces;
 using OWSShared.Grpc;
-using OWSShared.Options;
-using Microsoft.Extensions.Options;
 using Google.Protobuf.WellKnownTypes;
 using GuildServiceApp.Protos;
 using MySqlX.XDevAPI;
@@ -38,19 +36,16 @@ namespace OWSGuild.Service
         private readonly IUsersRepository _usersRepository;
         private readonly IHeaderCustomerGUID _customerGuid;
         private readonly IGuildStorageRepository _guildStorageRepository;
-        private readonly EconomyOptions _economyOptions;
 
         public GuildService(ICharactersRepository charactersRepository,
             IUsersRepository usersRepository,
             IHeaderCustomerGUID customerGuid,
-            IGuildStorageRepository guildStorageRepository,
-            IOptions<EconomyOptions> economyOptions)
+            IGuildStorageRepository guildStorageRepository)
         {
             _charactersRepository = charactersRepository;
             _usersRepository = usersRepository;
             _customerGuid = customerGuid;
             _guildStorageRepository = guildStorageRepository;
-            _economyOptions = economyOptions.Value;
         }
 
         public override async Task RegisterGuild(GuildRegister request, IServerStreamWriter<GuildToSend> responseStream, ServerCallContext context)
@@ -207,22 +202,13 @@ namespace OWSGuild.Service
         /// one transaction, so a deposit has to come out of the bag and a withdrawal can never exceed the stored balance.
         /// The update is queued for the guild's members as the database lists them; request.GuildMembers is ignored.
         /// Once the transaction commits the call succeeds: delivery happens on each member's own stream and cannot fail
-        /// it, so a caller never retries a transfer that already moved the items.
+        /// it. The request names its transfer with guild_storage_transfer_id, and the receipt commits with the transfer, so
+        /// a retry after a lost response or a passed deadline returns success without moving the items again.
+        /// The character must not be in the world: a zone server holding it would save its in-memory bag over the transfer
+        /// (the repository refuses with "in_world" and fences off any older copy).
         /// </summary>
         private async Task TransferStorage(GuildToSend request, Guid customerGuid, GuildStorageCaller caller)
         {
-            // An operator switch, not the safety: open storage once the zone server sends ExpectedRevision on its bag
-            // saves (docs/mvp-hardening-spec.md item 2). A transfer rewrites the bag in the database while the zone server
-            // still holds the old bag in memory; the transfer bumps EconomyRevision and sets
-            // Characters.BagSaveNeedsRevision, and the bag-save paths then refuse that character's revision-less saves
-            // whatever the character persistence API's own RequireExpectedRevision says. Opening storage before the zone
-            // server sends revisions would leave a storage user's bag unsaveable, so it stays closed until then.
-            if (!_economyOptions.RequireExpectedRevision)
-            {
-                throw new RpcException(new Status(StatusCode.FailedPrecondition,
-                    "Guild storage is disabled until inventory saves require an economy revision (OWSEconomyConfig:RequireExpectedRevision)."));
-            }
-
             // With session auth off, or a session whose selected character is not one of its user's, there is no trusted
             // character to debit or credit.
             if (caller == null)
@@ -238,6 +224,12 @@ namespace OWSGuild.Service
             if (request.GuildBank == null || request.GuildBank.GuildStorageItems.Count == 0)
             {
                 throw new RpcException(new Status(StatusCode.InvalidArgument, "No guild storage items to move."));
+            }
+
+            if (!Guid.TryParse(request.GuildBank.GuildStorageTransferId, out Guid transferID) || transferID == Guid.Empty)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument,
+                    "A guild_storage_transfer_id is required: a fresh UUID per transfer, sent again only to retry it."));
             }
 
             var items = new List<GuildStorageTransferItem>();
@@ -262,7 +254,7 @@ namespace OWSGuild.Service
             }
 
             bool deposit = request.GuildAction == GuildAction.MessageTypeStorageDeposit;
-            GuildStorageTransferResult result = await _guildStorageRepository.Transfer(caller, guildGuid, deposit, items);
+            GuildStorageTransferResult result = await _guildStorageRepository.Transfer(caller, transferID, guildGuid, deposit, items);
             if (!result.Success)
             {
                 throw new RpcException(result.ReasonCode switch
@@ -270,6 +262,10 @@ namespace OWSGuild.Service
                     "not_owner" => new Status(StatusCode.PermissionDenied, "That character is not yours."),
                     "not_member" => new Status(StatusCode.PermissionDenied, "Your character is not a member of this guild."),
                     "bad_request" => new Status(StatusCode.InvalidArgument, "Invalid guild storage request."),
+                    "transfer_id_reused" => new Status(StatusCode.AlreadyExists,
+                        "That guild_storage_transfer_id was already used for a different transfer."),
+                    "in_world" => new Status(StatusCode.FailedPrecondition,
+                        "Guild storage is not available while your character is in the world."),
                     "insufficient_items" => new Status(StatusCode.FailedPrecondition, "Your inventory does not hold those items."),
                     "insufficient_storage" => new Status(StatusCode.FailedPrecondition, "Guild storage does not hold those items."),
                     "storage_full" => new Status(StatusCode.FailedPrecondition, "Guild storage cannot hold that many."),
@@ -277,6 +273,12 @@ namespace OWSGuild.Service
                     "no_inventory" => new Status(StatusCode.FailedPrecondition, "Your character has no inventory."),
                     _ => new Status(StatusCode.Internal, "Guild storage transfer failed.")
                 });
+            }
+
+            // A retry of a committed transfer: the first attempt already queued its update.
+            if (result.Replayed)
+            {
+                return;
             }
 
             GuildStorageSnapshot snapshot = result.Snapshot;

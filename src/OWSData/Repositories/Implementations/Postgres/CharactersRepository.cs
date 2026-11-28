@@ -1205,14 +1205,6 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return InventoryFail("stale_owner", character.EconomyRevision);
                 }
 
-                // The request layer refuses a revision-less save only when this service's RequireExpectedRevision is
-                // on. A guild storage transfer has rewritten this bag, so here it is refused regardless of that setting.
-                if (!expectedRevision.HasValue && await BagSaveNeedsRevision(conn, tx, customerGUID, character.CharacterID))
-                {
-                    await tx.RollbackAsync();
-                    return InventoryFail("revision_required", character.EconomyRevision);
-                }
-
                 // Order between the owner's own saves. The row lock makes two bag saves take turns in the
                 // order they reach it, not the order the zone server sent them, and each one replaces the
                 // whole bag: an older save still on its way when the final one commits (a disconnect, a
@@ -1298,13 +1290,6 @@ namespace OWSData.Repositories.Implementations.Postgres
                 throw;
             }
         }
-
-        // Characters.BagSaveNeedsRevision, read with the Characters row locked by the caller's transaction. Set by
-        // GuildStorageRepository.Transfer under the same lock, so a save either sees the flag or commits before the transfer.
-        private static Task<bool> BagSaveNeedsRevision(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID) =>
-            conn.ExecuteScalarAsync<bool>(PlayerShopQueries.GetBagSaveNeedsRevision,
-                new { CustomerGUID = customerGUID, CharacterID = characterID },
-                transaction: tx, commandType: CommandType.Text);
 
         private sealed class SaveOrderRow
         {
@@ -1464,11 +1449,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                 // that moved it past this one may have been a bag-only save that carried no quests or stats.
                 // It is not a failure, so Success stays true. revision_required is decided first, as the
                 // request layer does for UpdateCharacterInventory.
-                // A guild storage transfer makes the revision required for this character whatever the setting says.
                 string bagRefusal = null;
                 long? supersededBy = null;
-                if (expectedRevision == null
-                    && (requireExpectedRevision || await BagSaveNeedsRevision(conn, tx, customerGUID, character.CharacterID)))
+                if (expectedRevision == null && requireExpectedRevision)
                 {
                     bagRefusal = "revision_required";
                 }
