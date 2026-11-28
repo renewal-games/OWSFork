@@ -14,11 +14,12 @@ using Xunit;
 namespace OWSTests.Database
 {
     /// <summary>
-    /// PurgeStressBots against party writes running at the same time. The purge locks the bots' character rows, which a
-    /// party create or add locks for every character it puts into a party, then the Party row of every party a bot is in,
-    /// which every party writer locks first. It decides which parties to delete only after the bots' memberships are gone. Each test fixes the overlap with a row lock held by a gate
-    /// connection, on independent connections at READ COMMITTED, so the result does not depend on timing. The purge
-    /// exists only in the migrated schema.
+    /// PurgeStressBots against party and shop writes running at the same time. The purge takes the bots' party fences,
+    /// an advisory lock a party create or add takes for every character it puts into a party, then the Party row of every
+    /// party a bot is in, which every party writer locks first. It decides which parties to delete only after the bots'
+    /// memberships are gone, and it locks no bot's Characters row before its shop steps. Each test fixes the overlap with
+    /// a row lock held by a gate connection, on independent connections at READ COMMITTED, so the result does not depend
+    /// on timing. The purge exists only in the migrated schema.
     /// </summary>
     public class StressBotPurgePartyTests : IClassFixture<PostgresTestDatabases>
     {
@@ -83,8 +84,8 @@ namespace OWSTests.Database
         // A bot in no party creates one with a real member while the purge is held after its leader handover, at the
         // delete of the bots' memberships. Locking parties alone cannot stop this: the new party was never seen. Before
         // the fix the create committed, the purge removed nothing of it or only the bot leader, and the real member was
-        // left in a party with no leader. With it the create waits on the bot's character row, which the purge locked
-        // before reading any party, and then finds the bot gone.
+        // left in a party with no leader. With it the create waits on the bot's party fence, which the purge took before
+        // reading any party, and then finds the bot gone.
         [PostgresFact]
         public async Task PartyCreatedByABotDuringPurge_IsRefused_AndLeavesNoPartyWithoutALeader()
         {
@@ -145,7 +146,7 @@ namespace OWSTests.Database
         // the bots' memberships and decided which parties to delete, before it deletes the bots' characters. The purge
         // never locks this party: no bot was in it. Before the fix the add committed the bot's membership, which has no
         // foreign key to Characters, and the purge then deleted the bot's character under it. With it the add waits on
-        // the bot's character row and, once the purge commits, finds the bot gone; the real leader's party is untouched.
+        // the bot's party fence and, once the purge commits, finds the bot gone; the real leader's party is untouched.
         [PostgresFact]
         public async Task BotAddedToARealPartyDuringPurge_IsRefused_AndLeavesNoMemberWithoutACharacter()
         {
@@ -188,6 +189,61 @@ namespace OWSTests.Database
             Assert.Equal(new[] { "Real:true" }, members);
             InvalidOperationException rejected = Assert.IsType<InvalidOperationException>(addFailure);
             Assert.Equal("Party member character was not found.", rejected.Message);
+        }
+
+        // A bot's shop is claimed while the purge runs. ClaimEscrow locks the shop, then its owner's Characters row. The
+        // gate holds the shop, so the claim queues on it first and the purge, at its PlayerShops step, queues behind it.
+        // A purge that locked the bots' Characters rows at its start held the owner's row there: once the gate opened,
+        // the claim got the shop and waited for that row while the purge waited for the shop, and PostgreSQL aborted one
+        // of them as a deadlock. With the party fence instead the claim gets the row, commits, and the purge then
+        // deletes the shop and the bot.
+        [PostgresFact]
+        public async Task ShopClaimDuringPurge_BothFinish_WithoutADeadlock()
+        {
+            Guid customer = Guid.NewGuid();
+            await RegisterBot(Users(), customer, 1);
+            int classId = await SeedClass(customer);
+            await SeedCharacter(customer, BotEmail(1), "SSBot1", classId);
+            int botId = await Scalar<int>("SELECT CharacterID FROM Characters WHERE CustomerGUID = @Customer AND CharName = 'SSBot1'",
+                new { Customer = customer });
+            await Execute(@"INSERT INTO CharInventory (CustomerGUID, CharacterID, InventoryName, InventorySize)
+                VALUES (@Customer, @CharacterID, 'Bag', 16)", new { Customer = customer, CharacterID = botId });
+            long shopId = await Scalar<long>(@"INSERT INTO PlayerShops
+                (CustomerGUID, OwnerCharacterID, OwnerUserGUID, OwnerCharName, ShopName, ZoneName, SaleStatus, ProceedsGoldPending)
+                SELECT CustomerGUID, CharacterID, UserGUID, CharName, 'Bot Shop', 'TestMap', 'closed', 5
+                FROM Characters WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID
+                RETURNING PlayerShopID", new { Customer = customer, CharacterID = botId });
+            long revision = await Scalar<long>("SELECT EconomyRevision FROM Characters WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID",
+                new { Customer = customer, CharacterID = botId });
+            await AssertReadCommitted();
+
+            await using var gate = new NpgsqlConnection(Db);
+            await gate.OpenAsync();
+            await using NpgsqlTransaction gateTx = await gate.BeginTransactionAsync();
+            Assert.Single(await gate.QueryAsync<long>("SELECT PlayerShopID FROM PlayerShops WHERE PlayerShopID = @PlayerShopID FOR UPDATE",
+                new { PlayerShopID = shopId }, gateTx));
+
+            Task<ClaimEscrowResult> claim = Shops().ClaimEscrow(customer, new ClaimEscrowInput
+            {
+                OperationId = Guid.NewGuid(), PlayerShopID = shopId, OwnerCharacterID = botId,
+                ClaimGold = true, ClaimXp = true, ExpectedRevision = revision,
+                PostClaimInventory = new List<UpdateCharacterInventory>()
+            });
+            await WaitForLockWaiters(1, claim);
+
+            // Parked at its PlayerShops step, behind the claim.
+            Task<List<(string What, long Removed)>> purge = Purge();
+            await WaitForLockWaiters(2, claim, purge);
+            await gateTx.CommitAsync();
+            Exception[] failures = await Outcomes(claim, purge);
+
+            Assert.Null(failures[0]);
+            Assert.Null(failures[1]);
+            ClaimEscrowResult claimed = await claim;
+            Assert.True(claimed.Success, claimed.ReasonCode);
+            Assert.Equal(5, claimed.GoldClaimed);
+            Assert.Equal(0, await Scalar<int>("SELECT COUNT(*)::INT FROM PlayerShops WHERE PlayerShopID = @PlayerShopID", new { PlayerShopID = shopId }));
+            Assert.Equal(0, await Scalar<int>("SELECT COUNT(*)::INT FROM Characters WHERE CustomerGUID = @Customer", new { Customer = customer }));
         }
 
         // A bot leads a party with two real members. The first real member's character deletion has removed its
@@ -265,6 +321,9 @@ namespace OWSTests.Database
         private UsersRepository Users() =>
             new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = RepositoryConnectionString }),
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<UsersRepository>.Instance);
+
+        private PlayerShopsRepository Shops() =>
+            new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = RepositoryConnectionString }));
 
         private async Task<List<(string What, long Removed)>> Purge()
         {

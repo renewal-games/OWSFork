@@ -535,8 +535,6 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 try
                 {
-                    // Lock the character before its party, the order CharactersRepository.LockJoiningCharacters and
-                    // PurgeStressBots use, so a party add of this character finishes first or finds it gone.
                     int? characterId = await connection.QuerySingleOrDefaultAsync<int?>(
                         @"SELECT C.CharacterID
                         FROM Characters C
@@ -544,13 +542,18 @@ namespace OWSData.Repositories.Implementations.Postgres
                         WHERE C.CustomerGUID = @CustomerGUID
                             AND US.UserSessionGUID = @UserSessionGUID
                             AND " + PostgresQueries.LiveSessionPredicate + @"
-                            AND C.CharName = @CharacterName
-                        FOR UPDATE OF C",
+                            AND C.CharName = @CharacterName",
                         new { CustomerGUID = customerGUID, UserSessionGUID = userSessionGUID, CharacterName = characterName },
                         transaction);
 
                     if (characterId != null)
                     {
+                        // The character's party fence before its parties, the order CharactersRepository.LockJoiningCharacters
+                        // and PurgeStressBots use (PostgresQueries.LockPartyCharacterShared): a party add of this character
+                        // that holds it commits first and is seen below; a later one waits, then finds the character gone.
+                        await connection.ExecuteAsync(PostgresQueries.LockPartyCharacterExclusive,
+                            new { CharacterID = characterId.Value }, transaction);
+
                         // Lock the character's party rows first, as every party write in CharactersRepository does
                         // (LockParty), then read the membership again: a party add, leave or leader change running now
                         // finishes first, so the leader handover and the empty-party delete below see its result. If the

@@ -17,12 +17,14 @@
 -- is left with no members goes. There is no orphan or empty-party sweep beyond that; those touch other owners' rows.
 -- A real buyer's purchase in a bot's shop goes with the shop, as in PurgePIEAccounts.
 --
--- Locks, characters before parties as every party writer takes them: first the bots' Characters rows, which
--- CharactersRepository.CreatePartyOrAddMember locks for every character it puts into a party, so no bot creates or
--- joins a party after that; then the Party row of every party a bot is in, mixed ones too, which
+-- Locks, characters before parties as every party writer takes them: first each bot's party fence, an advisory lock
+-- that CharactersRepository.CreatePartyOrAddMember takes for every character it puts into a party, so no bot creates
+-- or joins a party after that; then the Party row of every party a bot is in, mixed ones too, which
 -- CharactersRepository.LockParty and UsersRepository.RemoveCharacter lock before their party writes. Writes already
 -- holding one finish first; later ones wait for this purge to commit and then find the character or party gone, or
 -- the party without its bots. The leader handover and the empty-party delete read membership afresh under the locks.
+-- The bots' Characters rows are not locked early: the shop writers lock a shop before its owner's character, so the
+-- rows are left to the Characters delete, after the shop steps, as in AddStressBotPurge.
 --
 -- Raises, and removes nothing, when a selected account's role is not Player or a Stress account owns a character
 -- whose name is not SSBot<digits>. Tables an older schema lacks are skipped. Returns a row count per step.
@@ -37,6 +39,7 @@ DECLARE
     _Step  TEXT[];
     _Count BIGINT;
     _Bad   TEXT;
+    _CharacterID INT;
 BEGIN
     PERFORM set_config('client_min_messages', 'warning', true);
     DROP TABLE IF EXISTS StressUsers, StressChars, StressSessions, StressShops, StressShopOps, StressParties;
@@ -53,18 +56,10 @@ BEGIN
         RAISE EXCEPTION 'PurgeStressBots: refusing; these accounts are not Players: %', _Bad;
     END IF;
 
-    -- The bots' character rows, locked to commit. CharactersRepository.CreatePartyOrAddMember locks every character it
-    -- puts into a party (FOR KEY SHARE) before it locks or creates the party, so from here on no bot gets a new party
-    -- membership: a create or add that already held the lock has committed and is seen below; a later one waits, then
-    -- finds the character gone.
     CREATE TEMP TABLE StressChars ON COMMIT DROP AS
-    WITH Locked AS (SELECT C.CustomerGUID, C.CharacterID, C.CharName, S.FirstName
-                    FROM Characters C
-                             JOIN StressUsers S ON S.CustomerGUID = C.CustomerGUID AND S.UserGUID = C.UserGUID
-                    ORDER BY C.CustomerGUID, C.CharacterID
-                    FOR UPDATE OF C)
-    SELECT CustomerGUID, CharacterID, LOWER(CharName) AS CharName, FirstName
-    FROM Locked;
+    SELECT C.CustomerGUID, C.CharacterID, LOWER(C.CharName) AS CharName, S.FirstName
+    FROM Characters C
+             JOIN StressUsers S ON S.CustomerGUID = C.CustomerGUID AND S.UserGUID = C.UserGUID;
 
     SELECT string_agg(CharName, ', ') INTO _Bad
     FROM StressChars
@@ -72,6 +67,19 @@ BEGIN
     IF _Bad IS NOT NULL THEN
         RAISE EXCEPTION 'PurgeStressBots: refusing; stress accounts own characters not named SSBot<N>: %', _Bad;
     END IF;
+
+    -- Each bot's party fence (OWSData PostgresQueries.LockPartyCharacterShared: class 'PCHR', CharacterID), exclusive,
+    -- held to commit, in ascending CharacterID. CharactersRepository.CreatePartyOrAddMember takes it shared on every
+    -- character it puts into a party before it locks or creates the party, so from here on no bot gets a new party
+    -- membership: a create or add that already held it has committed and is seen below; a later one waits, then finds
+    -- the character gone. An advisory lock, not the bots' Characters rows: the shop writers lock a shop or purchase
+    -- before its owner's or buyer's character, and this purge deletes the bots' shops and purchases before their
+    -- characters, so holding those rows from here would deadlock with a claim on a bot's shop. The Characters rows are
+    -- locked only by the Characters delete near the end, after the shop steps.
+    FOR _CharacterID IN SELECT CharacterID FROM StressChars ORDER BY CharacterID
+        LOOP
+            PERFORM pg_advisory_xact_lock(1346586706, _CharacterID);
+        END LOOP;
 
     -- The bots' sessions: the live ones, plus every one their password logins recorded in the audit log. A refused
     -- login records the empty GUID, which other accounts' logouts share.
@@ -103,11 +111,11 @@ BEGIN
     WHERE O.OpType IN ('CreateShop', 'CloseShop')
       AND SamsaraTryJsonb(O.ResultJson) ->> 'PlayerShopID' IN (SELECT PlayerShopID::TEXT FROM StressShops);
 
-    -- Every party a bot is in, locked, in ascending (CustomerGUID, PartyID), after the character locks as every party
+    -- Every party a bot is in, locked, in ascending (CustomerGUID, PartyID), after the party fences as every party
     -- writer orders them. Which of them end up empty is decided by the Party step below, after the bots' memberships
     -- are gone, not here: a real member can still join or leave until the lock is held. A party deleted while we
-    -- waited is skipped. With the bots' characters locked their memberships can only shrink, so one pass finds them
-    -- all; the loop repeats until a pass finds nothing new, in case one did not.
+    -- waited is skipped. With the bots fenced their memberships can only shrink, so one pass finds them all; the loop
+    -- repeats until a pass finds nothing new, in case one did not.
     CREATE TEMP TABLE StressParties ON COMMIT DROP AS
     SELECT CustomerGUID, PartyID FROM Party WHERE FALSE;
 
