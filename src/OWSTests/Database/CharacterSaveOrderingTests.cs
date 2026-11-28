@@ -227,6 +227,51 @@ namespace OWSTests.Database
             Assert.Equal("step4", await Journal(customerGUID, "Quest.Main"));
         }
 
+        // UpdateCharacterData orders its bag by SaveSeq (issue #227) and its quests and stats per key by SaveSequence.
+        // An older combined save that arrives last loses the bag and the keys the newer one wrote, and still writes the rest.
+        [PostgresFact]
+        public async Task CombinedSave_OrdersTheBagBySaveSeq_AndQuestsAndStatsPerKey()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+
+            UpdateCharacterDataRequest older = CharacterData(customerGUID, token, 1, ("Strength", 10), ("Quest.Side", "side1"), Bag("OlderBag"), saveSeq: 1);
+            UpdateCharacterDataResponse newer = await CharacterData(customerGUID, token, 2, ("Strength", 11), ("Quest.Main", "step2"), Bag("NewerBag"), saveSeq: 2).Handle();
+            Assert.True(newer.Success, newer.ErrorMessage);
+
+            UpdateCharacterDataResponse late = await older.Handle();
+            Assert.True(late.Success, late.ErrorMessage);
+            Assert.Equal("superseded", late.ReasonCode);
+            Assert.Equal(2, late.InventorySaveSeq);
+
+            Assert.Equal(new[] { "NewerBag" }, await Items(customerGUID));
+            Assert.Equal(11, await Stat(customerGUID, "Strength"));
+            Assert.Equal("step2", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal("side1", await Journal(customerGUID, "Quest.Side"));
+        }
+
+        // The save_sequence_required refusal comes before the bag is looked at, so it neither writes the bag nor stores
+        // its SaveSeq: resent with its SaveSequence, the same save is written in full.
+        [PostgresFact]
+        public async Task CombinedSaveRefusedForAMissingSaveSequence_WritesNoBagAndStoresNoSaveSeq()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 10)));
+
+            UpdateCharacterDataResponse refused = await CharacterData(customerGUID, token, null, ("Strength", 1), ("Quest.Main", "step1"), Bag("NewBag"), saveSeq: 5).Handle();
+            Assert.False(refused.Success);
+            Assert.Equal("save_sequence_required", refused.ReasonCode);
+            Assert.Empty(await Items(customerGUID));
+            Assert.Equal(0, await StoredSaveSeq(customerGUID));
+
+            UpdateCharacterDataResponse resent = await CharacterData(customerGUID, token, 2, ("Strength", 1), ("Quest.Main", "step1"), Bag("NewBag"), saveSeq: 5).Handle();
+            Assert.True(resent.Success, resent.ErrorMessage);
+            Assert.Equal("", resent.ReasonCode);
+            Assert.Equal(new[] { "NewBag" }, await Items(customerGUID));
+            Assert.Equal(5, await StoredSaveSeq(customerGUID));
+            Assert.Equal(1, await Stat(customerGUID, "Strength"));
+            Assert.Equal("step1", await Journal(customerGUID, "Quest.Main"));
+        }
+
         [PostgresFact]
         public async Task Handover_NewOwnerStartsItsOwnCount_AndTheReplacedOwnersLateSaveCannotUndoIt()
         {
@@ -323,7 +368,9 @@ namespace OWSTests.Database
             return request;
         }
 
-        private UpdateCharacterDataRequest CharacterData(Guid customerGUID, Guid token, long? sequence, (string Stat, int Value) stat, (string Quest, string Journal) quest)
+        // An empty bag and no bag SaveSeq unless given.
+        private UpdateCharacterDataRequest CharacterData(Guid customerGUID, Guid token, long? sequence, (string Stat, int Value) stat, (string Quest, string Journal) quest,
+            List<UpdateCharacterInventory> bag = null, long? saveSeq = null)
         {
             var request = new UpdateCharacterDataRequest
             {
@@ -331,8 +378,9 @@ namespace OWSTests.Database
                 OwnerToken = token,
                 ZoneInstanceID = OwningZone,
                 SaveSequence = sequence,
+                SaveSeq = saveSeq,
                 CharQuests = new List<UpdateCharacterQuest> { new() { QuestIDTag = quest.Quest, QuestJournalTagContainer = quest.Journal, CustomData = "" } },
-                CharInventory = new List<UpdateCharacterInventory>(),
+                CharInventory = bag ?? new List<UpdateCharacterInventory>(),
                 CharStats = new List<UpdateCharacterStats> { new() { StatIdentifier = stat.Stat, Value = stat.Value } }
             };
             request.SetData(Characters(), new HeaderCustomerGUID { CustomerGUID = customerGUID }, new EconomyOptions());
@@ -397,6 +445,25 @@ namespace OWSTests.Database
             return await connection.QuerySingleOrDefaultAsync<string>(
                 "SELECT QuestJournalTagContainer FROM CharQuests WHERE CustomerGUID = @CustomerGUID AND QuestIDTag = @Quest",
                 new { CustomerGUID = customerGUID, Quest = quest });
+        }
+
+        private static List<UpdateCharacterInventory> Bag(string item) =>
+            new() { new UpdateCharacterInventory { ItemIDTag = item, Quantity = 1, InSlotNumber = 0, CustomData = "" } };
+
+        private async Task<string[]> Items(Guid customerGUID)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(Source));
+            return (await connection.QueryAsync<string>(
+                "SELECT ItemIDTag FROM CharInventoryItems WHERE CustomerGUID = @CustomerGUID ORDER BY InSlotNumber",
+                new { CustomerGUID = customerGUID })).ToArray();
+        }
+
+        private async Task<long> StoredSaveSeq(Guid customerGUID)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(Source));
+            return await connection.QuerySingleAsync<long>(
+                "SELECT InventorySaveSeq FROM Characters WHERE CustomerGUID = @CustomerGUID AND CharName = @CharName",
+                new { CustomerGUID = customerGUID, CharName });
         }
 
         private async Task<int?> AbilityLevel(Guid customerGUID, string ability)
