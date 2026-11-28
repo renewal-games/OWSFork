@@ -90,10 +90,13 @@ so the zone server must send it rather than omit it. Rollout:
    (autosave timers, logout/disconnect/travel flushes, `TradeActor`), adopts `NewEconomyRevision`,
    and on `stale_revision` resyncs and recomputes rather than resending.
 2. Then set `RequireExpectedRevision` to `true`. Turning it on first rejects every autosave.
-3. Set the same `OWSEconomyConfig:RequireExpectedRevision` on OWSGuild. Guild storage deposits and
-   withdrawals rewrite the bag in the database, and only this guard keeps a zone server's older bag
-   from being saved back over them, so OWSGuild refuses storage transfers (`FailedPrecondition`)
-   while its copy is `false`. Keep the two services' values the same.
+3. Then set `OWSEconomyConfig:RequireExpectedRevision` on OWSGuild to open guild storage; it refuses
+   storage transfers (`FailedPrecondition`) while that is `false`. Deposits and withdrawals rewrite the
+   bag in the database, so a transfer also sets `Characters.BagSaveNeedsRevision`. From then on both
+   bag-save paths refuse that character's revision-less saves with `revision_required`, whatever the
+   persistence API's own setting says, and a zone server's older bag cannot be saved back over the
+   transfer. If OWSGuild is switched on before the zone server sends `ExpectedRevision`, a storage
+   user's bag stops saving (refused, never overwritten), so keep this step last.
 
 `UpdateCharacterCurrency` also refuses negative gold, and gold above `OWSEconomyConfig:MaxGold`
 when that is set (0 = uncapped), with `gold_out_of_range`.
