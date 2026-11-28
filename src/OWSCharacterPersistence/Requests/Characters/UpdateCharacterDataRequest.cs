@@ -69,6 +69,10 @@ namespace OWSCharacterPersistence.Requests.Characters
                 {
                     revisionlessSaves.Record(RevisionlessSaveMonitor.CharacterData, economyOptions.RequireExpectedRevision);
                 }
+                else
+                {
+                    revisionlessSaves.RecordWithRevision();
+                }
                 UpdateCharacterDataResponse result = await charactersRepository.UpdateCharacterData(customerGUID, CharacterName,
                     CharQuests, CharInventory, CharStats, OwnerToken, ZoneInstanceID, expectedRevision, economyOptions.RequireExpectedRevision, saveSeq);
 

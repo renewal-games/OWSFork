@@ -4,11 +4,16 @@ using Serilog;
 namespace OWSCharacterPersistence.Services
 {
     /// <summary>
-    /// Counts bag and wallet saves that arrive without ExpectedRevision. With
-    /// EconomyOptions.RequireExpectedRevision off, each one is written last-write-wins and can put back items
-    /// or gold a shop transaction just took (docs/mvp-hardening-spec.md item 2). The flag can only go on once
-    /// the zone server stops sending them, so this makes that visible: the first one logs at once, later ones
-    /// as one summary line per interval instead of one line per autosave.
+    /// Counts bag and wallet saves by whether they carry ExpectedRevision. With
+    /// EconomyOptions.RequireExpectedRevision off, each one without it is written last-write-wins and can put back
+    /// items or gold a shop transaction just took (docs/mvp-hardening-spec.md item 2). The flag can only go on once
+    /// the zone server stops sending them, so this makes that visible: the first revision-less save logs at once,
+    /// then every interval one summary of the window. A window with revision-less saves logs the
+    /// economy_revisionless_saves warning; a window with only revision-bearing saves logs economy_revision_saves_ok,
+    /// so "the zone server now sends revisions" is a line that appears, not a warning that is merely absent. A window
+    /// with no saves at all logs nothing, because it shows nothing either way.
+    /// RevisionlessSaveFlushWorker calls <see cref="Flush"/> on a timer, so a window is reported even when no
+    /// further save arrives after it.
     /// </summary>
     public sealed class RevisionlessSaveMonitor
     {
@@ -18,7 +23,8 @@ namespace OWSCharacterPersistence.Services
 
         public static readonly TimeSpan DefaultInterval = TimeSpan.FromMinutes(5);
 
-        // Used by the API. Tests build their own so counts do not leak between them.
+        // Used by the API and flushed by RevisionlessSaveFlushWorker. Tests build their own so counts do not leak
+        // between them.
         public static readonly RevisionlessSaveMonitor Shared = new RevisionlessSaveMonitor();
 
         private readonly ILogger logger;
@@ -26,12 +32,15 @@ namespace OWSCharacterPersistence.Services
         private readonly TimeSpan interval;
         private readonly object gate = new object();
 
-        private DateTime? lastReportUtc;
+        // Start of the current window: the last report, or the first save seen.
+        private DateTime? windowStartUtc;
         private long total;
+        private long totalWithRevision;
         private long inventory;
         private long currency;
         private long characterData;
         private long refused;
+        private long withRevision;
 
         // logger null = the process-wide Serilog logger, resolved when a line is written so the one Program
         // configures is used rather than whatever was current when this was built.
@@ -42,18 +51,25 @@ namespace OWSCharacterPersistence.Services
             this.interval = interval ?? DefaultInterval;
         }
 
+        public TimeSpan Interval => interval;
+
         // Every revision-less save since the process started.
         public long Total
         {
             get { lock (gate) { return total; } }
         }
 
-        // save is one of Inventory, Currency or CharacterData. refused = RequireExpectedRevision was on, so the
-        // save was answered revision_required instead of written.
+        // Every save that carried ExpectedRevision since the process started.
+        public long TotalWithRevision
+        {
+            get { lock (gate) { return totalWithRevision; } }
+        }
+
+        // A save that omitted ExpectedRevision. save is one of Inventory, Currency or CharacterData.
+        // refused = RequireExpectedRevision was on, so the save was answered revision_required instead of written.
         public void Record(string save, bool refused)
         {
-            long count, inventoryCount, currencyCount, characterDataCount, refusedCount;
-            double windowSeconds;
+            Summary summary;
             lock (gate)
             {
                 total++;
@@ -66,26 +82,103 @@ namespace OWSCharacterPersistence.Services
                 if (refused) this.refused++;
 
                 DateTime now = utcNow();
-                if (lastReportUtc.HasValue && now - lastReportUtc.Value < interval)
+                windowStartUtc ??= now;
+                // The process's first revision-less save is reported at once; after that, once per interval.
+                if (total > 1 && now - windowStartUtc.Value < interval)
                 {
                     return;
                 }
-
-                windowSeconds = lastReportUtc.HasValue ? (now - lastReportUtc.Value).TotalSeconds : 0;
-                inventoryCount = inventory;
-                currencyCount = currency;
-                characterDataCount = characterData;
-                refusedCount = this.refused;
-                count = inventoryCount + currencyCount + characterDataCount;
-                inventory = currency = characterData = this.refused = 0;
-                lastReportUtc = now;
+                summary = TakeWindow(now);
             }
 
-            (logger ?? Log.Logger).Warning(
-                "economy_revisionless_saves {Count} in {WindowSeconds:0}s (inventory {Inventory}, currency {Currency}, characterData {CharacterData}), " +
-                "{Refused} refused as revision_required. The rest were written last-write-wins and can overwrite a committed shop " +
-                "transaction; RequireExpectedRevision can go on once the zone server sends ExpectedRevision and this stops.",
-                count, windowSeconds, inventoryCount, currencyCount, characterDataCount, refusedCount);
+            Write(summary);
+        }
+
+        // A save that carried ExpectedRevision. Only counted: it is reported with the next window.
+        public void RecordWithRevision()
+        {
+            lock (gate)
+            {
+                totalWithRevision++;
+                withRevision++;
+                windowStartUtc ??= utcNow();
+            }
+        }
+
+        // Reports the current window if it is at least one interval old (or force) and saw any save. Called on a
+        // timer and at shutdown, so counts never wait on the next revision-less save to be published.
+        public void Flush(bool force = false)
+        {
+            Summary summary;
+            lock (gate)
+            {
+                if (!windowStartUtc.HasValue)
+                {
+                    return;
+                }
+                DateTime now = utcNow();
+                if (!force && now - windowStartUtc.Value < interval)
+                {
+                    return;
+                }
+                if (inventory + currency + characterData + withRevision == 0)
+                {
+                    // Nothing happened: restart the window without a line, so the next one covers its own interval.
+                    windowStartUtc = null;
+                    return;
+                }
+                summary = TakeWindow(now);
+            }
+
+            Write(summary);
+        }
+
+        // Caller holds gate.
+        private Summary TakeWindow(DateTime now)
+        {
+            var summary = new Summary
+            {
+                WindowSeconds = (now - windowStartUtc.Value).TotalSeconds,
+                Inventory = inventory,
+                Currency = currency,
+                CharacterData = characterData,
+                Refused = refused,
+                WithRevision = withRevision
+            };
+            inventory = currency = characterData = refused = withRevision = 0;
+            windowStartUtc = now;
+            return summary;
+        }
+
+        private void Write(Summary s)
+        {
+            ILogger log = logger ?? Log.Logger;
+            long count = s.Inventory + s.Currency + s.CharacterData;
+            if (count > 0)
+            {
+                log.Warning(
+                    "economy_revisionless_saves {Count} in {WindowSeconds:0}s (inventory {Inventory}, currency {Currency}, characterData {CharacterData}), " +
+                    "{Refused} refused as revision_required; {WithRevision} saves carried ExpectedRevision. The unrefused ones were written " +
+                    "last-write-wins and can overwrite a committed shop transaction; RequireExpectedRevision can go on once every zone server " +
+                    "sends ExpectedRevision (docs/mvp-hardening-spec.md item 2).",
+                    count, s.WindowSeconds, s.Inventory, s.Currency, s.CharacterData, s.Refused, s.WithRevision);
+            }
+            else
+            {
+                log.Information(
+                    "economy_revision_saves_ok {WithRevision} saves carried ExpectedRevision in {WindowSeconds:0}s and none omitted it.",
+                    s.WithRevision, s.WindowSeconds);
+            }
+        }
+
+        private struct Summary
+        {
+            public double WindowSeconds;
+            public long Inventory;
+            public long Currency;
+            public long CharacterData;
+            public long Refused;
+            public long WithRevision;
         }
     }
 }

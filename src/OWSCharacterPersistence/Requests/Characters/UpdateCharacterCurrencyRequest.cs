@@ -55,6 +55,10 @@ namespace OWSCharacterPersistence.Requests.Characters
             {
                 revisionlessSaves.Record(RevisionlessSaveMonitor.Currency, economyOptions.RequireExpectedRevision);
             }
+            else
+            {
+                revisionlessSaves.RecordWithRevision();
+            }
             if (ExpectedRevision == null && economyOptions.RequireExpectedRevision)
             {
                 return new UpdateCharacterCurrencyResponse

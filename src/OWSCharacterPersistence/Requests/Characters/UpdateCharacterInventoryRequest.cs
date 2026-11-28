@@ -62,6 +62,10 @@ namespace OWSCharacterPersistence.Requests.Characters
             {
                 revisionlessSaves.Record(RevisionlessSaveMonitor.Inventory, economyOptions.RequireExpectedRevision);
             }
+            else
+            {
+                revisionlessSaves.RecordWithRevision();
+            }
             if (expectedRevision == null && economyOptions.RequireExpectedRevision)
             {
                 return new UpdateCharacterInventoryResponse
