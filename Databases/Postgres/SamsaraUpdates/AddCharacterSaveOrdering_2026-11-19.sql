@@ -11,6 +11,12 @@
 -- handover window cannot undo the new owner's write). Rows written before this script have no version, so the next
 -- save writes them. See PostgresQueries.SaveOrderSet.
 --
+-- Whether a token's saves are ordered by SaveSequence is fixed when the zone server claims the character
+-- (ClaimCharacter with SequencedSaves) and kept for the token's life, through a handover too: SequencedSaves for the
+-- current OwnerToken, PreviousOwnerSequencedSaves for PreviousOwnerToken. A sequenced token's saves without a
+-- SaveSequence are refused; a token claimed without it (every token claimed before this script) has its saves ordered
+-- by receipt, and any SaveSequence it sends is not used.
+--
 -- Idempotent: safe to run more than once.
 ALTER TABLE CharStats ADD COLUMN IF NOT EXISTS SaveOwnerToken UUID NULL;
 ALTER TABLE CharStats ADD COLUMN IF NOT EXISTS SaveSequence BIGINT NULL;
@@ -23,3 +29,6 @@ ALTER TABLE CharQuests ADD COLUMN IF NOT EXISTS SaveReceivedAt TIMESTAMPTZ NULL;
 ALTER TABLE CharAbilities ADD COLUMN IF NOT EXISTS SaveOwnerToken UUID NULL;
 ALTER TABLE CharAbilities ADD COLUMN IF NOT EXISTS SaveSequence BIGINT NULL;
 ALTER TABLE CharAbilities ADD COLUMN IF NOT EXISTS SaveReceivedAt TIMESTAMPTZ NULL;
+
+ALTER TABLE CharacterOwners ADD COLUMN IF NOT EXISTS SequencedSaves BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE CharacterOwners ADD COLUMN IF NOT EXISTS PreviousOwnerSequencedSaves BOOLEAN NOT NULL DEFAULT FALSE;

@@ -42,11 +42,13 @@ namespace OWSData.Repositories.Interfaces
         // saveOrder orders the stat, quest and ability saves of one owner token (issue #247): each key keeps the version
         // of the save that last wrote it, and an older save from the same token leaves that key alone, so a save that
         // reached the character row lock late cannot put back older values. Keys a save does not carry are kept.
-        // "Older" is by SaveOrder.Sequence when both saves carry one (an equal one is a retry), else by
-        // SaveOrder.ReceivedAt, when CharacterPersistence received the request; null stamps the save at the call. The
-        // current owner's saves win over a replaced owner's, whatever the order. A null ownerToken (only possible while
-        // the character has no owner) stays last-write-wins. Once a token has sent a Sequence for the character, a save
-        // of it without one is refused with "save_sequence_required" and writes nothing (Postgres).
+        // "Older" depends on the save mode the token was claimed with (ICharacterOwnersRepository.ClaimByName
+        // sequencedSaves), kept for the token's life: a sequenced token's saves are ordered by SaveOrder.Sequence (an
+        // equal one is a retry), and one without a Sequence is refused with "save_sequence_required" and writes nothing;
+        // any other token's saves are ordered by SaveOrder.ReceivedAt, when CharacterPersistence received the request,
+        // and a Sequence is ignored. Null stamps the save at the call. The current owner's saves win over a replaced
+        // owner's, whatever the order. A null ownerToken (only possible while the character has no owner) stays
+        // last-write-wins (Postgres).
         Task<string> UpdateCharacterStats(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, SaveOrder saveOrder = null);
         Task<string> UpdateCharacterQuests(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken,

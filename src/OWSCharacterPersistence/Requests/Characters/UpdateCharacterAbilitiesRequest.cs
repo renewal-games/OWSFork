@@ -19,7 +19,7 @@ namespace OWSCharacterPersistence.Requests.Characters
         public List<CharacterAbilityDto> CharacterAbilities { get; set; } = new();
 
         // Orders this save against the token's other stat, quest and ability saves, per ability; same contract as
-        // UpdateCharacterStatsRequest.SaveSequence. Without it the token's saves are ordered by receipt.
+        // UpdateCharacterStatsRequest.SaveSequence (used only for a token claimed with SequencedSaves).
         public long? SaveSequence { get; set; }
 
         // As in UpdateCharacterStatsRequest: when model binding built this request; no body can set it.

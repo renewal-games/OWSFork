@@ -24,7 +24,7 @@ namespace OWSCharacterPersistence.Requests.Characters
         public int? ZoneInstanceID { get; set; }
 
         // Orders this save against the token's other stat, quest and ability saves, per quest; same contract as
-        // UpdateCharacterStatsRequest.SaveSequence. Without it the token's saves are ordered by receipt.
+        // UpdateCharacterStatsRequest.SaveSequence (used only for a token claimed with SequencedSaves).
         public long? SaveSequence { get; set; }
 
         // As in UpdateCharacterStatsRequest: when model binding built this request; no body can set it.

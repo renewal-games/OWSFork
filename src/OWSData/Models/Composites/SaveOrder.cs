@@ -18,7 +18,8 @@ namespace OWSData.Models.Composites
 
         /// <summary>
         /// The caller's own number for the snapshot, taken when it was built and reused on a retry. Null when the caller
-        /// sends none (or 0). Between two saves of the same token that both carry one, it decides the order.
+        /// sends none (or 0). It decides the order of a token claimed with SequencedSaves; the repository drops it for any
+        /// other token, whose saves are ordered by <see cref="ReceivedAt"/>.
         /// </summary>
         public long? Sequence { get; }
 

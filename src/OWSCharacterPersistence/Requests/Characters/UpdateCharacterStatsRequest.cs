@@ -26,10 +26,11 @@ namespace OWSCharacterPersistence.Requests.Characters
         // Where this snapshot falls in the owner token's save order: take the next number when the snapshot is built,
         // from one counter shared by the stats, quests, abilities and UpdateCharacterData saves, and send the same
         // number again on a retry. A stat whose stored value came from a higher or equal number of the same token is
-        // left alone, so a save that reached the database late cannot put back older values. Without it (or with 0)
-        // the token's saves are ordered by when this service received them, which covers a save held up between here
-        // and the character row lock but not one the network delivered late or a retry. Once a token sends a number,
-        // its saves without one are refused with "save_sequence_required". See ICharactersRepository.UpdateCharacterStats.
+        // left alone, so a save built earlier cannot put back older values, however late it arrives.
+        // Used only when the token was claimed with ClaimCharacter SequencedSaves; such a token's saves without one are
+        // refused with "save_sequence_required". Any other token's saves are ordered by when this service received them
+        // and this number is ignored: that covers a save held up between here and the character row lock, but not one
+        // built earlier that reached this service later, or a retry. See ICharactersRepository.UpdateCharacterStats.
         public long? SaveSequence { get; set; }
 
         // Taken when model binding builds this request, before the owner check and the database work that can hold one

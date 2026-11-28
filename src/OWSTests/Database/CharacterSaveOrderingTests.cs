@@ -36,7 +36,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task OlderStatsSave_ArrivingAfterANewerOne_KeepsTheNewerValue()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
 
             await AssertSaved(Stats(customerGUID, token, 2, ("Strength", 11)));
             await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 10)));
@@ -47,7 +47,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task OlderStatsSave_StillWritesTheStatsTheNewerOneDidNotCarry()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
 
             await AssertSaved(Stats(customerGUID, token, 2, ("Strength", 11)));
             await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 10), ("Agility", 3)));
@@ -59,7 +59,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task Retries_KeepTheirNumberAndChangeNothingOnceANewerSaveLanded()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
 
             await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 10)));
             await AssertSaved(Stats(customerGUID, token, 2, ("Strength", 11)));
@@ -76,7 +76,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task TodaysClient_StatsSaveReceivedFirstButWrittenLast_KeepsTheNewerValue()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: false);
 
             UpdateCharacterStatsRequest a = Stats(customerGUID, token, null, ("Strength", 10), ("Agility", 3));
             UpdateCharacterStatsRequest b = Stats(customerGUID, token, null, ("Strength", 11));
@@ -90,7 +90,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task TodaysClient_QuestAndAbilitySavesReceivedFirstButWrittenLast_KeepTheNewerValues()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: false);
 
             UpdateCharacterQuestsRequest questsA = Quests(customerGUID, token, null, ("Quest.Main", "step1"), ("Quest.Side", "side1"));
             UpdateCharacterAbilitiesRequest abilitiesA = Abilities(customerGUID, token, null, ("Ability.Fireball", 4), ("Ability.Frost", 1));
@@ -110,7 +110,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task TodaysClient_SavesInReceiptOrder_AllLand()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: false);
 
             await AssertSaved(Stats(customerGUID, token, null, ("Strength", 11)));
             await AssertSaved(Stats(customerGUID, token, null, ("Strength", 10)));
@@ -119,11 +119,11 @@ namespace OWSTests.Database
             Assert.Equal(12, await Stat(customerGUID, "Strength"));
         }
 
-        // A token that has sent a SaveSequence cannot slip an unnumbered save in among its numbered ones.
+        // A token claimed with SequencedSaves cannot slip an unnumbered save in among its numbered ones.
         [PostgresFact]
-        public async Task AfterATokenSendsASequence_ItsSavesWithoutOneAreRefusedAndWriteNothing()
+        public async Task SequencedToken_ItsSavesWithoutASequenceAreRefusedAndWriteNothing()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
             await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 10)));
 
             await AssertRequired(await Stats(customerGUID, token, null, ("Strength", 1), ("Agility", 1)).Handle());
@@ -138,23 +138,94 @@ namespace OWSTests.Database
             Assert.Null(await Journal(customerGUID, "Quest.Main"));
             Assert.Null(await AbilityLevel(customerGUID, "Ability.Fireball"));
 
-            // The rule is per token: the next owner may still save without numbers.
+            // The mode belongs to the token: the next owner, claimed without SequencedSaves, saves without numbers.
             Guid newToken = (await Owners().ClaimByName(customerGUID, CharName, OwningZone)).OwnerToken;
             await AssertSaved(Stats(customerGUID, newToken, null, ("Strength", 12)));
             Assert.Equal(12, await Stat(customerGUID, "Strength"));
+        }
 
-            static Task AssertRequired(SuccessAndErrorMessage reply)
-            {
-                Assert.False(reply.Success);
-                Assert.Equal("save_sequence_required", reply.ErrorMessage);
-                return Task.CompletedTask;
-            }
+        // A token claimed without SequencedSaves is ordered by receipt for its whole life. A writer of its zone server
+        // that already sends numbers changes nothing for the others: a quest or ability patch, or a combined save's bag,
+        // already on its way is still written, not refused.
+        [PostgresFact]
+        public async Task ReceiptOrderedToken_ANumberedSaveDoesNotGetItsOtherWritersSavesRefused()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: false);
+
+            await AssertSaved(Stats(customerGUID, token, 5, ("Strength", 10)));
+            await AssertSaved(Quests(customerGUID, token, null, ("Quest.Side", "side1")));
+            await AssertSaved(Abilities(customerGUID, token, null, ("Ability.Frost", 1)));
+            UpdateCharacterDataResponse combined = await CharacterData(customerGUID, token, null, ("Agility", 4), ("Quest.Main", "step1"), Bag("NewBag"), saveSeq: 3).Handle();
+            Assert.True(combined.Success, combined.ErrorMessage);
+            Assert.Equal("", combined.ReasonCode);
+
+            Assert.Equal(10, await Stat(customerGUID, "Strength"));
+            Assert.Equal(4, await Stat(customerGUID, "Agility"));
+            Assert.Equal("side1", await Journal(customerGUID, "Quest.Side"));
+            Assert.Equal("step1", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal(1, await AbilityLevel(customerGUID, "Ability.Frost"));
+            Assert.Equal(new[] { "NewBag" }, await Items(customerGUID));
+            Assert.Equal(3, await StoredSaveSeq(customerGUID));
+
+            // Its numbers are not used: a later-received save with a lower one still wins, by receipt.
+            await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 11)));
+            Assert.Equal(11, await Stat(customerGUID, "Strength"));
+        }
+
+        // Turning sequencing on at a handover: the replaced owner keeps the receipt order it was claimed with, so its last
+        // unnumbered saves still land (on keys the new owner has not written), while the new owner must number its own.
+        [PostgresFact]
+        public async Task Handover_FromAReceiptOrderedToASequencedOwner_KeepsEachTokensMode()
+        {
+            (Guid customerGUID, Guid oldToken) = await SeedOwnedCharacter(sequencedSaves: false);
+            await AssertSaved(Stats(customerGUID, oldToken, null, ("Strength", 5)));
+
+            ClaimCharacterResult claim = await Owners().ClaimByName(customerGUID, CharName, OwningZone, sequencedSaves: true);
+            Assert.True(claim.Success, claim.ErrorMessage);
+            Assert.True(claim.SequencedSaves);
+            Assert.True(claim.HandoverSeconds > 0);
+            Guid newToken = claim.OwnerToken;
+
+            await AssertSaved(Stats(customerGUID, newToken, 1, ("Strength", 6)));
+            await AssertSaved(Stats(customerGUID, oldToken, null, ("Strength", 4), ("Agility", 9)));
+            await AssertSaved(Quests(customerGUID, oldToken, null, ("Quest.Side", "side1")));
+            await AssertRequired(await Stats(customerGUID, newToken, null, ("Strength", 1)).Handle());
+
+            Assert.Equal(6, await Stat(customerGUID, "Strength"));
+            Assert.Equal(9, await Stat(customerGUID, "Agility"));
+            Assert.Equal("side1", await Journal(customerGUID, "Quest.Side"));
+        }
+
+        // The order snapshots were built in, not the order they reach this service. B (built second, Strength 11) is
+        // delivered and written before A (built first, Strength 10, plus Agility) has even been received. Receipt order
+        // cannot tell, so only a token claimed with SequencedSaves keeps B's Strength; A's Agility lands either way.
+        [PostgresFact]
+        public async Task SaveBuiltFirstButDeliveredAfterANewerOne_LosesOnlyWithSequencedSaves()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
+            await AssertSaved(Stats(customerGUID, token, 2, ("Strength", 11)));
+            await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 10), ("Agility", 3)));
+            Assert.Equal(11, await Stat(customerGUID, "Strength"));
+            Assert.Equal(3, await Stat(customerGUID, "Agility"));
+
+            (customerGUID, token) = await SeedOwnedCharacter(sequencedSaves: false);
+            await AssertSaved(Stats(customerGUID, token, 2, ("Strength", 11)));
+            await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 10), ("Agility", 3)));
+            Assert.Equal(10, await Stat(customerGUID, "Strength"));
+            Assert.Equal(3, await Stat(customerGUID, "Agility"));
+        }
+
+        private static Task AssertRequired(SuccessAndErrorMessage reply)
+        {
+            Assert.False(reply.Success);
+            Assert.Equal("save_sequence_required", reply.ErrorMessage);
+            return Task.CompletedTask;
         }
 
         [PostgresFact]
         public async Task TodaysClient_ReplacedOwnersLateSaveCannotUndoTheNewOwnersWrite()
         {
-            (Guid customerGUID, Guid oldToken) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid oldToken) = await SeedOwnedCharacter(sequencedSaves: false);
             await AssertSaved(Stats(customerGUID, oldToken, null, ("Strength", 5)));
             UpdateCharacterStatsRequest late = Stats(customerGUID, oldToken, null, ("Strength", 4), ("Agility", 9));
 
@@ -183,7 +254,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task OlderQuestSave_KeepsTheNewerJournal_AndWritesQuestsTheNewerOneDidNotCarry()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
 
             await AssertSaved(Quests(customerGUID, token, 2, ("Quest.Main", "step2")));
             await AssertSaved(Quests(customerGUID, token, 1, ("Quest.Main", "step1"), ("Quest.Side", "side1")));
@@ -195,7 +266,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task OlderAbilitySave_KeepsTheNewerLevel_AndWritesAbilitiesTheNewerOneDidNotCarry()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
 
             await AssertSaved(Abilities(customerGUID, token, 2, ("Ability.Fireball", 5)));
             await AssertSaved(Abilities(customerGUID, token, 1, ("Ability.Fireball", 4), ("Ability.Frost", 1)));
@@ -207,7 +278,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task CombinedAndStandaloneSaves_ShareOneOrder()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
 
             // The combined save is newest; standalone saves taken before it arrive afterwards.
             UpdateCharacterDataResponse combined = await CharacterData(customerGUID, token, 3, ("Strength", 11), ("Quest.Main", "step3")).Handle();
@@ -232,7 +303,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task CombinedSave_OrdersTheBagBySaveSeq_AndQuestsAndStatsPerKey()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
 
             UpdateCharacterDataRequest older = CharacterData(customerGUID, token, 1, ("Strength", 10), ("Quest.Side", "side1"), Bag("OlderBag"), saveSeq: 1);
             UpdateCharacterDataResponse newer = await CharacterData(customerGUID, token, 2, ("Strength", 11), ("Quest.Main", "step2"), Bag("NewerBag"), saveSeq: 2).Handle();
@@ -254,7 +325,7 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task CombinedSaveRefusedForAMissingSaveSequence_WritesNoBagAndStoresNoSaveSeq()
         {
-            (Guid customerGUID, Guid token) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
             await AssertSaved(Stats(customerGUID, token, 1, ("Strength", 10)));
 
             UpdateCharacterDataResponse refused = await CharacterData(customerGUID, token, null, ("Strength", 1), ("Quest.Main", "step1"), Bag("NewBag"), saveSeq: 5).Handle();
@@ -275,10 +346,10 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task Handover_NewOwnerStartsItsOwnCount_AndTheReplacedOwnersLateSaveCannotUndoIt()
         {
-            (Guid customerGUID, Guid oldToken) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid oldToken) = await SeedOwnedCharacter(sequencedSaves: true);
             await AssertSaved(Stats(customerGUID, oldToken, 100, ("Strength", 5)));
 
-            ClaimCharacterResult claim = await Owners().ClaimByName(customerGUID, CharName, OwningZone);
+            ClaimCharacterResult claim = await Owners().ClaimByName(customerGUID, CharName, OwningZone, sequencedSaves: true);
             Assert.True(claim.Success);
             Assert.True(claim.HandoverSeconds > 0);
             Guid newToken = claim.OwnerToken;
@@ -300,10 +371,10 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task StaleOwnerAndStaleZone_AreStillRefusedWhateverTheSequence()
         {
-            (Guid customerGUID, Guid oldToken) = await SeedOwnedCharacter();
+            (Guid customerGUID, Guid oldToken) = await SeedOwnedCharacter(sequencedSaves: true);
             await AssertSaved(Stats(customerGUID, oldToken, 1, ("Strength", 5)));
 
-            Guid newToken = (await Owners().ClaimByName(customerGUID, CharName, OwningZone)).OwnerToken;
+            Guid newToken = (await Owners().ClaimByName(customerGUID, CharName, OwningZone, sequencedSaves: true)).OwnerToken;
             await EndHandover(customerGUID);
             Assert.IsType<StaleOwnerResult>(await Stats(customerGUID, oldToken, 1000, ("Strength", 1)).Handle());
 
@@ -394,10 +465,10 @@ namespace OWSTests.Database
             new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(Source) }));
 
         // A character in OwningZone with an empty bag, claimed by a zone server; returns the owner token.
-        private async Task<(Guid CustomerGUID, Guid Token)> SeedOwnedCharacter()
+        private async Task<(Guid CustomerGUID, Guid Token)> SeedOwnedCharacter(bool sequencedSaves)
         {
             Guid customerGUID = await SeedCharacter();
-            ClaimCharacterResult claim = await Owners().ClaimByName(customerGUID, CharName, OwningZone);
+            ClaimCharacterResult claim = await Owners().ClaimByName(customerGUID, CharName, OwningZone, sequencedSaves);
             Assert.True(claim.Success, claim.ErrorMessage);
             return (customerGUID, claim.OwnerToken);
         }

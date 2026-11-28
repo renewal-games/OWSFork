@@ -878,8 +878,13 @@ namespace OWSData.Repositories.Implementations.Postgres
         // save that passed the controller's check cannot land after a claim or a restore that replaced the owner.
         // Null when written, else why not: "character_not_found", "stale_owner", "stale_zone" or, for an ordered save
         // (saveOrder set), "save_sequence_required".
+        private Task<string> WriteAsCharacterOwner(Guid customerGUID, string characterName, Guid? ownerToken, int? callerZoneInstanceId,
+            Func<DbConnection, DbTransaction, int, Task> write) =>
+            WriteAsCharacterOwner(customerGUID, characterName, ownerToken, callerZoneInstanceId, null, (conn, tx, characterID, _) => write(conn, tx, characterID));
+
+        // An ordered save gets the order it is written with (see SaveOrderForTokenUnderLock); an unordered one gets null.
         private async Task<string> WriteAsCharacterOwner(Guid customerGUID, string characterName, Guid? ownerToken, int? callerZoneInstanceId,
-            Func<DbConnection, DbTransaction, int, Task> write, SaveOrder saveOrder = null)
+            SaveOrder saveOrder, Func<DbConnection, DbTransaction, int, SaveOrder, Task> write)
         {
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
@@ -891,6 +896,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
 
                 string refusal = null;
+                SaveOrder writeOrder = null;
                 if (characterID == null)
                 {
                     refusal = "character_not_found";
@@ -903,7 +909,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                 {
                     refusal = "stale_zone";
                 }
-                else if (saveOrder != null && await IsMissingSaveSequenceUnderLock(conn, tx, customerGUID, characterID.Value, ownerToken, saveOrder))
+                else if (saveOrder != null
+                    && (writeOrder = await SaveOrderForTokenUnderLock(conn, tx, customerGUID, characterID.Value, ownerToken, saveOrder)) == null)
                 {
                     refusal = "save_sequence_required";
                 }
@@ -914,7 +921,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return refusal;
                 }
 
-                await write(conn, tx, characterID.Value);
+                await write(conn, tx, characterID.Value, writeOrder);
                 await tx.CommitAsync();
                 return null;
             }
@@ -929,8 +936,8 @@ namespace OWSData.Repositories.Implementations.Postgres
             int? callerZoneInstanceId = null, SaveOrder saveOrder = null)
         {
             saveOrder ??= SaveOrder.Now();
-            return WriteAsCharacterOwner(customerGUID, characterName, ownerToken, callerZoneInstanceId, (conn, tx, characterID) =>
-                UpsertStats(conn, tx, customerGUID, characterID, updateCharacterStats, ownerToken, saveOrder), saveOrder);
+            return WriteAsCharacterOwner(customerGUID, characterName, ownerToken, callerZoneInstanceId, saveOrder, (conn, tx, characterID, writeOrder) =>
+                UpsertStats(conn, tx, customerGUID, characterID, updateCharacterStats, ownerToken, writeOrder));
         }
 
         private static Task UpsertStats(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
@@ -959,19 +966,30 @@ namespace OWSData.Repositories.Implementations.Postgres
             p.Add("@SaveReceivedAt", versioned ? new DateTimeOffset(saveOrder.ReceivedAt, TimeSpan.Zero) : null, DbType.DateTimeOffset);
         }
 
-        // A token that has sent SaveSequence numbers must keep sending them: one of its saves without a number cannot be
-        // placed among them, so it is refused instead of being ordered by receipt time behind their backs.
-        private static async Task<bool> IsMissingSaveSequenceUnderLock(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+        // The order a save is written with, decided by the save mode its owner token was claimed with
+        // (ClaimCharacter SequencedSaves, kept for the token's life), or null when the save is refused:
+        //  - sequenced token: ordered by its SaveSequence; a save without one cannot be placed among the numbered ones;
+        //  - any other token: ordered by receipt, and a SaveSequence it sends is dropped, so one token's saves are never
+        //    ordered partly by number and partly by receipt.
+        // The mode is fixed by the claim, never by an earlier save, so a writer that starts sending numbers cannot get
+        // another writer's save already on its way refused. Run under the character row lock, which claims take too.
+        private static async Task<SaveOrder> SaveOrderForTokenUnderLock(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
             Guid? ownerToken, SaveOrder saveOrder)
         {
-            if (!ownerToken.HasValue || saveOrder.Sequence.HasValue)
+            if (!ownerToken.HasValue)
             {
-                return false;
+                return saveOrder;
             }
 
-            return await conn.ExecuteScalarAsync<bool>(PostgresQueries.OwnerTokenSendsSaveSequences,
+            bool sequenced = await conn.ExecuteScalarAsync<bool>(PostgresQueries.OwnerTokenHasSequencedSaves,
                 new { CustomerGUID = customerGUID, CharacterID = characterID, SaveOwnerToken = ownerToken },
                 transaction: tx, commandType: CommandType.Text);
+            if (sequenced)
+            {
+                return saveOrder.Sequence.HasValue ? saveOrder : null;
+            }
+
+            return saveOrder.Sequence.HasValue ? new SaveOrder(null, saveOrder.ReceivedAt) : saveOrder;
         }
 
         private const string LockCharacterIdByNameSql = @"SELECT CharacterID FROM Characters
@@ -1485,8 +1503,11 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
-                // As in the standalone saves: once this token sends SaveSequence numbers, a save without one writes nothing.
-                if (await IsMissingSaveSequenceUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken, saveOrder))
+                // As in the standalone saves: a token claimed with SequencedSaves must send a SaveSequence, or nothing is
+                // written. That token's zone server said every writer sends one, so this is a caller bug, not a save that
+                // was on its way when ordering started.
+                SaveOrder writeOrder = await SaveOrderForTokenUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken, saveOrder);
+                if (writeOrder == null)
                 {
                     await tx.RollbackAsync();
                     return CharacterDataFail("save_sequence_required");
@@ -1513,7 +1534,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
                 bool writeBag = bagRefusal == null && !supersededBy.HasValue;
 
-                await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, saveOrder);
+                await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, writeOrder);
 
                 long newRevision = character.EconomyRevision;
                 if (writeBag)
@@ -1547,7 +1568,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
-                await UpsertStats(conn, tx, customerGUID, character.CharacterID, updateCharacterStats, ownerToken, saveOrder);
+                await UpsertStats(conn, tx, customerGUID, character.CharacterID, updateCharacterStats, ownerToken, writeOrder);
 
                 await tx.CommitAsync();
                 return new UpdateCharacterDataResponse
@@ -1818,27 +1839,27 @@ namespace OWSData.Repositories.Implementations.Postgres
         public Task<string> UpdateCharacterAbilities(Guid customerGUID, string charName, string abilitiesJson, Guid? ownerToken, SaveOrder saveOrder = null)
         {
             saveOrder ??= SaveOrder.Now();
-            return WriteAsCharacterOwner(customerGUID, charName, ownerToken, null, (conn, tx, characterID) =>
+            return WriteAsCharacterOwner(customerGUID, charName, ownerToken, null, saveOrder, (conn, tx, characterID, writeOrder) =>
             {
                 var p = new DynamicParameters();
                 p.Add("@CustomerGUID", customerGUID);
                 p.Add("@CharName", charName);
                 p.Add("@AbilitiesJson", abilitiesJson);
-                AddSaveOrder(p, ownerToken, saveOrder);
+                AddSaveOrder(p, ownerToken, writeOrder);
 
                 return conn.ExecuteAsync(
                     PostgresQueries.UpsertCharacterAbilitiesJson,
                     p,
                     transaction: tx, commandType: CommandType.Text);
-            }, saveOrder);
+            });
         }
 
         public Task<string> UpdateCharacterQuests(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken,
             int? callerZoneInstanceId = null, SaveOrder saveOrder = null)
         {
             saveOrder ??= SaveOrder.Now();
-            return WriteAsCharacterOwner(customerGUID, characterName, ownerToken, callerZoneInstanceId, (conn, tx, characterID) =>
-                UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, saveOrder), saveOrder);
+            return WriteAsCharacterOwner(customerGUID, characterName, ownerToken, callerZoneInstanceId, saveOrder, (conn, tx, characterID, writeOrder) =>
+                UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, writeOrder));
         }
 
         private static async Task UpsertQuests(DbConnection conn, DbTransaction tx, Guid customerGUID, string characterName,

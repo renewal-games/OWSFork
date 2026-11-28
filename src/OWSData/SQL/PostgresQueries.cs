@@ -222,16 +222,16 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
                AND {row}.SaveOwnerToken IS DISTINCT FROM (SELECT CO.OwnerToken FROM CharacterOwners CO
                    WHERE CO.CustomerGUID = {row}.CustomerGUID AND CO.CharacterID = {row}.CharacterID))";
 
-        // Whether this owner token has sent a save with a SaveSequence for this character: its saves are then ordered by
-        // those numbers, and one without a number is refused ("save_sequence_required") rather than ordered by receipt
-        // time against them. Run under the character row lock.
-        public const string OwnerTokenSendsSaveSequences = @"
-        SELECT EXISTS (SELECT 1 FROM CharStats WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
-                           AND SaveOwnerToken = @SaveOwnerToken::uuid AND SaveSequence IS NOT NULL)
-            OR EXISTS (SELECT 1 FROM CharQuests WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
-                           AND SaveOwnerToken = @SaveOwnerToken::uuid AND SaveSequence IS NOT NULL)
-            OR EXISTS (SELECT 1 FROM CharAbilities WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
-                           AND SaveOwnerToken = @SaveOwnerToken::uuid AND SaveSequence IS NOT NULL)";
+        // Whether this owner token was claimed with SequencedSaves: its saves are then ordered by SaveSequence, and one
+        // without a number is refused ("save_sequence_required"). The replaced owner of a handover keeps the mode it was
+        // claimed with. False for any other token, and for a character nobody has claimed. Run under the character row
+        // lock, which claims take before changing either column.
+        public const string OwnerTokenHasSequencedSaves = @"
+        SELECT COALESCE((SELECT CASE WHEN CO.OwnerToken = @SaveOwnerToken::uuid THEN CO.SequencedSaves
+                                     WHEN CO.PreviousOwnerToken = @SaveOwnerToken::uuid THEN CO.PreviousOwnerSequencedSaves
+                                     ELSE FALSE END
+                         FROM CharacterOwners CO
+                         WHERE CO.CustomerGUID = @CustomerGUID AND CO.CharacterID = @CharacterID), FALSE)";
 
         // The supplied stats only; omitted ones are kept. Ordered as SaveOrderSet describes.
         public static readonly string UpsertManyCharacterStatsOrdered = @"
