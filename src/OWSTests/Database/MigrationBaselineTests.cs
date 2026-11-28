@@ -113,13 +113,15 @@ namespace OWSTests.Database
                 && bodies.Values.All(body => !body.Contains("DELETE FROM UserSessions", StringComparison.OrdinalIgnoreCase));
         }
 
-        /// <summary>PurgeStressBots exists and locks the bots' characters and their parties.</summary>
+        /// <summary>PurgeStressBots exists, takes the bots' party fences and locks their parties.</summary>
         private static async Task<bool> PurgeIsCurrent(string connectionString)
         {
             await using var connection = new NpgsqlConnection(connectionString);
             string body = await connection.QuerySingleOrDefaultAsync<string>(
                 "SELECT prosrc FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = 'purgestressbots'");
-            return body != null && body.Contains("FOR UPDATE OF C") && body.Contains("FOR UPDATE OF P");
+            return body != null
+                && body.Contains($"pg_advisory_xact_lock({OWSData.SQL.PostgresQueries.PartyCharacterLockClass},")
+                && body.Contains("FOR UPDATE OF P");
         }
 
         private static async Task<List<string>> Journal(string connectionString)

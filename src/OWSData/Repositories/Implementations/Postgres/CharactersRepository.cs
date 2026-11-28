@@ -199,22 +199,28 @@ namespace OWSData.Repositories.Implementations.Postgres
                 transaction);
         }
 
-        // A character gets a party membership only here, in CreatePartyOrAddMember, which locks the row of every character
-        // it puts into a party (FOR KEY SHARE) before it locks or creates a party, and holds the locks to commit. The
-        // membership checks run after, so they see any write that held the lock before. PurgeStressBots holds FOR UPDATE on
-        // the bots' rows from before it reads their parties, so a bot cannot create or join a party the purge has not
-        // seen: the write waits, then finds the character gone. UsersRepository.RemoveCharacter locks its character before
-        // its party too. Character locks always come before party locks, in ascending CharacterID. KEY SHARE does not
-        // block ordinary saves to the character row. Returns the IDs that still exist.
+        // A character gets a party membership only here, in CreatePartyOrAddMember, which takes the party fence
+        // (PostgresQueries.LockPartyCharacterShared) on every character it puts into a party before it locks or creates a
+        // party, and holds it to commit. PurgeStressBots takes the fence exclusive on the bots from before it reads their
+        // parties, and UsersRepository.RemoveCharacter on its character before its parties, so a bot cannot create or
+        // join a party the purge has not seen: the write waits, then the existence read below finds the character gone.
+        // A write that held the fence first commits before they read memberships. Fences come before party locks, in
+        // ascending CharacterID. No Characters row is locked, so saves and the shop writers are not held up.
+        // Returns the IDs that still exist.
         private static async Task<HashSet<int>> LockJoiningCharacters(DbConnection connection, IDbTransaction transaction, Guid customerGUID, IEnumerable<int> characterIds)
         {
+            int[] ids = characterIds.Distinct().OrderBy(id => id).ToArray();
+            foreach (int id in ids)
+            {
+                await connection.ExecuteAsync(PostgresQueries.LockPartyCharacterShared, new { CharacterID = id }, transaction);
+            }
+
+            // A new statement under READ COMMITTED, so it sees a purge or deletion that committed while we waited.
             return (await connection.QueryAsync<int>(
                 @"SELECT CharacterID
                 FROM Characters
-                WHERE CustomerGUID = @CustomerGUID AND CharacterID = ANY(@CharacterIDs)
-                ORDER BY CharacterID
-                FOR KEY SHARE",
-                new { CustomerGUID = customerGUID, CharacterIDs = characterIds.Distinct().OrderBy(id => id).ToArray() },
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = ANY(@CharacterIDs)",
+                new { CustomerGUID = customerGUID, CharacterIDs = ids },
                 transaction)).ToHashSet();
         }
 
@@ -1774,10 +1780,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
-                // Lock every character this request puts into a party, the creator too, before any party (LockJoiningCharacters).
-                // The mutation and participant locks above are advisory locks, and nothing that holds a character-row lock
-                // waits for one, so taking them first cannot deadlock with PurgeStressBots or RemoveCharacter. Taking the
-                // row locks after them also lets a replay of a committed mutation return before it locks anything.
+                // Fence every character this request puts into a party, the creator too, before any party (LockJoiningCharacters).
+                // PurgeStressBots and RemoveCharacter never wait for the mutation and participant locks above, so taking
+                // those first cannot deadlock with them. A replay of a committed mutation still returns before the fence.
                 List<int> joiningMemberIds = memberIds.Skip(1).ToList();
                 bool actorJoins = partyRequest.PartyAction == PartyAction.MessageTypeCreate;
                 HashSet<int> lockedCharacterIds = await LockJoiningCharacters(connection, transaction, customerGUID,
@@ -1909,7 +1914,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
-        // memberCharacterId is locked by LockJoiningCharacters.
+        // memberCharacterId is fenced by LockJoiningCharacters.
         private static async Task AddPartyMember(DbConnection connection, IDbTransaction transaction, Guid customerGUID, int partyId, int memberCharacterId)
         {
             int? existingMemberPartyId = await connection.QuerySingleOrDefaultAsync<int?>(
