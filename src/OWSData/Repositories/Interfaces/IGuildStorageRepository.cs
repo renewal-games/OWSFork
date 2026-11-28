@@ -19,9 +19,12 @@ namespace OWSData.Repositories.Interfaces
         /// <summary>
         /// Moves <paramref name="items"/> between <paramref name="caller"/>'s bag and guild storage in one transaction: a
         /// deposit debits the bag and credits storage, a withdrawal the reverse. The character must belong to the caller's
-        /// user and be a member of the guild <paramref name="guildGuid"/>. All or nothing: any refusal writes nothing.
+        /// user, be a member of the guild <paramref name="guildGuid"/>, and not be held by a zone server. All or nothing:
+        /// any refusal writes nothing. <paramref name="transferID"/> is the caller's own ID for this transfer: a second call
+        /// with it returns the first one's outcome (<see cref="GuildStorageTransferResult.Replayed"/>) without moving
+        /// anything, and one that asks for a different transfer is refused with "transfer_id_reused".
         /// </summary>
-        Task<GuildStorageTransferResult> Transfer(GuildStorageCaller caller, Guid guildGuid, bool deposit,
+        Task<GuildStorageTransferResult> Transfer(GuildStorageCaller caller, Guid transferID, Guid guildGuid, bool deposit,
             IReadOnlyList<GuildStorageTransferItem> items);
     }
 }

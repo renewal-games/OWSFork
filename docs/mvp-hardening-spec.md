@@ -90,13 +90,19 @@ so the zone server must send it rather than omit it. Rollout:
    (autosave timers, logout/disconnect/travel flushes, `TradeActor`), adopts `NewEconomyRevision`,
    and on `stale_revision` resyncs and recomputes rather than resending.
 2. Then set `RequireExpectedRevision` to `true`. Turning it on first rejects every autosave.
-3. Then set `OWSEconomyConfig:RequireExpectedRevision` on OWSGuild to open guild storage; it refuses
-   storage transfers (`FailedPrecondition`) while that is `false`. Deposits and withdrawals rewrite the
-   bag in the database, so a transfer also sets `Characters.BagSaveNeedsRevision`. From then on both
-   bag-save paths refuse that character's revision-less saves with `revision_required`, whatever the
-   persistence API's own setting says, and a zone server's older bag cannot be saved back over the
-   transfer. If OWSGuild is switched on before the zone server sends `ExpectedRevision`, a storage
-   user's bag stops saving (refused, never overwritten), so keep this step last.
+
+Guild storage (OWSGuild, code issue #188) does not depend on this rollout. A deposit or withdrawal
+rewrites the bag in the database, and the revision cannot protect it: a currency save advances the
+shared `EconomyRevision` without reloading the bag, so a zone server can then save its older bag, or
+build a shop write from it, under a fresh revision. A transfer is therefore refused with `in_world`
+(`FailedPrecondition`) while a zone server may hold the character: its `CharacterOwners` owner was
+confirmed within the 8 s lease or is handing over, it has a `CharOnMapInstance` row, or it sent a
+position in the last minute. A transfer that goes ahead replaces the owner token with one nobody
+holds, so a copy that still exists (a session whose late saves would still land, a zone server that
+stopped confirming) gets `stale_owner` on every bag, wallet and shop write, and the next claim loads
+the changed bag. Storage in the world needs the zone server to make the transfer itself, against the
+bag it holds; that is not built yet. Each transfer carries `guild_storage_transfer_id`, and its
+receipt commits with it, so a retried request returns success without moving the items twice.
 
 `UpdateCharacterCurrency` also refuses negative gold, and gold above `OWSEconomyConfig:MaxGold`
 when that is set (0 = uncapped), with `gold_out_of_range`.
