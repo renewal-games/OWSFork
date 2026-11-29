@@ -100,6 +100,36 @@ namespace OWSTests.Party
             Assert.Equal(new[] { expectedCall }, repositoryCalls);
         }
 
+        [Theory]
+        [InlineData(PartyAction.MessageTypeKick, "LeaveParty")]
+        [InlineData(PartyAction.MessageTypeDismiss, "LeaveParty")]
+        [InlineData(PartyAction.MessageTypeMakeLead, "ChangePartyLeader")]
+        public async Task SessionAuthOn_ConflictingActorGuid_UsesSessionName(PartyAction action, string expectedCall)
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            PartyToSend forwarded = null;
+            (PartyService service, List<string> repositoryCalls) = CreateService(request => forwarded = request.Clone());
+            string leaderGuid = Guid.NewGuid().ToString();
+            PartyToSend request = LeaderRequest(action);
+            request.PartyMembers[0].CharName = OtherName;
+            request.PartyMembers[0].CharGuid = leaderGuid;
+            if (request.PartyMembers.Count > 1)
+            {
+                request.PartyMembers[1].CharName = LeaderName;
+                request.PartyMembers[1].CharGuid = leaderGuid;
+            }
+
+            await service.SendPartyMsg(request, SessionContext(OtherSession));
+
+            Assert.Equal(new[] { expectedCall }, repositoryCalls);
+            Assert.Equal(OtherName, forwarded.PartyMembers[0].CharName);
+            Assert.Empty(forwarded.PartyMembers[0].CharGuid);
+            if (request.PartyMembers.Count > 1)
+            {
+                Assert.Equal(leaderGuid, forwarded.PartyMembers[1].CharGuid);
+            }
+        }
+
         [Fact]
         public async Task SessionAuthOn_LeaveWithOwnSession_Succeeds()
         {
@@ -146,7 +176,7 @@ namespace OWSTests.Party
             return request;
         }
 
-        private static TestServerCallContext SessionContext(Guid userSessionGuid, Guid? customerGuid = null)
+        internal static TestServerCallContext SessionContext(Guid userSessionGuid, Guid? customerGuid = null)
         {
             TestServerCallContext context = new TestServerCallContext();
             context.Headers.Add(GrpcSessionAuth.CustomerGuidHeader, (customerGuid ?? CustomerGuid).ToString());
@@ -154,13 +184,14 @@ namespace OWSTests.Party
             return context;
         }
 
-        private static (PartyService, List<string>) CreateService()
+        private static (PartyService, List<string>) CreateService(Action<PartyToSend> captureRequest = null)
         {
             List<string> repositoryCalls = new List<string>();
 
             ICharactersRepository characters = FakeRepository.Create<ICharactersRepository>((method, args) =>
             {
                 repositoryCalls.Add(method.Name);
+                captureRequest?.Invoke((PartyToSend)args[1]);
                 return Task.FromResult(new PartyToSend());
             });
 
@@ -183,7 +214,7 @@ namespace OWSTests.Party
             return (service, repositoryCalls);
         }
 
-        private sealed class SessionAuthFlag : IDisposable
+        internal sealed class SessionAuthFlag : IDisposable
         {
             private const string Variable = "OWS_GRPC_REQUIRE_SESSION_AUTH";
             private readonly string _previous;

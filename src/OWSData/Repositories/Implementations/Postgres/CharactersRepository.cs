@@ -1685,7 +1685,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             {
                 Guid partyGuid;
                 string actorName = actor.CharName;
-                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, mutationId.HasValue ? null : TryParseGuid(actor.CharGuid), actor.CharName);
+                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, null, actorName);
                 if (actorCharacterId == null)
                 {
                     throw new InvalidOperationException("Party actor character was not found.");
@@ -2059,7 +2059,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     throw new InvalidOperationException("Party was not found.");
                 }
 
-                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(actor.CharGuid), actor.CharName);
+                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, null, actor.CharName);
                 if (actorCharacterId == null)
                 {
                     throw new InvalidOperationException("Party actor character was not found.");
@@ -2104,7 +2104,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                         continue;
                     }
 
-                    int? memberCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(member.CharGuid), member.CharName);
+                    int? memberCharacterId = partyRequest.PartyAction == PartyAction.MessageTypeLeave
+                        ? actorCharacterId
+                        : await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(member.CharGuid), member.CharName);
                     if (memberCharacterId == null)
                     {
                         throw new InvalidOperationException("Party member character was not found.");
@@ -2207,7 +2209,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     throw new InvalidOperationException("Party was not found.");
                 }
 
-                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(actor.CharGuid), actor.CharName);
+                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, null, actor.CharName);
                 int? newLeaderCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(newLeader.CharGuid), newLeader.CharName);
 
                 if (actorCharacterId == null || newLeaderCharacterId == null)
@@ -2304,7 +2306,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                     throw new InvalidOperationException("Party was not found.");
                 }
 
-                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(actorCharGuid), actorCharName);
+                Guid? actorGuid = string.IsNullOrWhiteSpace(actorCharName) ? TryParseGuid(actorCharGuid) : null;
+                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, actorGuid, actorCharName);
                 if (actorCharacterId == null)
                 {
                     throw new InvalidOperationException("Party actor character was not found.");
