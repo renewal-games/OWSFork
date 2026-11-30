@@ -69,7 +69,7 @@ namespace OWSData.Models.Composites
         /// "no_inventory" (the character has no bag row),
         /// "insufficient_items" (deposit: the bag holds less than asked),
         /// "insufficient_storage" (withdraw: guild storage holds less than asked),
-        /// "inventory_full" (withdraw: not enough empty slots below CharInventory.InventorySize for the withdrawn stacks),
+        /// "inventory_full" (withdraw: not enough empty slots among the BagLayout.BagSlots bag slots for the withdrawn stacks),
         /// "storage_full" (deposit: the stored total of the stack would pass int range).
         /// </summary>
         public string ReasonCode { get; set; } = "";

@@ -53,9 +53,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                 WHERE C.CustomerGUID = @CustomerGUID AND C.CharacterID = @CharacterID AND C.UserGUID = @UserGUID
                 FOR SHARE OF G";
 
-        // CharInventory.InventorySize is the backend's record of the bag's capacity. Slots 0..InventorySize-1 are the
-        // bag; rows outside it (the game persists equipped items at slot 1000 and up) are never taken or filled here.
-        private const string GetInventory = @"SELECT CharInventoryID, InventorySize
+        // The bag is slots 0 to BagLayout.BagSlots - 1, as the zone server lays it out; rows outside it (equipped items
+        // at BagLayout.EquipmentSlotBase and up) are never taken or filled here. CharInventory.InventorySize is not read:
+        // character creation seeds it with a legacy 16 that the zone server ignores.
+        private const string GetInventory = @"SELECT CharInventoryID, @BagSlots AS InventorySize
                 FROM CharInventory
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
                 ORDER BY CharInventoryID
@@ -98,6 +99,10 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         private const string DeleteStoredRow = @"DELETE FROM GuildStorage
                 WHERE CustomerGUID = @CustomerGUID AND GuildStorageID = @GuildStorageID";
+
+        // The character's committed transfers; CharacterRestoreRepository refuses a backup with fewer.
+        private const string BumpTransferSeq = @"UPDATE Characters SET GuildStorageTransferSeq = GuildStorageTransferSeq + 1
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
 
         private const string BumpStorageVersion = @"UPDATE Guild SET StorageVersion = StorageVersion + 1
                 WHERE CustomerGUID = @CustomerGUID AND GuildID = @GuildID
@@ -244,7 +249,13 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 // A zone server holding this character has its bag in memory and saves it whole, so a transfer then would
                 // be undone by its next save, or by a shop write built from that bag. Storage is for a character no zone
-                // server holds; one that may still hold an older copy is fenced off below.
+                // server holds; one that may still hold an older copy is fenced off below. The owner row stays locked
+                // from this check to the commit: CheckOwners renews a lease without the character row lock, and a
+                // renewal landing after an expired lease was read would let that zone server trade or drop from its
+                // in-memory bag while this transfer changes the persisted one. Held, the renewal waits for the fence and
+                // then finds its token replaced.
+                await conn.ExecuteAsync(CharacterOwnersRepository.LockOwnerSql, characterArgs,
+                    transaction: tx, commandType: CommandType.Text);
                 bool inWorld = await conn.ExecuteScalarAsync<bool>(CharacterOwnersRepository.HeldInWorldSql,
                     new { CustomerGUID = customerGUID, CharacterID = characterID.Value, LeaseSeconds = CharacterOwnersRepository.OwnershipLeaseSeconds },
                     transaction: tx, commandType: CommandType.Text);
@@ -264,7 +275,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 InventoryRow bag = await conn.QuerySingleOrDefaultAsync<InventoryRow>(GetInventory,
-                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value },
+                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value, BagLayout.BagSlots },
                     transaction: tx, commandType: CommandType.Text);
                 if (bag == null)
                 {
@@ -294,6 +305,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
                 long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevision,
                     characterArgs, transaction: tx, commandType: CommandType.Text);
+                // A restore from a backup taken before this would undo the bag side only; it compares this count.
+                await conn.ExecuteAsync(BumpTransferSeq, characterArgs, transaction: tx, commandType: CommandType.Text);
 
                 long storageVersion = await conn.ExecuteScalarAsync<long>(BumpStorageVersion,
                     new { CustomerGUID = customerGUID, GuildID = guildID.Value },

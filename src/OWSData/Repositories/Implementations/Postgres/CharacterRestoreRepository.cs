@@ -137,7 +137,8 @@ namespace OWSData.Repositories.Implementations.Postgres
         /// <summary>
         /// Null on success, else why not: "not_in_backup", "not_live", "different_character" (the name now belongs to
         /// another character ID), "online" (in the world, or sent a position in the last minute), "shop_escrow:..."
-        /// (open shops or unclaimed escrow absent from the backup, with shop names), or "staging_changed"
+        /// (open shops or unclaimed escrow absent from the backup, with shop names), "guild_storage_transfer" (the
+        /// character deposited to or withdrew from guild storage after the backup), or "staging_changed"
         /// (staging no longer holds the backup that was compared, or is still loading). On success, the restored event
         /// and character changes commit together.
         /// </summary>
@@ -195,6 +196,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                 .Where(s => !backupShopIDs.Contains(s.PlayerShopID)).ToList();
             if (shops.Count > 0)
                 return "shop_escrow:" + string.Join(", ", shops.Select(s => $"{s.ShopName} (#{s.PlayerShopID})"));
+
+            // A guild storage transfer moves items between this bag and the guild's storage. Restoring a bag from before
+            // one would undo only the bag side: a deposit's items come back while storage still holds them, and a
+            // withdrawal's items vanish after storage gave them up. Transfers take this character row lock, so none can
+            // commit after this check. A backup from before the column existed counts as none.
+            long backupTransfers = character.TryGetValue("guildstoragetransferseq", out object seq) && seq != null ? Convert.ToInt64(seq) : 0;
+            long liveTransfers = await live.ExecuteScalarAsync<long>(@"SELECT GuildStorageTransferSeq FROM Characters
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID", ids, transaction);
+            if (liveTransfers > backupTransfers) return "guild_storage_transfer";
 
             DynamicParameters characterValues = new(ids);
             List<string> sets = new();
