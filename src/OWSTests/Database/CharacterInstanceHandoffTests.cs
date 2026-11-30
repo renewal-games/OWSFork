@@ -61,10 +61,8 @@ namespace OWSTests.Database
                 OWSDBConnectionString = _databases.ConnectionString(source)
             }));
             bool valid = !deleteDestination && status is 1 or 2 && !string.IsNullOrWhiteSpace(zoneName);
-            if (valid)
-                await repository.AddCharacterToMapInstanceByCharName(customerGUID, "Joiner", instanceID);
-            else
-                await Assert.ThrowsAnyAsync<Exception>(() => repository.AddCharacterToMapInstanceByCharName(customerGUID, "Joiner", instanceID));
+            // A refused destination is an expected race, reported as false so the caller can fail the join normally.
+            Assert.Equal(valid, await repository.AddCharacterToMapInstanceByCharName(customerGUID, "Joiner", instanceID));
 
             Assert.Equal(valid ? zoneName : "OldZone", await connection.QuerySingleAsync<string>(
                 "SELECT MapName FROM Characters WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID", membership));

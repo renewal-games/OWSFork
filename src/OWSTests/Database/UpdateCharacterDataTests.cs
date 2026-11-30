@@ -149,7 +149,7 @@ namespace OWSTests.Database
             Assert.Equal("", beforeHandoff.ErrorMessage ?? "");
             Assert.Equal(7, await Stat(source, customerGUID));
 
-            await Characters(source).AddCharacterToMapInstanceByCharName(customerGUID, CharName, destination);
+            Assert.True(await Characters(source).AddCharacterToMapInstanceByCharName(customerGUID, CharName, destination));
             var laterStats = new List<UpdateCharacterStats> { new() { StatIdentifier = "BaseLevel", Value = 9 } };
 
             SuccessAndErrorMessage afterHandoff = await Request(source, customerGUID, NewQuests("Quest.Third"), NewInventory(), laterStats, OwningZone).Handle();
