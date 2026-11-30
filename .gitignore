@@ -361,6 +361,8 @@ MigrationBackup/
 temp/
 docker-compose.override.yml
 src/.env.hetzner-dev
+# Local RabbitMQ credentials for the base stack (see docs/hosting/rabbitmq.md)
+src/.env.rabbitmq.local
 
 # Log Files
 Buffer.bookmark

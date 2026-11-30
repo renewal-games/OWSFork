@@ -543,6 +543,17 @@ sealed class HarnessOptions
 
         string markerDirectory = Get(values, "marker-directory", Path.Combine(Path.GetTempPath(), "ows-empty-zone-lite"));
 
+        //Prefer the environment over --rabbit-password: a command-line argument is visible to every local user in
+        //the process list. Only the services this harness starts use the credentials; existing ones hold their own.
+        string rabbitUser = Get(values, "rabbit-user", Environment.GetEnvironmentVariable("RABBITMQ_DEFAULT_USER") ?? "");
+        string rabbitPassword = Get(values, "rabbit-password", Environment.GetEnvironmentVariable("RABBITMQ_DEFAULT_PASS") ?? "");
+        bool useExistingServices = bool.Parse(Get(values, "use-existing-services", "false"));
+
+        if (!useExistingServices && (string.IsNullOrWhiteSpace(rabbitUser) || string.IsNullOrWhiteSpace(rabbitPassword)))
+        {
+            throw new ArgumentException("RabbitMQ credentials are required to start the services: set RABBITMQ_DEFAULT_USER and RABBITMQ_DEFAULT_PASS, or pass --use-existing-services.");
+        }
+
         return new HarnessOptions
         {
             ConnectionString = requiredConnectionString,
@@ -556,10 +567,10 @@ sealed class HarnessOptions
             MarkerDirectory = markerDirectory,
             RabbitHost = Get(values, "rabbit-host", "localhost"),
             RabbitPort = int.Parse(Get(values, "rabbit-port", "5672")),
-            RabbitUser = Get(values, "rabbit-user", Environment.GetEnvironmentVariable("RABBITMQ_DEFAULT_USER") ?? ""),
-            RabbitPassword = Get(values, "rabbit-password", Environment.GetEnvironmentVariable("RABBITMQ_DEFAULT_PASS") ?? ""),
+            RabbitUser = rabbitUser,
+            RabbitPassword = rabbitPassword,
             TimeoutSeconds = int.Parse(Get(values, "timeout-seconds", "90")),
-            UseExistingServices = bool.Parse(Get(values, "use-existing-services", "false")),
+            UseExistingServices = useExistingServices,
             KeepStartedServices = bool.Parse(Get(values, "keep-started-services", "false")),
             ZoneName = Get(values, "zone-name", "LiteHarnessZone"),
             MapName = Get(values, "map-name", "LiteHarnessMap"),

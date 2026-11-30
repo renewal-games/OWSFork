@@ -97,6 +97,9 @@ services:
   messaging:
     # Drain 3.9 before switching volumes. See docs/hosting/hetzner-dev.md#rabbitmq-39-to-44.
     image: rabbitmq:4.4.2-management-alpine@sha256:6d46b6db6905068152b2930d3301ec7a8ab5ed4b287e2c8f57f23c86a338cd5a
+    # RabbitMQ keys its data directory by node name (rabbit@<hostname>). A fixed hostname keeps a recreated
+    # container on the same broker database instead of starting an empty one beside it in the volume.
+    hostname: "${RABBITMQ_NODE_HOSTNAME:?Set RABBITMQ_NODE_HOSTNAME (see docs/hosting/rabbitmq.md)}"
     environment:
       RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER:?Set a RabbitMQ application user}"
       RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS:?Set a unique RabbitMQ password}"
