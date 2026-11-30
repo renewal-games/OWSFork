@@ -103,6 +103,14 @@ stopped confirming) gets `stale_owner` on every bag, wallet and shop write, and 
 the changed bag. Storage in the world needs the zone server to make the transfer itself, against the
 bag it holds; that is not built yet. Each transfer carries `guild_storage_transfer_id`, and its
 receipt commits with it, so a retried request returns success without moving the items twice.
+The owner row stays locked from the lease check to the commit, so a `CheckOwners` renewal cannot
+land in between; it waits and then reports the token as stale. The bag is the zone server's 100
+slots (`BagLayout`), not `CharInventory.InventorySize`, which still holds a legacy 16. A character
+restore is refused with `guild_storage_transfer` when the character made a transfer after the
+backup (`Characters.GuildStorageTransferSeq`), since putting its bag back would re-mint a deposit or
+erase a withdrawal. A `RegisterGuild` stream stays bound to the session that opened it: before
+each message it re-reads that session, and it ends with `Unauthenticated` once the session is gone,
+expired, or has selected another character, and at the session's expiry.
 
 `UpdateCharacterCurrency` also refuses negative gold, and gold above `OWSEconomyConfig:MaxGold`
 when that is set (0 = uncapped), with `gold_out_of_range`.

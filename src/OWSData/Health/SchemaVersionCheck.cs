@@ -34,6 +34,7 @@ namespace OWSData.Health
             ("guildstorage", "instanceid"),
             ("guildstorage", "sourcestackquantity"),
             ("guild", "storageversion"),
+            ("characters", "guildstoragetransferseq"),
             ("guildstoragetransferreceipts", "requestdigest")
         };
 
