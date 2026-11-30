@@ -73,10 +73,10 @@ namespace OWSParty.Service
 
             if (GrpcSessionAuth.IsRequired || mutationId.HasValue || registration.HasValue)
             {
-                userName = await GetAuthorizedCharacter(context, parsedCustomerGuid, userName);
+                (userName, GrpcSessionAuth.RejectCause? cause) = await GetAuthorizedCharacter(context, parsedCustomerGuid, userName);
                 if (userName == null)
                 {
-                    GrpcSessionAuth.LogRejected(context, "party");
+                    GrpcSessionAuth.LogRejected(context, "party", cause);
                     throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party registration."));
                 }
             }
@@ -149,29 +149,32 @@ namespace OWSParty.Service
             }
         }
 
-        private async Task<string> GetAuthorizedCharacter(ServerCallContext context, Guid requestCustomerGuid, string userName)
+        // Returns the session's character name, or null and the check that refused it.
+        private async Task<(string Name, GrpcSessionAuth.RejectCause? Cause)> GetAuthorizedCharacter(ServerCallContext context, Guid requestCustomerGuid, string userName)
         {
             if (!GrpcSessionAuth.TryReadCredentials(context, out Guid metaCustomerGuid, out Guid userSessionGuid))
             {
-                return null;
+                return (null, GrpcSessionAuth.RejectCause.NoCredentials);
             }
 
             // The credential's customer must match the one the registration claims.
             if (metaCustomerGuid != requestCustomerGuid)
             {
-                return null;
+                return (null, GrpcSessionAuth.RejectCause.CustomerMismatch);
             }
 
             var session = await _usersRepository.GetUserSession(metaCustomerGuid, userSessionGuid);
             if (session == null || !session.UserGuid.HasValue)
             {
-                return null;
+                return (null, GrpcSessionAuth.RejectCause.SessionMissingOrExpired);
             }
 
             // Bind the stream identity to the session: the registering character must be the
             // session's selected character, so a valid session can't register as someone else.
             string selectedName = session.SelectedCharacterName?.Trim();
-            return string.Equals(selectedName, userName, StringComparison.OrdinalIgnoreCase) ? selectedName : null;
+            return string.Equals(selectedName, userName, StringComparison.OrdinalIgnoreCase)
+                ? (selectedName, null)
+                : (null, GrpcSessionAuth.RejectCause.CharacterMismatch);
         }
 
         private static Guid? ReadGuidHeader(ServerCallContext context, string header)
@@ -212,12 +215,12 @@ namespace OWSParty.Service
                 Guid.TryParse(request.CustomerGuid, out Guid requestCustomerGuid);
                 PartyMemberInfo actor = GetActingCharacter(request);
                 string actorName = actor?.CharName?.Trim();
-                string authorizedName = string.IsNullOrWhiteSpace(actorName)
-                    ? null
+                (string authorizedName, GrpcSessionAuth.RejectCause? cause) = string.IsNullOrWhiteSpace(actorName)
+                    ? (null, GrpcSessionAuth.RejectCause.NoActor)
                     : await GetAuthorizedCharacter(context, requestCustomerGuid, actorName);
                 if (authorizedName == null)
                 {
-                    GrpcSessionAuth.LogRejected(context, "party");
+                    GrpcSessionAuth.LogRejected(context, "party", cause);
                     throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party action."));
                 }
 
