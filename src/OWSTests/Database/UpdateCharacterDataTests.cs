@@ -141,6 +141,7 @@ namespace OWSTests.Database
                     SELECT CustomerGUID, CharacterID, @Destination FROM Characters WHERE CustomerGUID = @CustomerGUID",
                     new { CustomerGUID = customerGUID, Destination = destination });
             }
+            await LiveMapInstanceSeed.SeedAsync(_databases.ConnectionString(source), customerGUID, destination);
 
             UpdateCharacterDataResponse beforeHandoff = await Request(source, customerGUID, NewQuests("Quest.Second"), NewInventory(), NewStats(), OwningZone).Handle();
 

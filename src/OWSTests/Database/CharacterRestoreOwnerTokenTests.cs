@@ -183,6 +183,7 @@ namespace OWSTests.Database
             Restored character = await SeedLoggedOutCharacter("Reserved" + kind);
             int destination = MapInstanceID + 1;
             await using var live = new NpgsqlConnection(LiveConnectionString);
+            await LiveMapInstanceSeed.SeedAsync(LiveConnectionString, character.CustomerGUID, destination);
             await live.ExecuteAsync(@"INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID)
                 VALUES (@CustomerGUID, @CharacterID, @MapInstanceID), (@CustomerGUID, @CharacterID, @Destination)",
                 new { character.CustomerGUID, character.CharacterID, MapInstanceID, Destination = destination });

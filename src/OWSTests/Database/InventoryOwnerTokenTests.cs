@@ -283,6 +283,7 @@ namespace OWSTests.Database
             Guid expectedToken = token;
             if (claimDestination)
             {
+                await LiveMapInstanceSeed.SeedAsync(_databases.ConnectionString(source), customerGUID, MapInstanceID + 1);
                 await Characters(source).AddCharacterToMapInstanceByCharName(customerGUID, name, MapInstanceID + 1);
                 var claim = await owners.ClaimByName(customerGUID, name, MapInstanceID + 1);
                 Assert.True(claim.Success, claim.ErrorMessage);
