@@ -10,13 +10,46 @@ namespace OWSTests.InstanceLauncher
 {
     public class RabbitMQDeploymentTests
     {
-        private static string Source(string path)
+        private static string Repo(string path)
         {
             var directory = new DirectoryInfo(AppContext.BaseDirectory);
             while (directory != null && !File.Exists(Path.Combine(directory.FullName, "src", "OWS.sln")))
                 directory = directory.Parent;
             Assert.NotNull(directory);
-            return File.ReadAllText(Path.Combine(directory.FullName, "src", path));
+            return File.ReadAllText(Path.Combine(directory.FullName, path));
+        }
+
+        private static string Source(string path) => Repo(Path.Combine("src", path));
+
+        //RabbitMQ keys its database by node name, which defaults to the container hostname. Without a fixed one a
+        //recreated container opens an empty database and leaves the durable launcher queues behind.
+        [Theory]
+        [InlineData(".docker/messaging.yml", "hostname: 'ows2'")]
+        [InlineData("docker-compose.hetzner-dev.yml", "hostname: \"${RABBITMQ_NODE_HOSTNAME:?")]
+        public void BrokerHostnameIsFixedSoRecreationKeepsTheDatabase(string path, string expected)
+        {
+            Assert.Contains(expected, Source(path));
+        }
+
+        [Fact]
+        public void HetznerExampleNamesANodeHostnameForNewVolumes()
+        {
+            Assert.Matches(@"(?m)^RABBITMQ_NODE_HOSTNAME=\S+", Source(".env.hetzner-dev.example"));
+        }
+
+        [Fact]
+        public void LocalCredentialOverlayIsGitignored()
+        {
+            Assert.Matches(@"(?m)^src/\.env\.rabbitmq\.local\s*$", Repo(".gitignore"));
+        }
+
+        [Fact]
+        public void LiteHarnessWrapperKeepsThePasswordOffTheCommandLine()
+        {
+            string script = Repo(Path.Combine("scripts", "empty-zone-shutdown", "Invoke-LiteHarness.ps1"));
+            Assert.DoesNotContain("--rabbit-password", script);
+            Assert.DoesNotContain("--rabbit-user", script);
+            Assert.Contains("$env:RABBITMQ_DEFAULT_PASS = $RabbitPassword", script);
         }
 
         [Theory]

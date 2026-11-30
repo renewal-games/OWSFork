@@ -16,6 +16,7 @@ Zones default to `MinutesToShutdownAfterEmpty = 5`. Set it to `0` to disable aut
 Prerequisites:
 - Postgres schema already created and reachable
 - RabbitMQ reachable
+- `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` set in the environment (or `-RabbitUser`/`-RabbitPassword`), unless `-UseExistingServices` is used. The script hands them to the harness through its environment, never on the `dotnet` command line.
 - .NET 8 SDK
 
 Example:
