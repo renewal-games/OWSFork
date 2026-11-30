@@ -195,9 +195,6 @@ namespace OWSParty.Service
                 ThrowInvalidArgument("Party request is required.");
             }
 
-            // Same gate as RegisterParty: when session auth is on, the character acting in the request
-            // body must be the session's selected character, so a caller can't kick, dismiss or invite
-            // on someone else's behalf by naming them.
             Guid? mutationId = ReadGuidHeader(context, MutationIdHeader);
             Guid? actorRegistration = ReadGuidHeader(context, RegistrationHeader);
             Guid? inviteeRegistration = ReadGuidHeader(context, InviteeRegistrationHeader);
@@ -213,7 +210,8 @@ namespace OWSParty.Service
             if (GrpcSessionAuth.IsRequired || mutationId.HasValue)
             {
                 Guid.TryParse(request.CustomerGuid, out Guid requestCustomerGuid);
-                string actorName = GetActingCharacter(request)?.CharName?.Trim();
+                PartyMemberInfo actor = GetActingCharacter(request);
+                string actorName = actor?.CharName?.Trim();
                 string authorizedName = string.IsNullOrWhiteSpace(actorName)
                     ? null
                     : await GetAuthorizedCharacter(context, requestCustomerGuid, actorName);
@@ -223,10 +221,9 @@ namespace OWSParty.Service
                     throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party action."));
                 }
 
-                if (mutationId.HasValue)
-                {
-                    GetActingCharacter(request).CharName = authorizedName;
-                }
+                // Bind the actor to the session identity before dispatching the action.
+                actor.CharName = authorizedName;
+                actor.CharGuid = string.Empty;
             }
 
             switch (request.PartyAction)
