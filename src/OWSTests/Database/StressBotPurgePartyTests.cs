@@ -246,6 +246,76 @@ namespace OWSTests.Database
             Assert.Equal(0, await Scalar<int>("SELECT COUNT(*)::INT FROM Characters WHERE CustomerGUID = @Customer", new { Customer = customer }));
         }
 
+        // A member who does not lead the party asks to add a character whose party fence another transaction holds
+        // exclusive, as the purge or a character deletion would. The add must be refused from a read alone: had it fenced
+        // its targets before checking leadership, any caller with a session could hold shared fences on characters it has
+        // no say over, and here it would wait on the gate instead of failing. With a mutation ID the receipt check runs
+        // first, so the screen sits after it; either way no target is fenced.
+        [PostgresTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task NonLeaderAdd_IsRefused_BeforeFencingItsTarget(bool withMutationId)
+        {
+            Guid customer = Guid.NewGuid();
+            int classId = await SeedClass(customer);
+            await SeedCharacter(customer, null, "Leader", classId);
+            await SeedCharacter(customer, null, "Member", classId);
+            await SeedCharacter(customer, null, "Target", classId);
+            Guid partyGuid = await CreateParty(customer, "Leader", "Member");
+            int targetId = await Scalar<int>("SELECT CharacterID FROM Characters WHERE CustomerGUID = @Customer AND CharName = 'Target'",
+                new { Customer = customer });
+
+            await using var gate = new NpgsqlConnection(Db);
+            await gate.OpenAsync();
+            await using NpgsqlTransaction gateTx = await gate.BeginTransactionAsync();
+            await gate.ExecuteAsync(OWSData.SQL.PostgresQueries.LockPartyCharacterExclusive, new { CharacterID = targetId }, gateTx);
+
+            Task<PartyToSend> add = Characters().CreatePartyOrAddMember(customer, AddRequest(partyGuid, "Member", "Target"),
+                withMutationId ? Guid.NewGuid() : null);
+            Task finished = await Task.WhenAny(add, Task.Delay(TimeSpan.FromSeconds(15)));
+            Assert.True(finished == add, "The add waited on the target's party fence.");
+            Exception addFailure = (await Outcomes(add))[0];
+            await gateTx.RollbackAsync();
+
+            InvalidOperationException rejected = Assert.IsType<InvalidOperationException>(addFailure);
+            Assert.Equal("Only the party leader can add members.", rejected.Message);
+            string[] members = (await Query<string>(@"SELECT C.CharName FROM PartyMember PM
+                JOIN Characters C ON C.CustomerGUID = PM.CustomerGUID AND C.CharacterID = PM.CharacterID
+                WHERE PM.CustomerGUID = @Customer ORDER BY C.CharName", new { Customer = customer })).ToArray();
+            Assert.Equal(new[] { "Leader", "Member" }, members);
+        }
+
+        // A party holds at most eight. A create naming the leader and seven others succeeds; one naming eight others is
+        // refused before the repository looks up any of them, as is an add naming eight.
+        [PostgresFact]
+        public async Task RequestNamingMoreThanAPartyHolds_IsRefused()
+        {
+            Guid customer = Guid.NewGuid();
+            int classId = await SeedClass(customer);
+            string[] names = Enumerable.Range(0, 9).Select(i => $"Member{i}").ToArray();
+            foreach (string name in names)
+            {
+                await SeedCharacter(customer, null, name, classId);
+            }
+
+            var oversized = new PartyToSend { CustomerGuid = customer.ToString(), PartyAction = PartyAction.MessageTypeCreate, PartyInfo = new PartyInfo() };
+            oversized.PartyMembers.Add(new PartyMemberInfo { CharName = names[0], PartyLeader = true });
+            oversized.PartyMembers.Add(names.Skip(1).Select(name => new PartyMemberInfo { CharName = name }));
+            InvalidOperationException createRefused = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => Characters().CreatePartyOrAddMember(customer, oversized));
+            Assert.Equal("Too many party members in one request.", createRefused.Message);
+            Assert.Equal(0, await Scalar<int>("SELECT COUNT(*)::INT FROM Party WHERE CustomerGUID = @Customer", new { Customer = customer }));
+
+            Guid partyGuid = await CreateParty(customer, names[0], names.Skip(1).Take(7).ToArray());
+            Assert.Equal(8, await Scalar<int>("SELECT COUNT(*)::INT FROM PartyMember WHERE CustomerGUID = @Customer", new { Customer = customer }));
+
+            PartyToSend oversizedAdd = AddRequest(partyGuid, names[0], names[8]);
+            oversizedAdd.PartyMembers.Add(names.Skip(1).Take(7).Select(name => new PartyMemberInfo { CharName = name }));
+            InvalidOperationException addRefused = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => Characters().CreatePartyOrAddMember(customer, oversizedAdd));
+            Assert.Equal("Too many party members in one request.", addRefused.Message);
+        }
+
         // A bot leads a party with two real members. The first real member's character deletion has removed its
         // membership but not committed when the purge runs. Before the fix the purge chose that member as the new
         // leader from what it could see, then skipped its row once the deletion committed, so the remaining member was
