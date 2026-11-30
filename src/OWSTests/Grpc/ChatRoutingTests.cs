@@ -168,7 +168,7 @@ namespace OWSTests.Grpc
             await a.FirstWritten.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await b.FirstWritten.Task.WaitAsync(TimeSpan.FromSeconds(5));
             var session = chat.Sessions.Sessions[a.SessionGuid];
-            a.ExpectUnauthenticated = true;
+            a.ExpectedStatus = StatusCode.Unauthenticated;
             switch (change)
             {
                 case "deleted": chat.Sessions.Sessions.TryRemove(a.SessionGuid, out _); break;
@@ -190,15 +190,16 @@ namespace OWSTests.Grpc
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task Stream_ClosesAfterRepeatedLookupFailures(bool sanctionsFail)
+        public async Task Stream_ClosesRetryablyAfterRepeatedLookupFailures(bool sanctionsFail)
         {
             await using var chat = new ChatHarness(TimeSpan.FromMilliseconds(20));
             var a = await chat.Connect("A");
-            a.ExpectUnauthenticated = true;
+            // The session may still be valid, so the client must be told to reconnect rather than to log in again.
+            a.ExpectedStatus = StatusCode.Unavailable;
             if (sanctionsFail) chat.Sanctions.Failure = true;
             else chat.Sessions.Failure = true;
             var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(5)));
-            Assert.Equal(StatusCode.Unauthenticated, error.StatusCode);
+            Assert.Equal(StatusCode.Unavailable, error.StatusCode);
             Assert.Equal(3, sanctionsFail ? chat.Sanctions.FailedLookups : chat.Sessions.FailedLookups);
         }
 
@@ -207,11 +208,40 @@ namespace OWSTests.Grpc
         {
             await using var chat = new ChatHarness();
             var a = await chat.Connect("A", expiresAt: DateTime.UtcNow.AddMilliseconds(200));
-            a.ExpectUnauthenticated = true;
+            a.ExpectedStatus = StatusCode.Unauthenticated;
             chat.Sessions.Failure = true;
             var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(StatusCode.Unauthenticated, error.StatusCode);
             Assert.Equal(0, chat.Sessions.FailedLookups);
+        }
+
+        [Fact]
+        public async Task Stream_ClosesAtKnownExpiry_WhileARevalidationLookupIsStillPending()
+        {
+            await using var chat = new ChatHarness(TimeSpan.FromMilliseconds(50));
+            DateTime expiresAt = DateTime.UtcNow.AddMilliseconds(600);
+            var a = await chat.Connect("A", expiresAt: expiresAt);
+            var b = await chat.Connect("B");
+            a.ExpectedStatus = StatusCode.Unauthenticated;
+            // From now on A's session lookups hang, so the recheck that starts ~50 ms in is still pending at expiry.
+            var held = new TaskCompletionSource<GetUserSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            chat.Sessions.HoldFor = a.SessionGuid;
+            chat.Sessions.Hold = held;
+            await chat.Sessions.LookupHeld.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(DateTime.UtcNow < expiresAt);
+
+            // Well inside the 5 s lookup timeout: the deadline, not the lookup, ends the stream.
+            var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(StatusCode.Unauthenticated, error.StatusCode);
+            Assert.True(DateTime.UtcNow >= expiresAt);
+            Assert.False(held.Task.IsCompleted);
+
+            _ = a.Queue(new ClientMessage { Chat = new ClientMessageChat { Text = "after" } });
+            await b.Send(ChatType.MessageTypeGeneral, "from B");
+            held.SetResult(null);
+            await chat.Finish();
+            Assert.Empty(a.Written);
+            Assert.Equal("from B", Assert.Single(b.Written).Chat.Text);
         }
 
         private sealed class ChatHarness : IAsyncDisposable
@@ -246,8 +276,8 @@ namespace OWSTests.Grpc
                     connection.Complete();
                 foreach (var connection in _connections)
                 {
-                    if (connection.ExpectUnauthenticated)
-                        Assert.Equal(StatusCode.Unauthenticated, (await Assert.ThrowsAsync<RpcException>(() => connection.Running.WaitAsync(TimeSpan.FromSeconds(10)))).StatusCode);
+                    if (connection.ExpectedStatus is StatusCode expected)
+                        Assert.Equal(expected, (await Assert.ThrowsAsync<RpcException>(() => connection.Running.WaitAsync(TimeSpan.FromSeconds(10)))).StatusCode);
                     else
                         await connection.Running.WaitAsync(TimeSpan.FromSeconds(10));
                 }
@@ -275,9 +305,18 @@ namespace OWSTests.Grpc
             public ConcurrentDictionary<Guid, GetUserSession> Sessions { get; } = new();
             public volatile bool Failure;
             public int FailedLookups;
+            // Lookups for HoldFor return Hold's task, which the test completes (or not) itself.
+            public Guid HoldFor;
+            public volatile TaskCompletionSource<GetUserSession> Hold;
+            public TaskCompletionSource LookupHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             protected override object Invoke(MethodInfo method, object[] args)
             {
                 if (method.Name != nameof(IUsersRepository.GetUserSession)) throw new NotSupportedException(method.Name);
+                if (Hold is { } hold && (Guid)args[1] == HoldFor)
+                {
+                    LookupHeld.TrySetResult();
+                    return hold.Task;
+                }
                 if (Failure)
                 {
                     Interlocked.Increment(ref FailedLookups);
@@ -314,7 +353,7 @@ namespace OWSTests.Grpc
             public TaskCompletionSource FirstWritten { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public Task Running { get; set; } = Task.CompletedTask;
             public Guid SessionGuid { get; set; }
-            public bool ExpectUnauthenticated { get; set; }
+            public StatusCode? ExpectedStatus { get; set; }
             public ClientMessage Current { get; private set; }
             public WriteOptions WriteOptions { get; set; }
             public Task Queue(ClientMessage message)

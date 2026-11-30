@@ -19,8 +19,11 @@ namespace OWSChat.Service
     public class ChatService : ChatApp.ChatAppBase
     {
         private readonly TimeSpan _recheckInterval;
+        private readonly TimeSpan _writeDrainTimeout;
         private static readonly TimeSpan LookupTimeout = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(1);
+        // CancelAfter rejects delays over int.MaxValue ms; a deadline further away than that is left to later checks.
+        private static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(int.MaxValue);
 
         /// <summary>
         /// Longest chat text, in UTF-16 chars after trimming, that the server fans out. The Unreal client
@@ -80,8 +83,10 @@ namespace OWSChat.Service
             _sanctionsRepository = sanctionsRepository;
             _chatLog = chatLog;
             _membershipRepository = membershipRepository;
-            _recheckInterval = (options?.Value ?? new ChatSessionOptions()).RecheckInterval;
-            if (_recheckInterval <= TimeSpan.Zero)
+            var settings = options?.Value ?? new ChatSessionOptions();
+            _recheckInterval = settings.RecheckInterval;
+            _writeDrainTimeout = settings.WriteDrainTimeout;
+            if (_recheckInterval <= TimeSpan.Zero || _writeDrainTimeout <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(options));
         }
 
@@ -138,6 +143,9 @@ namespace OWSChat.Service
 
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
             Task validationLoop = session == null ? Task.CompletedTask : Revalidate(me, stop);
+            // The transport write itself, kept so the handler can wait for it: cancelling only the wait around a
+            // write the peer is not reading leaves it in flight, and the handler must not return before it ends.
+            Task pendingWrite = Task.CompletedTask;
             var writerLoop = Task.Run(async () =>
             {
                 try
@@ -145,7 +153,8 @@ namespace OWSChat.Service
                     await foreach (var msg in me.Outbox.Reader.ReadAllAsync(stop.Token))
                     {
                         stop.Token.ThrowIfCancellationRequested();
-                        await responseStream.WriteAsync(msg).WaitAsync(stop.Token);
+                        pendingWrite = responseStream.WriteAsync(msg);
+                        await pendingWrite.WaitAsync(stop.Token);
                     }
                 }
                 catch
@@ -175,8 +184,30 @@ namespace OWSChat.Service
                 me.Outbox.Writer.TryComplete();
                 await writerLoop;
                 stop.Cancel();
+                await DrainPendingWrite(pendingWrite, context);
                 try { await validationLoop; }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            }
+        }
+
+        // gRPC's server writer here cannot cancel a write, so a peer applying backpressure gets the drain timeout
+        // to read it. After that the HTTP/2 stream is reset, which makes the transport fail the write. Either way
+        // the handler returns, and the call ends, only once the write has finished.
+        private async Task DrainPendingWrite(Task write, ServerCallContext context)
+        {
+            if (!write.IsCompleted && await Task.WhenAny(write, Task.Delay(_writeDrainTimeout)) != write)
+            {
+                Microsoft.AspNetCore.Http.HttpContext httpContext = null;
+                try { httpContext = context.GetHttpContext(); }
+                catch (InvalidOperationException) { }
+                httpContext?.Abort();
+                Serilog.Log.Warning("chat stream reset: the peer did not read a pending response within {Timeout}", _writeDrainTimeout);
+            }
+
+            try { await write; }
+            catch
+            {
+                // The peer disconnected or the stream was reset.
             }
         }
 
@@ -234,16 +265,30 @@ namespace OWSChat.Service
                     }
 
                     sinceLookup.Restart();
+                    // The known deadline holds while a lookup is in flight, so a slow lookup cannot carry the
+                    // stream past it. CancelAfter's timer is monotonic and may fire slightly early.
+                    using var lookup = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                    if (untilExpiry < MaxTimerDelay)
+                        lookup.CancelAfter(untilExpiry < MinimumWait ? MinimumWait : untilExpiry);
                     try
                     {
-                        await ValidateSession(client, stop.Token);
+                        await ValidateSession(client, lookup.Token);
                         failures = 0;
+                    }
+                    catch (OperationCanceledException) when (lookup.IsCancellationRequested && !stop.IsCancellationRequested)
+                    {
+                        DateTime deadline = client.ExpiresAt.Value;
+                        while (DateTime.UtcNow < deadline)
+                            await Task.Delay(MinimumWait, stop.Token);
+                        throw new RpcException(new Status(StatusCode.Unauthenticated, "Chat session expired."));
                     }
                     catch (Exception ex) when (ex is not RpcException && ex is not OperationCanceledException)
                     {
-                        // Bound access during a lookup outage; a hung lookup also counts as a failure.
+                        // Bound access during a lookup outage; a hung lookup also counts as a failure. The session
+                        // may still be valid, so close with a retryable status: Unauthenticated tells the client
+                        // its login was rejected and stops it reconnecting.
                         if (++failures >= 3)
-                            throw new RpcException(new Status(StatusCode.Unauthenticated, "Unable to verify chat session."));
+                            throw new RpcException(new Status(StatusCode.Unavailable, "Unable to verify chat session; reconnect."));
                     }
                 }
             }
