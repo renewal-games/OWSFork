@@ -435,10 +435,7 @@ namespace OWSTests.Database
         public async Task WithdrawIntoAFullBag_IsRejected_AndNothingMoves()
         {
             var world = await World.Create(_databases);
-            await world.SetBagSize("A", 3);
-            await world.PutInBag("A", "Item.Herb", 1, slot: 0);
-            await world.PutInBag("A", "Item.Herb", 1, slot: 1);
-            await world.PutInBag("A", "Item.Herb", 1, slot: 2);
+            await world.FillBag("A");
             await world.PutInBag("A", Sword, 1, slot: 1000); // equipped: not a bag slot, and no room for one
             await world.Store(Potion, 10);
             var bagBefore = await world.Bag("A");
@@ -454,10 +451,10 @@ namespace OWSTests.Database
         public async Task WithdrawThatOnlyPartlyFits_MovesNothing()
         {
             var world = await World.Create(_databases);
-            await world.SetBagSize("A", 2);
-            await world.PutInBag("A", "Item.Herb", 1, slot: 0);
+            await world.FillBag("A", 57); // one slot free
             await world.Store("Item.Elixir", 5);
             await world.Store(Potion, 10);
+            var bagBefore = await world.Bag("A");
 
             GuildToSend message = StorageMessage(world.Customer, world.G, false, "Item.Elixir", 2);
             message.GuildBank.GuildStorageItems.Add(new GuildStorageItem { GuildItemId = Potion, GuildItemQuantity = 3, GuildItemCustomData = "" });
@@ -466,7 +463,7 @@ namespace OWSTests.Database
             Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
             Assert.Equal(5, await world.Stored("Item.Elixir"));
             Assert.Equal(10, await world.Stored(Potion));
-            Assert.Equal(new[] { (0, "Item.Herb", 1) }, await world.Bag("A"));
+            Assert.Equal(bagBefore, await world.Bag("A"));
         }
 
         /// <summary>Two identified items need two slots; with one free the whole withdrawal is refused.</summary>
@@ -474,16 +471,170 @@ namespace OWSTests.Database
         public async Task WithdrawOfDistinctItemsNeedingMoreSlotsThanAreFree_MovesNothing()
         {
             var world = await World.Create(_databases);
-            await world.SetBagSize("A", 2);
-            await world.PutInBag("A", "Item.Herb", 1, slot: 0);
+            await world.FillBag("A", 99); // one slot free
             await world.Store(Sword, 1, instanceId: Guid.NewGuid());
             await world.Store(Sword, 1, instanceId: Guid.NewGuid());
+            var bagBefore = await world.Bag("A");
 
             var ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: false, Sword, 2));
 
             Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
             Assert.Equal(2, await world.Stored(Sword));
-            Assert.Equal(new[] { (0, "Item.Herb", 1) }, await world.Bag("A"));
+            Assert.Equal(bagBefore, await world.Bag("A"));
+        }
+
+        /// <summary>
+        /// The zone server's bag has 100 slots whatever CharInventory.InventorySize says (character creation seeds a
+        /// legacy 16 there). A deposit takes stacks from slots 16 to 99; a row past the bag is never taken.
+        /// </summary>
+        [PostgresFact]
+        public async Task Deposit_TakesFromEveryBagSlot_NotOnlyTheFirstSixteen()
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 2, slot: 16);
+            await world.PutInBag("A", Potion, 3, slot: 99);
+            await world.PutInBag("A", Potion, 4, slot: 100); // past the bag
+
+            var tooMany = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: true, Potion, 6));
+            Assert.Equal(StatusCode.FailedPrecondition, tooMany.StatusCode);
+
+            await world.Send("A", deposit: true, Potion, 5);
+
+            Assert.Equal(new[] { (100, Potion, 4) }, await world.Bag("A"));
+            Assert.Equal(5, await world.Stored(Potion));
+        }
+
+        /// <summary>With slots 0 to 15 taken, a withdrawal goes into slot 16 rather than finding the bag full.</summary>
+        [PostgresFact]
+        public async Task Withdraw_WithTheFirstSixteenSlotsTaken_GoesIntoSlotSixteen()
+        {
+            var world = await World.Create(_databases);
+            await world.FillBag("A", Enumerable.Range(16, 84).ToArray());
+            await world.PutInBag("A", Sword, 1, slot: 1000); // equipped, untouched
+            await world.Store(Potion, 3);
+
+            await world.Send("A", deposit: false, Potion, 3);
+
+            Assert.Contains((16, Potion, 3), await world.Bag("A"));
+            Assert.Contains((1000, Sword, 1), await world.Bag("A"));
+            Assert.Equal(18, (await world.Bag("A")).Length);
+            Assert.Equal(0, await world.Stored(Potion));
+        }
+
+        /// <summary>
+        /// A zone server stopped confirming A, so A's lease has run out, but it still holds its token and its bag. Its
+        /// CheckOwners renewal arrives after the transfer read the expired lease and before the transfer fenced the
+        /// token. The transfer holds the owner row from that read to its commit, so the renewal waits, then renews
+        /// nothing and reports the token as stale: the zone server never gets a fresh lease to trade or drop from the
+        /// bag the transfer just changed.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task LeaseRenewal_ArrivingDuringATransfer_WaitsForTheFence_AndFindsItsTokenStale(bool deposit)
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.Store(Potion, 10);
+            Guid token = await world.Claim("A");
+            await world.Execute(@"UPDATE CharacterOwners SET LastConfirmedAt = NOW() - INTERVAL '1 minute'
+                WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID", null, "A");
+
+            // The guild row is the first lock the transfer takes after its lease check; holding it stops the transfer
+            // between that check and the fence.
+            await using var blocker = new NpgsqlConnection(world.ConnectionString);
+            await blocker.OpenAsync();
+            await using NpgsqlTransaction blockerTx = await blocker.BeginTransactionAsync();
+            await blocker.ExecuteAsync("SELECT GuildID FROM Guild WHERE CustomerGUID = @Customer AND GuildID = @GuildID FOR UPDATE",
+                new { world.Customer, GuildID = world.GuildIdG }, blockerTx);
+            int blockerPid = await blocker.ExecuteScalarAsync<int>("SELECT pg_backend_pid()", transaction: blockerTx);
+
+            Task transfer = world.Send("A", deposit, Potion, 3);
+            int transferPid = await world.BlockedBy(blockerPid, transfer);
+
+            Task<List<StaleCharacterOwner>> renewal = new CharacterOwnersRepository(world.Options).GetStaleOwners(world.Customer,
+                new[] { new CharacterOwnerCheck { CharacterName = "A", OwnerToken = token } });
+            await world.BlockedBy(transferPid, renewal);
+
+            await blockerTx.RollbackAsync();
+            await transfer;
+            List<StaleCharacterOwner> stale = await renewal;
+
+            Assert.Equal(token, Assert.Single(stale).OwnerToken);
+            Assert.NotEqual(token, await world.OwnerToken("A"));
+            Assert.Null(await world.LastConfirmed("A"));
+            Assert.Equal(deposit ? 4 : 10, await world.InBag("A", Potion));
+        }
+
+        /// <summary>
+        /// A backup taken before a transfer holds the bag from before it. Restoring it would re-mint a deposit (storage
+        /// still holds the items) or erase a withdrawal (storage already gave them up), so the restore is refused and
+        /// nothing changes. The count it compares is on the character, so pruned receipts do not lift the refusal.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RestoreFromABackupBeforeATransfer_IsRefused_AndBagAndStorageStay(bool deposit)
+        {
+            const string dump = "openworldserver-20261130T120000Z.dump";
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.Store(Potion, 10);
+            CharacterRestoreRepository restore = await world.BackupToStaging(_databases, "A", dump);
+
+            await world.Send("A", deposit, Potion, 3);
+            var bag = await world.Bag("A");
+            int stored = await world.Stored(Potion);
+
+            Assert.Equal("guild_storage_transfer", await restore.Restore(world.Customer, "A", dump, "admin"));
+            await world.Execute("DELETE FROM GuildStorageTransferReceipts WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID", null, "A");
+            Assert.Equal("guild_storage_transfer", await restore.Restore(world.Customer, "A", dump, "admin"));
+
+            Assert.Equal(bag, await world.Bag("A"));
+            Assert.Equal(stored, await world.Stored(Potion));
+            Assert.Equal(deposit ? 4 : 10, await world.InBag("A", Potion));
+        }
+
+        /// <summary>A backup taken after the character's last transfer restores as before.</summary>
+        [PostgresFact]
+        public async Task RestoreFromABackupAfterTheLastTransfer_Succeeds()
+        {
+            const string dump = "openworldserver-20261130T130000Z.dump";
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.Send("A", deposit: true, Potion, 3);
+            CharacterRestoreRepository restore = await world.BackupToStaging(_databases, "A", dump);
+            await world.PutInBag("A", "Item.Herb", 1, slot: 5);
+
+            Assert.Null(await restore.Restore(world.Customer, "A", dump, "admin"));
+
+            Assert.Equal(new[] { (0, Potion, 4) }, await world.Bag("A"));
+            Assert.Equal(3, await world.Stored(Potion));
+        }
+
+        /// <summary>
+        /// B's RegisterGuild stream is open through the real UsersRepository when B logs out. A's next transfer does not
+        /// reach it: the stream ends with Unauthenticated instead of sending the storage.
+        /// </summary>
+        [PostgresFact]
+        public async Task OpenStream_AfterItsSessionLoggedOut_GetsNoMoreStorage()
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            using var cancel = new CancellationTokenSource();
+            var stream = new RecordingStream();
+            Task registration = world.Service().RegisterGuild(
+                new GuildRegister { CustomerGuid = world.Customer.ToString(), UserId = "B", UserName = "B" },
+                stream, world.Context("B", cancel.Token));
+            Assert.Equal(GuildAction.MessageTypeInitial, Assert.Single(await stream.WaitFor(1)).GuildAction);
+
+            await new UsersRepository(world.Options, NullLogger<UsersRepository>.Instance).Logout(world.Customer, world.SessionGuid("B"));
+            await world.Send("A", deposit: true, Potion, 3);
+
+            var ex = await Assert.ThrowsAsync<RpcException>(() => registration.WaitAsync(TimeSpan.FromSeconds(30)));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            Assert.Single(await stream.WaitFor(0));
+            Assert.Equal(3, await world.Stored(Potion));
         }
 
         [PostgresFact]
@@ -653,7 +804,10 @@ namespace OWSTests.Database
                 return world;
             }
 
-            /// <summary>A character on an account of its own, with a 16-slot bag and a live session that selected it.</summary>
+            /// <summary>
+            /// A character on an account of its own, with a bag and a live session that selected it. The bag row carries
+            /// the legacy InventorySize 16 that character creation still writes; the bag itself has BagLayout.BagSlots.
+            /// </summary>
             public async Task AddCharacter(string name)
             {
                 await using var connection = new NpgsqlConnection(_connectionString);
@@ -788,12 +942,87 @@ namespace OWSTests.Database
                     .Select(s => new UpdateCharacterInventory { InSlotNumber = s.Item1, ItemIDTag = s.Item2, Quantity = s.Item3, CustomData = "" })
                     .ToList();
 
-            public async Task SetBagSize(string character, int size)
+            /// <summary>Puts one herb in every bag slot (0 to BagLayout.BagSlots - 1) except <paramref name="freeSlots"/>.</summary>
+            public async Task FillBag(string character, params int[] freeSlots)
             {
                 await using var connection = new NpgsqlConnection(_connectionString);
-                await connection.ExecuteAsync(
-                    "UPDATE CharInventory SET InventorySize = @Size WHERE CustomerGUID = @Customer AND CharInventoryID = @CharInventoryID",
-                    new { Customer, CharInventoryID = _characters[character].CharInventoryID, Size = size });
+                await connection.ExecuteAsync(@"
+                    INSERT INTO CharInventoryItems (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData)
+                    SELECT @Customer, @CharInventoryID, 'Item.Herb', 1, s, ''
+                    FROM generate_series(0, @BagSlots - 1) AS s
+                    WHERE s <> ALL(@FreeSlots)",
+                    new { Customer, CharInventoryID = _characters[character].CharInventoryID, BagLayout.BagSlots, FreeSlots = freeSlots });
+            }
+
+            public string ConnectionString => _connectionString;
+
+            public Guid SessionGuid(string character) => _characters[character].SessionGUID;
+
+            public async Task<DateTime?> LastConfirmed(string character)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                return await connection.ExecuteScalarAsync<DateTime?>(
+                    "SELECT LastConfirmedAt FROM CharacterOwners WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID",
+                    new { Customer, CharacterID = _characters[character].CharacterID });
+            }
+
+            /// <summary>
+            /// Waits until a backend is waiting on a lock <paramref name="blockerPid"/> holds, and returns its pid. Fails if
+            /// <paramref name="waiting"/> finishes first: it was never held up by that lock.
+            /// </summary>
+            public async Task<int> BlockedBy(int blockerPid, Task waiting)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                var deadline = DateTime.UtcNow.AddSeconds(30);
+                while (DateTime.UtcNow < deadline)
+                {
+                    Assert.False(waiting.IsCompleted, $"Finished without waiting on a lock held by backend {blockerPid}.");
+                    int? pid = await connection.ExecuteScalarAsync<int?>(
+                        "SELECT pid FROM pg_stat_activity WHERE @Blocker = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                        new { Blocker = blockerPid });
+                    if (pid.HasValue)
+                    {
+                        return pid.Value;
+                    }
+                    await Task.Delay(20);
+                }
+                throw new TimeoutException($"Nothing waited on a lock held by backend {blockerPid}.");
+            }
+
+            /// <summary>
+            /// Loads <paramref name="character"/> as it is now (account, class, character with its transfer count, bag)
+            /// into a new staging database, as a backup taken at this moment, and returns a restore from it.
+            /// </summary>
+            public async Task<CharacterRestoreRepository> BackupToStaging(PostgresTestDatabases databases, string character, string dump)
+            {
+                var c = _characters[character];
+                string stagingConnectionString = await databases.CreateDatabaseAsync(SchemaSource.Migrated);
+                await using var live = new NpgsqlConnection(_connectionString);
+                long transfers = await live.ExecuteScalarAsync<long>(
+                    "SELECT GuildStorageTransferSeq FROM Characters WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID",
+                    new { Customer, c.CharacterID });
+                var bag = await BagWithInstances(character);
+                var items = (await Bag(character)).Zip(bag, (b, i) => new { Slot = b.Item1, Item = b.Item2, Quantity = b.Item3, i.InstanceId });
+
+                await using var staging = new NpgsqlConnection(stagingConnectionString);
+                await staging.ExecuteAsync(@"INSERT INTO Users (UserGUID, CustomerGUID, FirstName, LastName, Email, PasswordHash, Role)
+                    VALUES (@UserGUID, @Customer, 'Test', 'Owner', @Email, 'x', 'Player')",
+                    new { c.UserGUID, Customer, Email = $"{c.UserGUID:N}@example.com" });
+                await staging.ExecuteAsync(@"INSERT INTO Class (ClassID, CustomerGUID, ClassName, StartingMapName, X, Y, Z)
+                    VALUES (@ClassID, @Customer, 'GuildStorageClass', 'TestMap', 0, 0, 0)", new { ClassID = _classId, Customer });
+                await staging.ExecuteAsync(@"INSERT INTO Characters (CustomerGUID, CharacterID, UserGUID, CharName, X, Y, Z, ClassID, Gold, GuildStorageTransferSeq)
+                    VALUES (@Customer, @CharacterID, @UserGUID, @Name, 0, 0, 0, @ClassID, 0, @Transfers)",
+                    new { Customer, c.CharacterID, c.UserGUID, Name = character, ClassID = _classId, Transfers = transfers });
+                int inventoryID = await staging.ExecuteScalarAsync<int>(@"INSERT INTO CharInventory (CustomerGUID, CharacterID, InventoryName, InventorySize)
+                    VALUES (@Customer, @CharacterID, 'Bag', 16) RETURNING CharInventoryID", new { Customer, c.CharacterID });
+                foreach (var item in items)
+                {
+                    await staging.ExecuteAsync(@"INSERT INTO CharInventoryItems (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
+                        VALUES (@Customer, @CharInventoryID, @Item, @Quantity, @Slot, '', @InstanceId)",
+                        new { Customer, CharInventoryID = inventoryID, item.Item, item.Quantity, item.Slot, item.InstanceId });
+                }
+                await staging.ExecuteAsync("CREATE TABLE staging_meta (dump TEXT NOT NULL); INSERT INTO staging_meta VALUES (@Dump)", new { Dump = dump });
+                return new CharacterRestoreRepository(_connectionString, stagingConnectionString);
             }
 
             public CharactersRepository CharactersRepository() => new CharactersRepository(Options);

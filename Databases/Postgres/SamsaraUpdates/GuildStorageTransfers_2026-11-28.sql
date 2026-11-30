@@ -23,6 +23,11 @@
 -- needs no column here. An earlier draft of this script added Characters.BagSaveNeedsRevision for the same purpose;
 -- nothing reads it any more, so it is dropped where that draft ran.
 --
+-- Characters.GuildStorageTransferSeq counts the character's committed transfers. A character restore compares the
+-- backup's count with the live one and refuses when a transfer committed after the backup: putting the bag back would
+-- re-mint a deposit (the items are still in storage) or erase a withdrawal (storage was already debited). It is a
+-- column on the character, not the receipts, because receipts are pruned and a backup can be older than that.
+--
 -- GuildStorageTransferReceipts holds one row per committed transfer, keyed by the caller's character and the
 -- TransferID the client chose, written in the transfer's transaction. A retry of the same TransferID (a lost response,
 -- a passed deadline) finds it and moves nothing; a different request under that ID is refused. RequestDigest is the
@@ -63,6 +68,8 @@ CREATE INDEX IF NOT EXISTS IX_GuildStorage_Stack
 ALTER TABLE Guild ADD COLUMN IF NOT EXISTS StorageVersion BIGINT NOT NULL DEFAULT 0;
 
 ALTER TABLE Characters DROP COLUMN IF EXISTS BagSaveNeedsRevision;
+
+ALTER TABLE Characters ADD COLUMN IF NOT EXISTS GuildStorageTransferSeq BIGINT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS GuildStorageTransferReceipts
 (

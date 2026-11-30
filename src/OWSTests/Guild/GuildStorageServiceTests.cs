@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Grpc.Core;
 using GuildServiceApp.Protos;
 using OWSData.Models.Composites;
+using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSGuild.Service;
 using OWSShared.Grpc;
@@ -280,6 +281,102 @@ namespace OWSTests.Guild
             Assert.All(written, m => Assert.Equal(1, m.GuildBank.GuildStorageVersion));
             Assert.Equal(2, storage.SnapshotReads);
             Assert.DoesNotContain(GuildService.Clients.Snapshot(), c => c.Id == "b");
+        }
+
+        /// <summary>
+        /// A RegisterGuild stream is bound to the session that opened it. Once that session is revoked (logout, replacement
+        /// login), has expired, or has selected another character, the next update is not written: the stream ends with
+        /// Unauthenticated and leaves the registry, while the transfer that produced the update still succeeds.
+        /// </summary>
+        [Theory]
+        [InlineData("revoked")]
+        [InlineData("expired")]
+        [InlineData("other_character")]
+        [InlineData("other_user")]
+        public async Task OpenStream_WhoseSessionEnded_GetsNoMoreStorage_AndEnds(string change)
+        {
+            string id = Guid.NewGuid().ToString("N");
+            var storage = new FakeStorage { Members = { (A, "A"), (B, "B") }, Stored = 6 };
+            GetUserSession registered = Session("B", B);
+            var (users, stub) = MutableSession(registered);
+            using var cancel = new CancellationTokenSource();
+            var stream = new RecordingStream();
+            Task registration = CreateService(storage, users)
+                .RegisterGuild(new GuildRegister { CustomerGuid = Customer.ToString(), UserId = id, UserName = "B" }, stream,
+                    new CallContext(Customer, cancellationToken: cancel.Token));
+            Assert.Equal(GuildAction.MessageTypeInitial, Assert.Single(await stream.WaitFor(1)).GuildAction);
+
+            stub.Session = change switch
+            {
+                "revoked" => null,
+                "expired" => WithExpiry(Session("B", B, registered.UserGuid), DateTime.UtcNow.AddMinutes(-1)),
+                "other_character" => Session("B2", B + 50, registered.UserGuid),
+                _ => Session("B", B)
+            };
+            await CreateService(storage, Session("A", A))
+                .SendGuildMsg(StorageMessage(Customer, GuildGuid, false, "Item.Potion", 1), new CallContext(Customer));
+
+            var ex = await Assert.ThrowsAsync<RpcException>(() => registration.WaitAsync(TimeSpan.FromSeconds(30)));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            Assert.Single(await stream.WaitFor(0));
+            Assert.Single(storage.Calls);
+            Assert.DoesNotContain(GuildService.Clients.Snapshot(), c => c.Id == id);
+        }
+
+        /// <summary>The session is unchanged: the stream keeps receiving storage, and closing it is a normal end.</summary>
+        [Fact]
+        public async Task OpenStream_WhoseSessionStillHolds_KeepsReceivingStorage()
+        {
+            string id = Guid.NewGuid().ToString("N");
+            var storage = new FakeStorage { Members = { (A, "A"), (B, "B") } };
+            GetUserSession registered = WithExpiry(Session("B", B), DateTime.UtcNow.AddHours(1));
+            var (users, _) = MutableSession(registered);
+            using var cancel = new CancellationTokenSource();
+            var stream = new RecordingStream();
+            Task registration = CreateService(storage, users)
+                .RegisterGuild(new GuildRegister { CustomerGuid = Customer.ToString(), UserId = id, UserName = "B" }, stream,
+                    new CallContext(Customer, cancellationToken: cancel.Token));
+            await stream.WaitFor(1);
+
+            await CreateService(storage, Session("A", A))
+                .SendGuildMsg(StorageMessage(Customer, GuildGuid, true, "Item.Potion", 1), new CallContext(Customer));
+
+            List<GuildToSend> written = await stream.WaitFor(1);
+            cancel.Cancel();
+            await registration.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(new[] { GuildAction.MessageTypeInitial, GuildAction.MessageTypeStorageDeposit }, written.Select(m => m.GuildAction));
+        }
+
+        /// <summary>With nothing to deliver, the stream still ends when its session expires.</summary>
+        [Fact]
+        public async Task OpenStream_EndsAtItsSessionsExpiry_WithoutTraffic()
+        {
+            string id = Guid.NewGuid().ToString("N");
+            var storage = new FakeStorage { Members = { (B, "B") } };
+            var (users, _) = MutableSession(WithExpiry(Session("B", B), DateTime.UtcNow.AddMilliseconds(500)));
+            var stream = new RecordingStream();
+
+            Task registration = CreateService(storage, users)
+                .RegisterGuild(new GuildRegister { CustomerGuid = Customer.ToString(), UserId = id, UserName = "B" }, stream,
+                    new CallContext(Customer));
+
+            var ex = await Assert.ThrowsAsync<RpcException>(() => registration.WaitAsync(TimeSpan.FromSeconds(30)));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            Assert.DoesNotContain(GuildService.Clients.Snapshot(), c => c.Id == id);
+        }
+
+        private static GetUserSession WithExpiry(GetUserSession session, DateTime expiresAt)
+        {
+            session.ExpiresAt = expiresAt;
+            return session;
+        }
+
+        private static (IUsersRepository Users, SessionStub Stub) MutableSession(GetUserSession session)
+        {
+            var users = System.Reflection.DispatchProxy.Create<IUsersRepository, SessionStub>();
+            var stub = (SessionStub)(object)users;
+            stub.Session = session;
+            return (users, stub);
         }
 
         private sealed class FakeStorage : IGuildStorageRepository

@@ -66,17 +66,56 @@ namespace OWSGuild.Service
                 serverStreamWriter = responseStream
             };
 
+            // The stream speaks for the session that opened it, and only while that session lasts: logout, a replacement
+            // login and expiry end the session, and a session that selects another character is no longer this one's.
+            // Each message is checked against the session before it is written, and the stream ends at the expiry.
+            using var sessionEnd = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
+            if (session != null)
+            {
+                GrpcSessionAuth.TryReadCredentials(context, out _, out Guid userSessionGuid);
+                client.SessionCheck = () => IsSameSession(customerGuid, userSessionGuid, session);
+                if (session.ExpiresAt is DateTime expiresAt)
+                {
+                    TimeSpan left = expiresAt - DateTime.UtcNow;
+                    sessionEnd.CancelAfter(left <= TimeSpan.Zero ? TimeSpan.Zero : left < MaxTimer ? left : MaxTimer);
+                }
+            }
+
             // Registered before the first snapshot is read, so a transfer that commits after that read still reaches it.
             Clients.Add(client);
             try
             {
                 await QueueInitialGuildSettings(client, customerGuid, storageCaller);
-                await client.RunAsync(context.CancellationToken);
+                await client.RunAsync(sessionEnd.Token);
             }
             finally
             {
                 Clients.Remove(client);
             }
+
+            if (client.SessionEnded || (sessionEnd.IsCancellationRequested && !context.CancellationToken.IsCancellationRequested))
+            {
+                throw new RpcException(new Status(StatusCode.Unauthenticated, "The guild stream's session ended. Sign in and register again."));
+            }
+        }
+
+        // CancellationTokenSource.CancelAfter takes at most uint.MaxValue - 1 milliseconds; a later expiry is left to the
+        // per-message check until then.
+        private static readonly TimeSpan MaxTimer = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
+        /// <summary>
+        /// Whether the session a stream registered with still resolves to the same user and character. False once it is
+        /// gone (logout, replacement login), expired, or has selected another character.
+        /// </summary>
+        private async Task<bool> IsSameSession(Guid customerGuid, Guid userSessionGuid, GetUserSession registered)
+        {
+            GetUserSession current = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
+            return current != null
+                && current.UserGuid.HasValue
+                && current.UserGuid == registered.UserGuid
+                && current.CharacterID == registered.CharacterID
+                && string.Equals(current.SelectedCharacterName, registered.SelectedCharacterName, StringComparison.Ordinal)
+                && (current.ExpiresAt == null || current.ExpiresAt > DateTime.UtcNow);
         }
 
         private async Task QueueInitialGuildSettings(ClientInfo client, Guid customerGuid, GuildStorageCaller storageCaller)
@@ -454,6 +493,15 @@ namespace OWSGuild.Service
 
         public IServerStreamWriter<GuildToSend> serverStreamWriter { get; set; }
 
+        /// <summary>
+        /// Whether the session the stream registered with is still that session; checked before every write. Null when
+        /// no session was verified (session auth off).
+        /// </summary>
+        public Func<Task<bool>> SessionCheck { get; set; }
+
+        /// <summary>True once <see cref="SessionCheck"/> failed; the stream then wrote nothing more and ended.</summary>
+        public bool SessionEnded { get; private set; }
+
         /// <summary>Queues a message for this stream. False when the stream is closed or too far behind.</summary>
         public bool Enqueue(GuildToSend message)
         {
@@ -499,8 +547,9 @@ namespace OWSGuild.Service
         }
 
         /// <summary>
-        /// The stream's only writer: sends what was queued, in order, until the call is cancelled, the stream fails, or the
-        /// outbox is closed. A failed write ends only this stream; whoever queued the message has already returned.
+        /// The stream's only writer: sends what was queued, in order, until the call is cancelled, the stream fails, the
+        /// session it registered with ends, or the outbox is closed. A failed write ends only this stream; whoever queued
+        /// the message has already returned. A session check that fails, or cannot be made, ends the stream unwritten.
         /// </summary>
         public async Task RunAsync(CancellationToken cancellationToken)
         {
@@ -508,6 +557,12 @@ namespace OWSGuild.Service
             {
                 await foreach (GuildToSend message in _outbox.Reader.ReadAllAsync(cancellationToken))
                 {
+                    if (SessionCheck != null && !await SessionCheck())
+                    {
+                        SessionEnded = true;
+                        return;
+                    }
+
                     await serverStreamWriter.WriteAsync(message);
                 }
             }

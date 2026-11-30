@@ -107,10 +107,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                 ON CONFLICT (CustomerGUID, CharacterID) DO UPDATE SET OwnerToken = EXCLUDED.OwnerToken, LastConfirmedAt = NULL,
                     PreviousOwnerToken = NULL, PreviousOwnerUntil = NULL";
 
+        // Locks the character's owner row, if it has one. CheckOwners renews a lease by updating this row without taking
+        // the character row lock, so a caller that reads the lease and then replaces the token must hold this from the
+        // read until it commits. A renewal then waits, re-reads the row, and finds the token it holds is gone.
+        internal const string LockOwnerSql = @"SELECT OwnerToken FROM CharacterOwners
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID FOR UPDATE";
+
         // True while a zone server may hold the character: its owner was confirmed within the lease (a claim counts as
         // a confirmation, and CheckOwners runs every few seconds), a handover is running, it is on a map instance, or it
         // sent a position in the last minute. The last two are the checks restore makes. Run under the character row
-        // lock, which claims take first, so no claim can begin until the caller commits.
+        // lock, which claims take first, so no claim can begin until the caller commits, and under LockOwnerSql, so no
+        // renewal can land between this read and the caller's commit.
         internal const string HeldInWorldSql = @"SELECT EXISTS (SELECT 1 FROM CharacterOwners
                     WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
                       AND (LastConfirmedAt > NOW() - make_interval(secs => @LeaseSeconds) OR PreviousOwnerUntil > NOW()))
