@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using ChatServiceApp.Protos;
@@ -16,6 +17,7 @@ namespace OWSChat.Service
     public class ChatService : ChatApp.ChatAppBase
     {
         private static readonly TimeSpan MuteRecheckInterval = TimeSpan.FromSeconds(30);
+        protected virtual TimeSpan SessionRecheckInterval => TimeSpan.FromSeconds(30);
 
         /// <summary>
         /// Longest chat text, in UTF-16 chars after trimming, that the server fans out. The Unreal client
@@ -49,6 +51,7 @@ namespace OWSChat.Service
             public string Name;
             public Guid? CustomerGuid;
             public Guid? UserGuid;
+            public Guid? UserSessionGuid;
             public Sanction Mute;
             public DateTime MuteCheckedAt = DateTime.MinValue;
             public Channel<ServerMessage> Outbox = Channel.CreateBounded<ServerMessage>(new BoundedChannelOptions(128)
@@ -87,35 +90,58 @@ namespace OWSChat.Service
             if (lease == null)
                 throw new RpcException(new Status(StatusCode.ResourceExhausted, "Chat connection limit reached."));
 
-            // With session auth on, the stream speaks as the session's character, not the name the client sends.
-            string sessionCharacterName = null;
-            GetUserSession session = null;
-            Guid customerGuid = Guid.Empty;
+            var me = new Client();
             if (GrpcSessionAuth.IsRequired)
             {
-                (session, customerGuid) = await GetSession(context);
-                sessionCharacterName = session?.SelectedCharacterName?.Trim();
-                if (string.IsNullOrEmpty(sessionCharacterName))
+                if (GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
                 {
-                    GrpcSessionAuth.LogRejected(context, "chat");
-                    throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
+                    var session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
+                    me.Name = session?.SelectedCharacterName?.Trim();
+                    me.UserGuid = session?.UserGuid;
+                    me.CustomerGuid = customerGuid;
+                    me.UserSessionGuid = userSessionGuid;
                 }
+
+                if (!me.UserGuid.HasValue || string.IsNullOrEmpty(me.Name))
+                    throw RejectSession(context);
             }
 
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
+            Task<bool> sessionCheck = me.UserSessionGuid.HasValue ? CheckSessionLifetime(me, lifetime) : Task.FromResult(false);
+            bool invalidSession;
+            try
+            {
+                await RouteChat(requestStream, responseStream, me, context.CancellationToken, lifetime.Token);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+                // The call ended or its session was invalidated.
+            }
+            finally
+            {
+                lifetime.Cancel();
+                invalidSession = await sessionCheck;
+            }
+
+            if (invalidSession)
+                throw RejectSession(context);
+        }
+
+        private async Task RouteChat(IAsyncStreamReader<ClientMessage> requestStream,
+            IServerStreamWriter<ServerMessage> responseStream, Client me, CancellationToken callCancellation,
+            CancellationToken streamCancellation)
+        {
             // The first frame identifies the client and is not broadcast as chat.
-            if (!await requestStream.MoveNext())
+            // Cancel our wait independently of the transport so gRPC can send the final status.
+            if (!await requestStream.MoveNext(callCancellation).WaitAsync(streamCancellation))
                 return;
 
+            streamCancellation.ThrowIfCancellationRequested();
             var first = requestStream.Current;
             if (string.IsNullOrWhiteSpace(first.PlayerName))
                 return;
 
-            var me = new Client
-            {
-                Name = sessionCharacterName ?? first.PlayerName.Trim(),
-                CustomerGuid = session != null ? customerGuid : null,
-                UserGuid = session?.UserGuid
-            };
+            me.Name ??= first.PlayerName.Trim();
             _clients.TryAdd(responseStream, me);
 
             // Per-connection message rate limit; over-limit messages are dropped, not broadcast.
@@ -125,8 +151,11 @@ namespace OWSChat.Service
             {
                 try
                 {
-                    await foreach (var msg in me.Outbox.Reader.ReadAllAsync(context.CancellationToken))
-                        await responseStream.WriteAsync(msg);
+                    await foreach (var msg in me.Outbox.Reader.ReadAllAsync(streamCancellation))
+                    {
+                        streamCancellation.ThrowIfCancellationRequested();
+                        await responseStream.WriteAsync(msg).WaitAsync(streamCancellation);
+                    }
                 }
                 catch
                 {
@@ -136,12 +165,13 @@ namespace OWSChat.Service
 
             try
             {
-                await foreach (var incoming in requestStream.ReadAllAsync(context.CancellationToken))
+                while (await requestStream.MoveNext(callCancellation).WaitAsync(streamCancellation))
                 {
+                    streamCancellation.ThrowIfCancellationRequested();
                     if (!rateLimiter.Allow())
                         continue;
 
-                    await BroadcastFrom(incoming, me);
+                    await BroadcastFrom(requestStream.Current, me, streamCancellation).WaitAsync(streamCancellation);
                 }
             }
             finally
@@ -152,16 +182,47 @@ namespace OWSChat.Service
             }
         }
 
-        private async Task<(GetUserSession Session, Guid CustomerGuid)> GetSession(ServerCallContext context)
+        private async Task<bool> CheckSessionLifetime(Client client, CancellationTokenSource lifetime)
         {
-            if (!GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
-                return (null, Guid.Empty);
+            CancellationToken cancellationToken = lifetime.Token;
+            try
+            {
+                while (true)
+                {
+                    await Task.Delay(SessionRecheckInterval, cancellationToken);
 
-            var session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
-            if (session == null || !session.UserGuid.HasValue)
-                return (null, Guid.Empty);
+                    GetUserSession session;
+                    try
+                    {
+                        session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value)
+                            .WaitAsync(cancellationToken);
+                    }
+                    catch (Exception)
+                    {
+                        // Keep the stream open during a database failure and retry on the next check.
+                        cancellationToken.ThrowIfCancellationRequested();
+                        continue;
+                    }
 
-            return (session, customerGuid);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (session != null && session.UserGuid == client.UserGuid &&
+                        string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+                        continue;
+
+                    lifetime.Cancel();
+                    return true;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+        }
+
+        private static RpcException RejectSession(ServerCallContext context)
+        {
+            GrpcSessionAuth.LogRejected(context, "chat");
+            return new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
         }
 
         /// <summary>The sender's active mute, re-read from AccountSanctions at most every 30 s.</summary>
@@ -187,7 +248,7 @@ namespace OWSChat.Service
             return mute != null && (!mute.ExpiresAt.HasValue || mute.ExpiresAt.Value > DateTime.UtcNow) ? mute : null;
         }
 
-        private async Task BroadcastFrom(ClientMessage incoming, Client sender)
+        private async Task BroadcastFrom(ClientMessage incoming, Client sender, CancellationToken cancellationToken)
         {
             if (incoming.Chat == null)
                 return;
@@ -219,6 +280,7 @@ namespace OWSChat.Service
             }
 
             Sanction mute = await GetActiveMute(sender);
+            cancellationToken.ThrowIfCancellationRequested();
             if (mute != null)
             {
                 LogChat(sender, messageType, recipientName, text, dropped: true);
@@ -261,6 +323,7 @@ namespace OWSChat.Service
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 if (rejection != null)
                 {
                     LogChat(sender, messageType, recipientName, text, dropped: true);
