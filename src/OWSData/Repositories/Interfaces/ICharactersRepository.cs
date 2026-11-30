@@ -13,7 +13,10 @@ namespace OWSData.Repositories.Interfaces
 {
     public interface ICharactersRepository
     {
-        Task AddCharacterToMapInstanceByCharName(Guid customerGUID, string characterName, int mapInstanceID);
+        // Hands the character over to the destination instance. Returns false, having written nothing, when the character
+        // is gone or the destination is missing, not starting or ready (Status 1 or 2), or its map has no zone name: a
+        // shutdown can delete the instance between the caller's last readiness poll and this call. A database error throws.
+        Task<bool> AddCharacterToMapInstanceByCharName(Guid customerGUID, string characterName, int mapInstanceID);
         Task ReleaseCharacterMapReservation(Guid customerGUID, string characterName, int mapInstanceID);
         // For a spin-up whose command never reached a launcher: deletes the zone instance row and every reservation on
         // it, but only while the row is still waiting for its server (Status 1). Returns whether the row was deleted.

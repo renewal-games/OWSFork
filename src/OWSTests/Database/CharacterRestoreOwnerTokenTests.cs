@@ -193,7 +193,7 @@ namespace OWSTests.Database
             string saved = await StoredValue(kind, character);
             Assert.NotEqual(before, saved);
 
-            await Characters().AddCharacterToMapInstanceByCharName(character.CustomerGUID, character.Name, destination);
+            Assert.True(await Characters().AddCharacterToMapInstanceByCharName(character.CustomerGUID, character.Name, destination));
             await live.ExecuteAsync(@"UPDATE CharStats SET Value = @BackupLevel WHERE CustomerGUID = @CustomerGUID
                 AND CharacterID = @CharacterID AND StatIdentifier = 'BaseLevel';
                 UPDATE CharQuests SET QuestJournalTagContainer = @BackupValue WHERE CustomerGUID = @CustomerGUID

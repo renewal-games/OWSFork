@@ -238,7 +238,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             throw new InvalidOperationException("Unable to generate a unique party name.");
         }
 
-        public async Task AddCharacterToMapInstanceByCharName(Guid customerGUID, string characterName, int mapInstanceID)
+        public async Task<bool> AddCharacterToMapInstanceByCharName(Guid customerGUID, string characterName, int mapInstanceID)
         {
             using IDbConnection conn = CreateConnection();
             conn.Open();
@@ -255,7 +255,16 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: transaction,
                     commandType: CommandType.Text);
 
-                // The instance can disappear after the readiness check. Keep it live through the handoff writes.
+                if (!outputCharacter.HasValue)
+                {
+                    transaction.Rollback();
+                    return false;
+                }
+
+                // The instance can disappear after the caller's readiness check. The share lock keeps it live through the
+                // handoff writes. Lock order is instance before CharOnMapInstance, the same order ShutDownWorldServer,
+                // ShutDownServerInstance, CleanUpInstances and RemoveUnstartedMapInstance take, so a handoff overlapping
+                // an instance deletion waits on it instead of deadlocking with it.
                 var outputZone = await conn.QuerySingleOrDefaultAsync<Maps>(GenericQueries.GetZoneName + @"
                     AND MI.Status IN (1, 2)
                     FOR SHARE OF MI",
@@ -263,37 +272,38 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: transaction,
                     commandType: CommandType.Text);
 
+                // Writing here would set MapName to NULL and add a membership on an instance that no longer serves.
                 if (string.IsNullOrWhiteSpace(outputZone?.ZoneName))
                 {
-                    throw new InvalidOperationException("The destination map instance is unavailable or has no zone name.");
+                    transaction.Rollback();
+                    return false;
                 }
 
-                if (outputCharacter.HasValue)
-                {
-                    parameters.Add("@CharacterID", outputCharacter.Value);
-                    parameters.Add("@ZoneName", outputZone.ZoneName);
+                parameters.Add("@CharacterID", outputCharacter.Value);
+                parameters.Add("@ZoneName", outputZone.ZoneName);
 
-                    await conn.ExecuteAsync(GenericQueries.RemoveCharacterFromAllInstances,
-                        parameters,
-                        transaction: transaction,
-                        commandType: CommandType.Text);
+                await conn.ExecuteAsync(GenericQueries.RemoveCharacterFromAllInstances,
+                    parameters,
+                    transaction: transaction,
+                    commandType: CommandType.Text);
 
-                    await conn.ExecuteAsync(GenericQueries.AddCharacterToInstance,
-                        parameters,
-                        transaction: transaction,
-                        commandType: CommandType.Text);
+                await conn.ExecuteAsync(GenericQueries.AddCharacterToInstance,
+                    parameters,
+                    transaction: transaction,
+                    commandType: CommandType.Text);
 
-                    await conn.ExecuteAsync(GenericQueries.UpdateCharacterZone,
-                        parameters,
-                        transaction: transaction,
-                        commandType: CommandType.Text);
-                }
+                await conn.ExecuteAsync(GenericQueries.UpdateCharacterZone,
+                    parameters,
+                    transaction: transaction,
+                    commandType: CommandType.Text);
+
                 transaction.Commit();
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
                 transaction.Rollback();
-                throw new Exception("Database Exception in AddCharacterToMapInstanceByCharName!");
+                throw new Exception("Database Exception in AddCharacterToMapInstanceByCharName!", ex);
             }
         }
 
@@ -437,11 +447,14 @@ namespace OWSData.Repositories.Implementations.Postgres
                 parameters.Add("@CharacterMinutes", 1); // TODO Add Configuration Parameter
                 parameters.Add("@MapMinutes", 2); // TODO Add Configuration Parameter
 
-                await transaction.ExecuteAsync(PostgresQueries.RemoveCharactersFromAllInactiveInstances,
+                // Lock the instances to reap before touching any CharOnMapInstance row. A handoff share-locks its
+                // destination instance and then rewrites the character's memberships; deleting memberships first and
+                // instances second would take the same two locks in the opposite order and deadlock with it.
+                var outputMapInstances = await transaction.QueryAsync<int>(PostgresQueries.GetAllInactiveMapInstances,
                     parameters,
                     commandType: CommandType.Text);
 
-                var outputMapInstances = await transaction.QueryAsync<int>(PostgresQueries.GetAllInactiveMapInstances,
+                await transaction.ExecuteAsync(PostgresQueries.RemoveCharactersFromAllInactiveInstances,
                     parameters,
                     commandType: CommandType.Text);
 
