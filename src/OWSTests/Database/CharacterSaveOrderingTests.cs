@@ -357,6 +357,33 @@ namespace OWSTests.Database
             Assert.Equal("side1", await Journal(customerGUID, "Quest.Side"));
         }
 
+        // Every entry of one save carries the same version, so the per-key check alone would keep a repeated quest's
+        // first entry. The last one wins, as it did before saves were ordered, in standalone and combined saves alike.
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task QuestListedTwiceInOneSave_KeepsItsLastEntry(bool sequencedSaves)
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves);
+            long? sequence = sequencedSaves ? 1 : null;
+
+            await AssertSaved(Quests(customerGUID, token, sequence, ("Quest.Main", "step1"), ("Quest.Side", "side1"), ("Quest.Main", "step2")));
+
+            Assert.Equal("step2", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal("side1", await Journal(customerGUID, "Quest.Side"));
+
+            UpdateCharacterDataRequest combined = CharacterData(customerGUID, token, sequencedSaves ? 2 : null, ("Strength", 11), ("Quest.Main", "step3"));
+            combined.CharQuests = new List<UpdateCharacterQuest>
+            {
+                new() { QuestIDTag = "Quest.Main", QuestJournalTagContainer = "step3", CustomData = "" },
+                new() { QuestIDTag = "Quest.Main", QuestJournalTagContainer = "step4", CustomData = "" }
+            };
+            UpdateCharacterDataResponse result = await combined.Handle();
+            Assert.True(result.Success, result.ErrorMessage);
+
+            Assert.Equal("step4", await Journal(customerGUID, "Quest.Main"));
+        }
+
         [PostgresFact]
         public async Task OlderAbilitySave_KeepsTheNewerLevel_AndWritesAbilitiesTheNewerOneDidNotCarry()
         {

@@ -1865,7 +1865,10 @@ namespace OWSData.Repositories.Implementations.Postgres
         private static async Task UpsertQuests(DbConnection conn, DbTransaction tx, Guid customerGUID, string characterName,
             IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken, SaveOrder saveOrder)
         {
-            foreach (UpdateCharacterQuest quest in updateCharacterQuests)
+            // A save that lists a quest more than once keeps its last entry for it, as before saves were ordered. Each
+            // entry is written with this save's version, and SaveOrderSet writes a key only for a newer version, so
+            // without this every entry after the first for a quest would be skipped. Ordinal, like the QuestIDTag key.
+            foreach (UpdateCharacterQuest quest in updateCharacterQuests.GroupBy(q => q.QuestIDTag, StringComparer.Ordinal).Select(g => g.Last()))
             {
                 var p = new DynamicParameters();
                 p.Add("@CustomerGUID", customerGUID);
