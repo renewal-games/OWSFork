@@ -195,6 +195,59 @@ namespace OWSData.Repositories.Implementations.Postgres
             };
         }
 
+        //Holds a session advisory lock on a connection of its own until disposed. A wait past the command timeout throws.
+        public async Task<IAsyncDisposable> AcquireZoneInstanceShutdownLock(Guid customerGUID, int zoneInstanceID)
+        {
+            var parameters = new { CustomerGUID = customerGUID, MapInstanceID = zoneInstanceID };
+            DbConnection conn = CreateConnection();
+
+            try
+            {
+                await conn.OpenAsync();
+                await conn.ExecuteAsync(PostgresQueries.AcquireZoneInstanceShutdownLock, parameters, commandType: CommandType.Text);
+            }
+            catch
+            {
+                await conn.DisposeAsync();
+                throw;
+            }
+
+            return new ZoneInstanceShutdownLock(conn, parameters);
+        }
+
+        private sealed class ZoneInstanceShutdownLock : IAsyncDisposable
+        {
+            private readonly DbConnection _connection;
+            private readonly object _parameters;
+
+            public ZoneInstanceShutdownLock(DbConnection connection, object parameters)
+            {
+                _connection = connection;
+                _parameters = parameters;
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                try
+                {
+                    await _connection.ExecuteAsync(PostgresQueries.ReleaseZoneInstanceShutdownLock, _parameters, commandType: CommandType.Text);
+                }
+                catch
+                {
+                    //A session lock lives as long as its connection. Keep this one out of the pool so closing it really
+                    //ends the session and frees the lock, rather than leaving it held by an idle pooled connection.
+                    if (_connection is NpgsqlConnection npgsqlConnection)
+                    {
+                        NpgsqlConnection.ClearPool(npgsqlConnection);
+                    }
+                }
+                finally
+                {
+                    await _connection.DisposeAsync();
+                }
+            }
+        }
+
         public async Task<SuccessAndErrorMessage> CompleteZoneInstanceShutdown(Guid customerGUID, int zoneInstanceID)
         {
             const int ZoneInstanceShuttingDownStatus = 3;
