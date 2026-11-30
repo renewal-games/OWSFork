@@ -547,6 +547,33 @@ namespace OWSTests.Database
             Assert.Equal(new[] { "Bow" }, await Items(customerGUID));
         }
 
+        // The reverse: a newer quest save already wrote one of the claim's quest rows (it does not touch EconomyRevision,
+        // so the claim's revision still matches). The claim cannot store its journal entry, so it is refused whole: no
+        // bag, no claim field, no revision bump and no operation record, so the zone server is told nothing was paid.
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RewardClaimOlderThanAQuestSaveAlreadyWritten_IsRefusedAndWritesNothing(bool sequencedSaves)
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves);
+            long revision = await Revision(customerGUID);
+
+            // Built (numbered, received) first, written last.
+            CommitRewardClaimRequest claim = RewardClaim(customerGUID, token, sequencedSaves ? 3 : null, ("Quest.Main", "WeaponChosen"), "Bow", revision);
+            await AssertSaved(Quests(customerGUID, token, sequencedSaves ? 4 : null, ("Quest.Main", "step2")));
+
+            UpdateCharacterDataResponse refused = await claim.Handle();
+
+            Assert.False(refused.Success);
+            Assert.Equal("quest_superseded", refused.ReasonCode);
+            Assert.Equal("step2", await Journal(customerGUID, "Quest.Main"));
+            Assert.Empty(await Items(customerGUID));
+            Assert.Null(await ClaimField(customerGUID));
+            Assert.Equal(revision, await Revision(customerGUID));
+            Assert.Equal(0, await StoredSaveSeq(customerGUID));
+            Assert.False(await OperationRecorded(claim.OperationId));
+        }
+
         private static async Task AssertSaved(UpdateCharacterStatsRequest request) => AssertWritten(await request.Handle());
         private static async Task AssertSaved(UpdateCharacterQuestsRequest request) => AssertWritten(await request.Handle());
         private static async Task AssertSaved(UpdateCharacterAbilitiesRequest request) => AssertWritten(await request.Handle());
@@ -637,6 +664,22 @@ namespace OWSTests.Database
             };
             request.SetData(Characters(), new HeaderCustomerGUID { CustomerGUID = customerGUID });
             return request;
+        }
+
+        private async Task<string> ClaimField(Guid customerGUID)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(Source));
+            return await connection.QuerySingleOrDefaultAsync<string>(
+                "SELECT FieldValue FROM CustomCharacterData WHERE CustomerGUID = @CustomerGUID AND CustomFieldName = 'CharacterPersistentData'",
+                new { CustomerGUID = customerGUID });
+        }
+
+        private async Task<bool> OperationRecorded(Guid operationId)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(Source));
+            return await connection.ExecuteScalarAsync<bool>(
+                "SELECT EXISTS (SELECT 1 FROM PlayerShopOperations WHERE OperationId = @OperationId)",
+                new { OperationId = operationId });
         }
 
         private async Task<long> Revision(Guid customerGUID)

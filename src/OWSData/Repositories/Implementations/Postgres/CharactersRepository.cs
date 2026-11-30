@@ -1685,8 +1685,13 @@ namespace OWSData.Repositories.Implementations.Postgres
                     parameters,
                     transaction: tx, commandType: CommandType.Text);
 
-                // A quest row a newer save of this token already wrote keeps that save's values (SaveOrderSet).
-                await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, questOrder);
+                // The quest rows are part of the claim: if a newer save of this token already wrote any of them, the
+                // claim's journal entry would not be stored, so the whole claim is refused and nothing is written.
+                if (await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, questOrder) > 0)
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("quest_superseded");
+                }
 
                 await conn.ExecuteAsync(PostgresQueries.AddOrUpdateCharacterCustomDataField,
                     new
@@ -1864,9 +1869,11 @@ namespace OWSData.Repositories.Implementations.Postgres
                 UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, writeOrder));
         }
 
-        private static async Task UpsertQuests(DbConnection conn, DbTransaction tx, Guid customerGUID, string characterName,
+        // Returns how many of the quests were not written because a newer save already wrote them (SaveOrderSet).
+        private static async Task<int> UpsertQuests(DbConnection conn, DbTransaction tx, Guid customerGUID, string characterName,
             IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken, SaveOrder saveOrder)
         {
+            int superseded = 0;
             // A save that lists a quest more than once keeps its last entry for it, as before saves were ordered. Each
             // entry is written with this save's version, and SaveOrderSet writes a key only for a newer version, so
             // without this every entry after the first for a quest would be skipped. Ordinal, like the QuestIDTag key.
@@ -1880,8 +1887,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                 p.Add("@CustomData", quest.CustomData);
                 AddSaveOrder(p, ownerToken, saveOrder);
 
-                await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text);
+                // One row inserted or updated; none when the ON CONFLICT ... WHERE of SaveOrderSet keeps a newer version.
+                // The callers hold the character row lock, so the character exists.
+                if (await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text) == 0)
+                {
+                    superseded++;
+                }
             }
+
+            return superseded;
         }
 
         public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false)
