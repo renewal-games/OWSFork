@@ -162,6 +162,15 @@ namespace OWSCharacterPersistence.Controllers
         }
 
         [HttpPost]
+        [Route("CommitRewardClaim")]
+        [Produces(typeof(UpdateCharacterDataResponse))]
+        public async Task<UpdateCharacterDataResponse> CommitRewardClaim([FromBody] CommitRewardClaimRequest request)
+        {
+            request.SetData(_charactersRepository, _customerGuid);
+            return await request.Handle();
+        }
+
+        [HttpPost]
         [Route("UpdateCharacterStats")]
         [Produces(typeof(SuccessAndErrorMessage))]
         public async Task<SuccessAndErrorMessage> UpdateCharacterStats([FromBody] UpdateCharacterStatsRequest request)

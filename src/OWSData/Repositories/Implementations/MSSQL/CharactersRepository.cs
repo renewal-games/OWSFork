@@ -615,6 +615,13 @@ namespace OWSData.Repositories.Implementations.MSSQL
             throw new NotSupportedException("UpdateCharacterData's single-transaction save is only implemented for Postgres.");
         }
 
+        public Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
+            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq)
+        {
+            throw new NotSupportedException("CommitRewardClaim is only implemented for Postgres.");
+        }
+
         // Durability half of the Postgres fix: the DELETE-then-INSERT rewrite runs in one
         // transaction so a failure mid-loop cannot leave a truncated bag. The economy-revision
         // protocol is Postgres-only (Characters.EconomyRevision ships in the PlayerShops migration),
