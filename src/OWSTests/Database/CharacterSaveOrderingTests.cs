@@ -506,6 +506,47 @@ namespace OWSTests.Database
             Assert.Equal(5, await Stat(customerGUID, "Strength"));
         }
 
+        // A dialogue reward claim writes quest rows too, so it is ordered with the token's other quest saves: a quest save
+        // received before the claim but written after it cannot take the claim's journal entry back.
+        [PostgresFact]
+        public async Task TodaysClient_QuestSaveReceivedBeforeARewardClaimButWrittenAfter_KeepsTheClaimsJournal()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: false);
+
+            UpdateCharacterQuestsRequest older = Quests(customerGUID, token, null, ("Quest.Main", "step1"), ("Quest.Side", "side1"));
+            UpdateCharacterDataResponse claim = await RewardClaim(customerGUID, token, null, ("Quest.Main", "WeaponChosen"), "Bow", await Revision(customerGUID)).Handle();
+            Assert.True(claim.Success, claim.ReasonCode);
+            await AssertSaved(older);
+
+            Assert.Equal("WeaponChosen", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal("side1", await Journal(customerGUID, "Quest.Side"));
+            Assert.Equal(new[] { "Bow" }, await Items(customerGUID));
+        }
+
+        [PostgresFact]
+        public async Task SequencedToken_RewardClaimIsOrderedBySaveSequence_AndRefusedWholeWithoutOne()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
+            await AssertSaved(Quests(customerGUID, token, 1, ("Quest.Main", "step1")));
+            long revision = await Revision(customerGUID);
+
+            UpdateCharacterDataResponse refused = await RewardClaim(customerGUID, token, null, ("Quest.Main", "WeaponChosen"), "Bow", revision).Handle();
+            Assert.False(refused.Success);
+            Assert.Equal("save_sequence_required", refused.ReasonCode);
+            Assert.Empty(await Items(customerGUID));
+            Assert.Equal("step1", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal(revision, await Revision(customerGUID));
+
+            UpdateCharacterDataResponse claim = await RewardClaim(customerGUID, token, 3, ("Quest.Main", "WeaponChosen"), "Bow", revision).Handle();
+            Assert.True(claim.Success, claim.ReasonCode);
+            // A quest save numbered before the claim arrives late and changes nothing; a later one still lands.
+            await AssertSaved(Quests(customerGUID, token, 2, ("Quest.Main", "step2")));
+            Assert.Equal("WeaponChosen", await Journal(customerGUID, "Quest.Main"));
+            await AssertSaved(Quests(customerGUID, token, 4, ("Quest.Main", "step3")));
+            Assert.Equal("step3", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal(new[] { "Bow" }, await Items(customerGUID));
+        }
+
         private static async Task AssertSaved(UpdateCharacterStatsRequest request) => AssertWritten(await request.Handle());
         private static async Task AssertSaved(UpdateCharacterQuestsRequest request) => AssertWritten(await request.Handle());
         private static async Task AssertSaved(UpdateCharacterAbilitiesRequest request) => AssertWritten(await request.Handle());
@@ -577,6 +618,33 @@ namespace OWSTests.Database
             };
             request.SetData(Characters(), new HeaderCustomerGUID { CustomerGUID = customerGUID }, new EconomyOptions());
             return request;
+        }
+
+        private CommitRewardClaimRequest RewardClaim(Guid customerGUID, Guid token, long? sequence, (string Quest, string Journal) quest, string item,
+            long expectedRevision)
+        {
+            var request = new CommitRewardClaimRequest
+            {
+                CharacterName = CharName,
+                OwnerToken = token,
+                OperationId = Guid.NewGuid(),
+                ExpectedRevision = expectedRevision,
+                SaveSequence = sequence,
+                Inventory = Bag(item),
+                CharacterQuests = new List<UpdateCharacterQuest> { new() { QuestIDTag = quest.Quest, QuestJournalTagContainer = quest.Journal, CustomData = "" } },
+                CustomFieldName = "CharacterPersistentData",
+                FieldValue = $"{{\"claims\":[\"{item}\"]}}"
+            };
+            request.SetData(Characters(), new HeaderCustomerGUID { CustomerGUID = customerGUID });
+            return request;
+        }
+
+        private async Task<long> Revision(Guid customerGUID)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(Source));
+            return await connection.QuerySingleAsync<long>(
+                "SELECT EconomyRevision FROM Characters WHERE CustomerGUID = @CustomerGUID AND CharName = @CharName",
+                new { CustomerGUID = customerGUID, CharName });
         }
 
         private CharactersRepository Characters() =>

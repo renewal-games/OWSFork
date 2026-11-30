@@ -85,9 +85,10 @@ namespace OWSData.Repositories.Interfaces
         // A dialogue reward claim: the whole bag, quest rows and one custom data field in one transaction, all or
         // nothing. expectedRevision is required and every bag refusal (revision_required, superseded, stale_revision)
         // refuses the whole claim. operationId makes a retry safe: a committed claim replays its stored result.
+        // saveOrder orders the quest rows as in UpdateCharacterQuests; "save_sequence_required" refuses the whole claim.
         Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
-            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq);
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq, SaveOrder saveOrder = null);
         // Absolute wallet write. expectedRevision is opt-in, mirroring UpdateCharacterInventory: pass the
         // Characters.EconomyRevision the wallet was computed from to have a stale copy rejected instead of
         // undoing a shop transaction that committed in the meantime; pass null for legacy last-write-wins.

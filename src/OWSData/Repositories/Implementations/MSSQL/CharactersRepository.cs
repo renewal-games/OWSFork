@@ -632,7 +632,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
 
         public Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
-            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq)
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq, SaveOrder saveOrder = null)
         {
             throw new NotSupportedException("CommitRewardClaim is only implemented for Postgres.");
         }

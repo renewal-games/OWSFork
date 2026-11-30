@@ -1589,8 +1589,9 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
-            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq)
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq, SaveOrder saveOrder = null)
         {
+            saveOrder ??= SaveOrder.Now();
             if (operationId == Guid.Empty || updateCharacterInventory == null || updateCharacterQuests == null
                 || string.IsNullOrEmpty(customFieldName) || fieldValue == null)
             {
@@ -1636,6 +1637,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return CharacterDataFail("stale_owner");
                 }
 
+                // The quest rows are ordered like any other quest save of this token, so a claim from a token claimed
+                // with SequencedSaves must carry a SaveSequence, or nothing is written.
+                SaveOrder questOrder = await SaveOrderForTokenUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken, saveOrder);
+                if (questOrder == null)
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("save_sequence_required");
+                }
+
                 if (!expectedRevision.HasValue)
                 {
                     await tx.RollbackAsync();
@@ -1675,16 +1685,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                     parameters,
                     transaction: tx, commandType: CommandType.Text);
 
-                foreach (UpdateCharacterQuest quest in updateCharacterQuests)
-                {
-                    var p = new DynamicParameters();
-                    p.Add("@CustomerGUID", customerGUID);
-                    p.Add("@CharName", characterName);
-                    p.Add("@QuestIDTag", quest.QuestIDTag);
-                    p.Add("@QuestJournalTagContainer", quest.QuestJournalTagContainer);
-                    p.Add("@CustomData", quest.CustomData);
-                    await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text);
-                }
+                // A quest row a newer save of this token already wrote keeps that save's values (SaveOrderSet).
+                await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, questOrder);
 
                 await conn.ExecuteAsync(PostgresQueries.AddOrUpdateCharacterCustomDataField,
                     new
