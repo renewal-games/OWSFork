@@ -20,6 +20,12 @@ namespace OWSParty.Service
     {
         public static ConcurrentDictionary<string, ClientInfo> _partyClients = new ConcurrentDictionary<string, ClientInfo>(StringComparer.OrdinalIgnoreCase);
 
+        private const string SnapshotHeader = "party-snapshot-v1";
+        private const string FormRecoveryHeader = "party-form-recovery-v1";
+        private const string MutationIdHeader = "party-mutation-id";
+        private const string RegistrationHeader = "party-mutation-registration";
+        private const string InviteeRegistrationHeader = "party-invitee-registration";
+
         private readonly ICharactersRepository _charactersRepository;
         private readonly IUsersRepository _usersRepository;
         private readonly IHeaderCustomerGUID _customerGuid;
@@ -58,37 +64,99 @@ namespace OWSParty.Service
                 return;
             }
 
-            // Session auth is on unless OWS_GRPC_REQUIRE_SESSION_AUTH=false. Require valid
-            // customerguid/usersessionguid metadata, the session must exist, and it must belong to
-            // the character being registered — so a client cannot register the stream as someone else.
-            if (GrpcSessionAuth.IsRequired && !await IsSessionAuthorized(context, parsedCustomerGuid, userName))
+            Guid? mutationId = ReadGuidHeader(context, MutationIdHeader);
+            Guid? registration = ReadGuidHeader(context, RegistrationHeader);
+            bool usesSnapshots = context.RequestHeaders.FirstOrDefault(entry => entry.Key == SnapshotHeader)?.Value == "1";
+            bool recoversForms = context.RequestHeaders.FirstOrDefault(entry => entry.Key == FormRecoveryHeader)?.Value == "1";
+            if (recoversForms && !registration.HasValue)
             {
-                GrpcSessionAuth.LogRejected(context, "party");
-                throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party registration."));
+                ThrowInvalidArgument("Party form recovery requires a registration.");
+            }
+            if ((mutationId.HasValue || registration.HasValue) && !usesSnapshots)
+            {
+                ThrowInvalidArgument("Party mutation recovery requires snapshot support.");
             }
 
-            ClientInfo clientInfo = new ClientInfo
+            if (GrpcSessionAuth.IsRequired || mutationId.HasValue || registration.HasValue)
             {
+                (userName, GrpcSessionAuth.RejectCause? cause) = await GetAuthorizedCharacter(context, parsedCustomerGuid, userName);
+                if (userName == null)
+                {
+                    GrpcSessionAuth.LogRejected(context, "party", cause);
+                    throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party registration."));
+                }
+            }
+
+            long registrationOrder = 0;
+            if (registration.HasValue)
+            {
+                registrationOrder = await _charactersRepository.RegisterPartyMutationParticipant(
+                    parsedCustomerGuid, userName, registration.Value, context.CancellationToken);
+                if (registrationOrder == 0)
+                {
+                    throw new RpcException(new Status(StatusCode.FailedPrecondition, "A newer party registration is active."));
+                }
+            }
+
+            var clientInfo = new ClientInfo
+            {
+                RegistrationOrder = registrationOrder,
                 Id = id,
                 UserName = userName,
-                ServerStreamWriter = responseStream
+                ServerStreamWriter = responseStream,
+                ReadCurrentRoster = usesSnapshots ? () => _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName) : null
             };
-
-            _partyClients.AddOrUpdate(userName, clientInfo, (_, _) => clientInfo);
+            context.CancellationToken.ThrowIfCancellationRequested();
+            ClientInfo active = _partyClients.AddOrUpdate(userName, clientInfo, (_, current) =>
+                registrationOrder != 0 && current.RegistrationOrder > registrationOrder ? current : clientInfo);
+            if (active != clientInfo)
+            {
+                throw new RpcException(new Status(StatusCode.FailedPrecondition, "A newer party registration is active."));
+            }
 
             try
             {
-                _customerGuid.CustomerGUID = parsedCustomerGuid;
-                GetInitialPartySettingsRequest getInitalPartySettings = new GetInitialPartySettingsRequest();
-                getInitalPartySettings.SetData(_charactersRepository, _customerGuid, userName);
-
-                PartyToSend partyInformation = await getInitalPartySettings.Handle();
-
-                if (partyInformation != null && partyInformation != default && partyInformation.PartyMembers.Count != 0)
+                PartyAction snapshotAction = PartyAction.MessageTypeInitialRestore;
+                if (mutationId.HasValue)
                 {
-                    await responseStream.WriteAsync(partyInformation);
+                    bool committed = await _charactersRepository.ResolvePartyMutation(parsedCustomerGuid, mutationId.Value, userName);
+                    snapshotAction = committed ? PartyAction.MessageTypeMutationCommitted : PartyAction.MessageTypeMutationCanceled;
                 }
 
+                PartyToSend party;
+                do
+                {
+                    context.CancellationToken.ThrowIfCancellationRequested();
+                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName);
+                }
+                while (!clientInfo.TryFinishSnapshot());
+
+                if (usesSnapshots)
+                {
+                    party ??= new PartyToSend { CustomerGuid = parsedCustomerGuid.ToString() };
+                    party.PartyAction = snapshotAction;
+                    await responseStream.WriteAsync(party);
+                }
+                else if (party != null && party.PartyMembers.Count != 0)
+                {
+                    await responseStream.WriteAsync(party);
+                }
+
+                if (recoversForms)
+                {
+                    foreach (Guid canceled in await _charactersRepository.GetCanceledPartyFormCreates(
+                        parsedCustomerGuid, userName, registration.Value))
+                    {
+                        await responseStream.WriteAsync(new PartyToSend
+                        {
+                            CustomerGuid = parsedCustomerGuid.ToString(),
+                            PartyAction = PartyAction.MessageTypeFormCanceled,
+                            PartyInfo = new PartyInfo { PartyGuid = canceled.ToString() }
+                        });
+                    }
+                }
+
+                clientInfo.ReleaseSnapshotWriter();
                 await Task.Delay(Timeout.Infinite, context.CancellationToken);
             }
             catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested)
@@ -96,35 +164,51 @@ namespace OWSParty.Service
             }
             finally
             {
-                if (_partyClients.TryGetValue(userName, out ClientInfo registeredClient) && ReferenceEquals(registeredClient, clientInfo))
-                {
-                    _partyClients.TryRemove(userName, out _);
-                }
+                ((ICollection<KeyValuePair<string, ClientInfo>>)_partyClients).Remove(new(userName, clientInfo));
+                clientInfo.ReleaseSnapshotWriter();
             }
         }
 
-        private async Task<bool> IsSessionAuthorized(ServerCallContext context, Guid requestCustomerGuid, string userName)
+        // Returns the session's character name, or null and the check that refused it.
+        private async Task<(string Name, GrpcSessionAuth.RejectCause? Cause)> GetAuthorizedCharacter(ServerCallContext context, Guid requestCustomerGuid, string userName)
         {
             if (!GrpcSessionAuth.TryReadCredentials(context, out Guid metaCustomerGuid, out Guid userSessionGuid))
             {
-                return false;
+                return (null, GrpcSessionAuth.RejectCause.NoCredentials);
             }
 
             // The credential's customer must match the one the registration claims.
             if (metaCustomerGuid != requestCustomerGuid)
             {
-                return false;
+                return (null, GrpcSessionAuth.RejectCause.CustomerMismatch);
             }
 
             var session = await _usersRepository.GetUserSession(metaCustomerGuid, userSessionGuid);
             if (session == null || !session.UserGuid.HasValue)
             {
-                return false;
+                return (null, GrpcSessionAuth.RejectCause.SessionMissingOrExpired);
             }
 
             // Bind the stream identity to the session: the registering character must be the
             // session's selected character, so a valid session can't register as someone else.
-            return string.Equals(session.SelectedCharacterName?.Trim(), userName, StringComparison.OrdinalIgnoreCase);
+            string selectedName = session.SelectedCharacterName?.Trim();
+            return string.Equals(selectedName, userName, StringComparison.OrdinalIgnoreCase)
+                ? (selectedName, null)
+                : (null, GrpcSessionAuth.RejectCause.CharacterMismatch);
+        }
+
+        private static Guid? ReadGuidHeader(ServerCallContext context, string header)
+        {
+            string value = context.RequestHeaders.FirstOrDefault(entry => entry.Key == header)?.Value;
+            if (value == null)
+            {
+                return null;
+            }
+            if (!Guid.TryParse(value, out Guid id) || id == Guid.Empty)
+            {
+                ThrowInvalidArgument($"A valid GUID is required in {header}.");
+            }
+            return id;
         }
 
         public override async Task<Empty> SendPartyMsg(PartyToSend request, ServerCallContext context)
@@ -134,18 +218,50 @@ namespace OWSParty.Service
                 ThrowInvalidArgument("Party request is required.");
             }
 
-            // Same gate as RegisterParty: when session auth is on, the character acting in the request
-            // body must be the session's selected character, so a caller can't kick, dismiss or invite
-            // on someone else's behalf by naming them.
-            if (GrpcSessionAuth.IsRequired)
+            Guid? mutationId = ReadGuidHeader(context, MutationIdHeader);
+            Guid? actorRegistration = ReadGuidHeader(context, RegistrationHeader);
+            Guid? inviteeRegistration = ReadGuidHeader(context, InviteeRegistrationHeader);
+            if ((!mutationId.HasValue && actorRegistration.HasValue) || (!actorRegistration.HasValue && inviteeRegistration.HasValue))
+            {
+                ThrowInvalidArgument("Party registration requires a mutation ID and an acting participant.");
+            }
+            bool isFormControl = request.PartyAction is PartyAction.MessageTypeFormPrepare or PartyAction.MessageTypeFormAcknowledge;
+            bool requiresFormIntent = context.RequestHeaders.FirstOrDefault(entry => entry.Key == FormRecoveryHeader)?.Value == "1";
+            if (requiresFormIntent && request.PartyAction != PartyAction.MessageTypeCreate)
+            {
+                ThrowInvalidArgument("A party form intent applies to create.");
+            }
+            if (isFormControl || requiresFormIntent)
+            {
+                if (!mutationId.HasValue || !actorRegistration.HasValue || inviteeRegistration.HasValue
+                    || request.PartyMembers.Count != 1 || !request.PartyMembers[0].PartyLeader)
+                {
+                    ThrowInvalidArgument("Party form recovery requires one registered participant and a mutation ID.");
+                }
+            }
+            if (!isFormControl && mutationId.HasValue
+                && request.PartyAction is not (PartyAction.MessageTypeCreate or PartyAction.MessageTypeAdd))
+            {
+                ThrowInvalidArgument("Party mutation IDs apply to create, add, and form recovery.");
+            }
+
+            if (GrpcSessionAuth.IsRequired || mutationId.HasValue)
             {
                 Guid.TryParse(request.CustomerGuid, out Guid requestCustomerGuid);
-                string actorName = GetActingCharacter(request)?.CharName?.Trim();
-                if (string.IsNullOrWhiteSpace(actorName) || !await IsSessionAuthorized(context, requestCustomerGuid, actorName))
+                PartyMemberInfo actor = GetActingCharacter(request);
+                string actorName = actor?.CharName?.Trim();
+                (string authorizedName, GrpcSessionAuth.RejectCause? cause) = string.IsNullOrWhiteSpace(actorName)
+                    ? (null, GrpcSessionAuth.RejectCause.NoActor)
+                    : await GetAuthorizedCharacter(context, requestCustomerGuid, actorName);
+                if (authorizedName == null)
                 {
-                    GrpcSessionAuth.LogRejected(context, "party");
+                    GrpcSessionAuth.LogRejected(context, "party", cause);
                     throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party action."));
                 }
+
+                // Bind the actor to the session identity before dispatching the action.
+                actor.CharName = authorizedName;
+                actor.CharGuid = string.Empty;
             }
 
             switch (request.PartyAction)
@@ -156,7 +272,18 @@ namespace OWSParty.Service
 
                 case PartyAction.MessageTypeCreate:
                 case PartyAction.MessageTypeAdd:
-                    await ExecutePartyAction(request.PartyAction, () => HandleCreateOrAdd(request));
+                    await ExecutePartyAction(request.PartyAction,
+                        () => HandleCreateOrAdd(request, mutationId, actorRegistration, inviteeRegistration, requiresFormIntent));
+                    break;
+
+                case PartyAction.MessageTypeFormPrepare:
+                    await ExecutePartyAction(request.PartyAction, () => _charactersRepository.PreparePartyFormCreate(
+                        ValidateCustomerGuid(request), request.PartyMembers[0].CharName, actorRegistration.Value, mutationId.Value));
+                    break;
+
+                case PartyAction.MessageTypeFormAcknowledge:
+                    await ExecutePartyAction(request.PartyAction, () => _charactersRepository.AcknowledgePartyFormCancellation(
+                        ValidateCustomerGuid(request), request.PartyMembers[0].CharName, actorRegistration.Value, mutationId.Value));
                     break;
 
                 case PartyAction.MessageTypeKick:
@@ -199,10 +326,11 @@ namespace OWSParty.Service
                 return;
             }
 
-            await client.ServerStreamWriter.WriteAsync(request);
+            await client.WriteAsync(request);
         }
 
-        private async Task HandleCreateOrAdd(PartyToSend request)
+        private async Task HandleCreateOrAdd(PartyToSend request, Guid? mutationId, Guid? actorRegistration,
+            Guid? inviteeRegistration, bool requiresFormIntent)
         {
             Guid customerGuid = ValidateCustomerGuid(request);
 
@@ -219,8 +347,11 @@ namespace OWSParty.Service
             CreatePartyOrAddMemberRequest createPartyOrAddMemberRequest = new CreatePartyOrAddMemberRequest();
             createPartyOrAddMemberRequest.SetData(_charactersRepository, _customerGuid, request);
 
-            PartyToSend partyInformation = await createPartyOrAddMemberRequest.Handle();
-            await BroadcastToMembers(partyInformation.PartyMembers, partyInformation);
+            PartyToSend partyInformation = await createPartyOrAddMemberRequest.Handle(mutationId, actorRegistration, inviteeRegistration, requiresFormIntent);
+            if (partyInformation != null)
+            {
+                await BroadcastToMembers(partyInformation.PartyMembers, partyInformation);
+            }
         }
 
         private async Task HandleRemoveOrDismiss(PartyToSend request)
@@ -351,7 +482,7 @@ namespace OWSParty.Service
                     continue;
                 }
 
-                partyTasks.Add(client.ServerStreamWriter.WriteAsync(message));
+                partyTasks.Add(client.WriteAsync(message, rosterUpdate: true));
             }
 
             if (unreachableMembers.Count > 0)
@@ -624,8 +755,82 @@ namespace OWSParty.Service
 
     public class ClientInfo
     {
+        public long RegistrationOrder { get; init; }
         public string Id { get; set; }
         public string UserName { get; set; }
         public IServerStreamWriter<PartyToSend> ServerStreamWriter { get; set; }
+        public Func<Task<PartyToSend>> ReadCurrentRoster { get; init; }
+
+        private readonly SemaphoreSlim _writer = new SemaphoreSlim(0, 1);
+        private readonly object _snapshotLock = new object();
+        private bool _snapshotDirty;
+        private bool _snapshotFinished;
+        private int _snapshotWriterReleased;
+
+        public bool TryFinishSnapshot()
+        {
+            lock (_snapshotLock)
+            {
+                if (_snapshotDirty)
+                {
+                    _snapshotDirty = false;
+                    return false;
+                }
+                _snapshotFinished = true;
+                return true;
+            }
+        }
+
+        public void ReleaseSnapshotWriter()
+        {
+            if (Interlocked.Exchange(ref _snapshotWriterReleased, 1) == 0)
+            {
+                _writer.Release();
+            }
+        }
+
+        public async Task WriteAsync(PartyToSend message, bool rosterUpdate = false)
+        {
+            lock (_snapshotLock)
+            {
+                if (rosterUpdate && !_snapshotFinished)
+                {
+                    _snapshotDirty = true;
+                    return;
+                }
+            }
+
+            await _writer.WaitAsync();
+            try
+            {
+                // Party writes commit in database order, but their broadcasts can arrive out of order.
+                if (rosterUpdate && ReadCurrentRoster != null)
+                {
+                    PartyToSend current = await ReadCurrentRoster();
+                    if (current == null || current.PartyMembers.Count == 0)
+                    {
+                        message = new PartyToSend { CustomerGuid = message.CustomerGuid, PartyAction = PartyAction.MessageTypeLeave };
+                    }
+                    else
+                    {
+                        if (current.PartyInfo.PartyGuid != message.PartyInfo?.PartyGuid)
+                        {
+                            return;
+                        }
+
+                        current.PartyAction = message.PartyAction == PartyAction.MessageTypeCreate
+                            ? PartyAction.MessageTypeCreate
+                            : PartyAction.MessageTypeAdd;
+                        message = current;
+                    }
+                }
+
+                await ServerStreamWriter.WriteAsync(message);
+            }
+            finally
+            {
+                _writer.Release();
+            }
+        }
     }
 }

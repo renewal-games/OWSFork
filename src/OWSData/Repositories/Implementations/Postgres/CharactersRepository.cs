@@ -183,12 +183,14 @@ namespace OWSData.Repositories.Implementations.Postgres
                 transaction);
         }
 
-        private static async Task<int?> GetPartyId(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid partyGuid)
+        // Lock before reading party state so the checks see the previous writer's commit at READ COMMITTED.
+        private static async Task<int?> LockParty(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid partyGuid)
         {
             return await connection.QuerySingleOrDefaultAsync<int?>(
                 @"SELECT PartyID
                 FROM Party
-                WHERE CustomerGUID = @CustomerGUID AND PartyGuid = @PartyGuid",
+                WHERE CustomerGUID = @CustomerGUID AND PartyGuid = @PartyGuid
+                FOR UPDATE",
                 new { CustomerGUID = customerGUID, PartyGuid = partyGuid },
                 transaction);
         }
@@ -248,7 +250,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 parameters.Add("@CharName", characterName);
                 parameters.Add("@MapInstanceID", mapInstanceID);
 
-                var outputCharacter = await conn.QuerySingleOrDefaultAsync<Characters>(GenericQueries.GetCharacterIDByName,
+                var outputCharacter = await conn.QuerySingleOrDefaultAsync<int?>(LockCharacterIdByNameSql,
                     parameters,
                     transaction: transaction,
                     commandType: CommandType.Text);
@@ -258,9 +260,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: transaction,
                     commandType: CommandType.Text);
 
-                if (outputCharacter?.CharacterId > 0)
+                if (outputCharacter.HasValue)
                 {
-                    parameters.Add("@CharacterID", outputCharacter.CharacterId);
+                    parameters.Add("@CharacterID", outputCharacter.Value);
                     parameters.Add("@ZoneName", outputZone?.ZoneName);
 
                     await conn.ExecuteAsync(GenericQueries.RemoveCharacterFromAllInstances,
@@ -291,24 +293,28 @@ namespace OWSData.Repositories.Implementations.Postgres
         {
             using IDbConnection conn = CreateConnection();
             conn.Open();
+            using IDbTransaction transaction = conn.BeginTransaction();
 
             var parameters = new DynamicParameters();
             parameters.Add("@CustomerGUID", customerGUID);
             parameters.Add("@CharName", characterName);
             parameters.Add("@MapInstanceID", mapInstanceID);
 
-            var outputCharacter = await conn.QuerySingleOrDefaultAsync<Characters>(GenericQueries.GetCharacterIDByName,
+            var outputCharacter = await conn.QuerySingleOrDefaultAsync<int?>(LockCharacterIdByNameSql,
                 parameters,
+                transaction: transaction,
                 commandType: CommandType.Text);
 
-            if (outputCharacter?.CharacterId > 0)
+            if (outputCharacter.HasValue)
             {
-                parameters.Add("@CharacterID", outputCharacter.CharacterId);
+                parameters.Add("@CharacterID", outputCharacter.Value);
 
                 await conn.ExecuteAsync(GenericQueries.RemoveCharacterFromInstance,
                     parameters,
+                    transaction: transaction,
                     commandType: CommandType.Text);
             }
+            transaction.Commit();
         }
 
         public async Task<bool> RemoveUnstartedMapInstance(Guid customerGUID, int mapInstanceID)
@@ -626,6 +632,9 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 try
                 {
+                    await conn.ExecuteAsync(CharacterOwnersRepository.LockCharacterSql,
+                        new { CustomerGUID = customerGUID, CharacterID = outputCharacter.CharacterId }, transaction);
+
                     await conn.ExecuteAsync(PostgresQueries.AcquireMapAllocationLock,
                         parameters,
                         transaction: transaction,
@@ -994,30 +1003,33 @@ namespace OWSData.Repositories.Implementations.Postgres
             return true;
         }
 
-        public async Task PlayerLogout(Guid customerGUID, string characterName)
+        public async Task<bool> PlayerLogout(Guid customerGUID, string characterName, Guid? ownerToken = null)
         {
-            using (Connection)
-            {
-                var parameters = new DynamicParameters();
-                parameters.Add("@CustomerGUID", customerGUID);
-                parameters.Add("@CharName", characterName);
+            using DbConnection conn = CreateConnection();
+            await conn.OpenAsync();
+            using DbTransaction tx = await conn.BeginTransactionAsync();
+            var key = new { CustomerGUID = customerGUID, CharName = characterName, OwnerToken = ownerToken };
+            int? characterID = await conn.QuerySingleOrDefaultAsync<int?>(LockCharacterIdByNameSql, key, tx);
+            // Unknown names remain an idempotent no-op.
+            if (!characterID.HasValue)
+                return true;
 
-                var outputCharacter = await Connection.QuerySingleOrDefaultAsync<Characters>(GenericQueries.GetCharacterIDByName,
-                    parameters,
-                    commandType: CommandType.Text);
+            if (await conn.ExecuteScalarAsync<bool>(CharacterOwnersRepository.StaleByIdSql,
+                new { CustomerGUID = customerGUID, CharacterID = characterID.Value, OwnerToken = ownerToken, AllowPrevious = false }, tx))
+                return false;
 
-                //QuerySingleOrDefaultAsync returns null when the character name is unknown (renamed,
-                //deleted, or a stale name still held by a zone server). Logging out a character that
-                //no longer exists is a no-op, not a 500.
-                if (outputCharacter?.CharacterId > 0)
-                {
-                    parameters.Add("@CharacterID", outputCharacter.CharacterId);
-
-                    await Connection.ExecuteAsync(GenericQueries.RemoveCharacterFromAllInstances,
-                        parameters,
-                        commandType: CommandType.Text);
-                }
-            }
+            // A join reservation can coexist with the source membership before the destination claims ownership.
+            // Only the current owner's map belongs to this logout. Without an owner row there is no session map
+            // to identify safely, so leave memberships alone (including tokenless legacy requests).
+            await conn.ExecuteAsync(@"DELETE FROM CharOnMapInstance CMI USING CharacterOwners CO
+                WHERE CMI.CustomerGUID = @CustomerGUID AND CMI.CharacterID = @CharacterID
+                  AND CO.CustomerGUID = CMI.CustomerGUID AND CO.CharacterID = CMI.CharacterID
+                  AND CO.OwnerToken = @OwnerToken::uuid AND CO.MapInstanceID = CMI.MapInstanceID",
+                new { CustomerGUID = customerGUID, CharacterID = characterID.Value, OwnerToken = ownerToken }, tx);
+            await conn.ExecuteAsync(CharacterOwnersRepository.EndOwnerSessionSql,
+                new { CustomerGUID = customerGUID, CharacterName = characterName, OwnerToken = ownerToken }, tx);
+            await tx.CommitAsync();
+            return true;
         }
 
         public async Task AddAbilityToCharacter(Guid customerGUID, string abilityName, string characterName, int abilityLevel, string charHasAbilitiesCustomJSON)
@@ -1151,7 +1163,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         }
 
         public async Task<UpdateCharacterInventoryResponse> UpdateCharacterInventory(Guid customerGUID, string characterName,
-            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, Guid? ownerToken, long? expectedRevision = null)
+            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, Guid? ownerToken, long? expectedRevision = null, long? saveSeq = null)
         {
             // A whole-bag rewrite is DELETE-then-INSERT, so it has to be one transaction. This ran
             // on an auto-committing connection before: a failure part-way through the insert loop
@@ -1193,6 +1205,25 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return InventoryFail("stale_owner", character.EconomyRevision);
                 }
 
+                // Order between the owner's own saves. The row lock makes two bag saves take turns in the
+                // order they reach it, not the order the zone server sent them, and each one replaces the
+                // whole bag: an older save still on its way when the final one commits (a disconnect, a
+                // logout pre-save timeout) used to replace it. Not a failure: the newer bag is stored, so
+                // the caller has nothing to redo.
+                long? supersededBy = await SupersedingSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                if (supersededBy.HasValue)
+                {
+                    await tx.RollbackAsync();
+                    return new UpdateCharacterInventoryResponse
+                    {
+                        Success = true,
+                        ErrorMessage = "",
+                        ReasonCode = "superseded",
+                        NewEconomyRevision = character.EconomyRevision,
+                        InventorySaveSeq = supersededBy.Value
+                    };
+                }
+
                 // Opt-in optimistic guard. Serializing on the lock alone does not save a stale
                 // caller: it would still write a pre-transaction bag over a shop op that committed
                 // while it was queued. Only this check stops that, and it needs the caller to tell
@@ -1224,6 +1255,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
 
                 await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
+                await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
 
                 // Bump only for callers on the protocol. UpdateCharacterCurrency bumps
                 // unconditionally and gets away with it because the zone server already reads the
@@ -1248,7 +1280,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                     Success = true,
                     ErrorMessage = "",
                     ReasonCode = "",
-                    NewEconomyRevision = newRevision
+                    NewEconomyRevision = newRevision,
+                    InventorySaveSeq = saveSeq ?? 0
                 };
             }
             catch
@@ -1256,6 +1289,64 @@ namespace OWSData.Repositories.Implementations.Postgres
                 try { await tx.RollbackAsync(); } catch { /* connection already gone */ }
                 throw;
             }
+        }
+
+        private sealed class SaveOrderRow
+        {
+            public long SaveSeq { get; set; }
+            public Guid? SeqOwner { get; set; }
+            public Guid? CurrentOwner { get; set; }
+        }
+
+        // Null when the save may write the bag, otherwise the stored Characters.InventorySaveSeq that outranks it.
+        // Call after the stale-owner check, with the Characters row locked, so no save or claim can change the stored
+        // order before this one commits. A save without a SaveSeq does not read it at all and stays last-write-wins.
+        //
+        // A SaveSeq orders the saves of one owner token only. Two owners are never compared by SaveSeq: each zone
+        // server numbers its saves from its own counter and clock, so a new owner whose numbers start below the last
+        // owner's would otherwise have every save thrown away as "superseded" until it caught up. Owners are ordered
+        // by their claim instead:
+        // - same owner as the stored SaveSeq: superseded when this SaveSeq is not above it (equal = the same save
+        //   sent again);
+        // - the stored SaveSeq is the current owner's and this save is not: it is the replaced owner of a running
+        //   handover (the stale-owner check let nobody else through), and the owner that replaced it has already
+        //   saved a bag, so this one is older whatever its SaveSeq;
+        // - anything else is this owner's first numbered save over another owner's: it is written and starts the order.
+        private static async Task<long?> SupersedingSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq)
+        {
+            if (!saveSeq.HasValue)
+            {
+                return null;
+            }
+
+            SaveOrderRow stored = await conn.QuerySingleAsync<SaveOrderRow>(PostgresQueries.GetInventorySaveOrder,
+                new { CustomerGUID = customerGUID, CharacterID = characterID },
+                transaction: tx, commandType: CommandType.Text);
+
+            if (stored.SeqOwner == ownerToken)
+            {
+                return saveSeq.Value <= stored.SaveSeq ? stored.SaveSeq : null;
+            }
+
+            bool replacedOwnerAfterCurrentOwnerSaved = stored.SeqOwner.HasValue && stored.SeqOwner == stored.CurrentOwner;
+            return replacedOwnerAfterCurrentOwnerSaved ? stored.SaveSeq : null;
+        }
+
+        // Records the SaveSeq of a bag that was just written and the owner that sent it, in the same transaction: a
+        // save that rolls back or whose bag is refused leaves the stored order alone, so the caller can send that
+        // SaveSeq again.
+        private static async Task StoreSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq)
+        {
+            if (!saveSeq.HasValue)
+            {
+                return;
+            }
+
+            await conn.ExecuteAsync(PostgresQueries.SetInventorySaveOrder,
+                new { CustomerGUID = customerGUID, CharacterID = characterID, OwnerToken = ownerToken, SaveSeq = saveSeq.Value },
+                transaction: tx, commandType: CommandType.Text);
         }
 
         // The controller checks the owner token on its own connection before the save's transaction begins, so a claim
@@ -1295,7 +1386,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
-            int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false)
+            int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null)
         {
             // A missing section is refused, not skipped: the inventory write deletes the bag before
             // inserting, so a null CharInventory would read as "empty bag" and wipe it.
@@ -1353,15 +1444,26 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
+                // A superseded bag (see UpdateCharacterInventory) is skipped like a refused one, and for the
+                // same reason quests and stats still commit: InventorySaveSeq orders bags only, and the save
+                // that moved it past this one may have been a bag-only save that carried no quests or stats.
+                // It is not a failure, so Success stays true. revision_required is decided first, as the
+                // request layer does for UpdateCharacterInventory.
                 string bagRefusal = null;
+                long? supersededBy = null;
                 if (expectedRevision == null && requireExpectedRevision)
                 {
                     bagRefusal = "revision_required";
                 }
-                else if (expectedRevision.HasValue && expectedRevision.Value != character.EconomyRevision)
+                else
                 {
-                    bagRefusal = "stale_revision";
+                    supersededBy = await SupersedingSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                    if (!supersededBy.HasValue && expectedRevision.HasValue && expectedRevision.Value != character.EconomyRevision)
+                    {
+                        bagRefusal = "stale_revision";
+                    }
                 }
+                bool writeBag = bagRefusal == null && !supersededBy.HasValue;
 
                 foreach (UpdateCharacterQuest quest in updateCharacterQuests)
                 {
@@ -1376,7 +1478,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 long newRevision = character.EconomyRevision;
-                if (bagRefusal == null)
+                if (writeBag)
                 {
                     IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
                         parameters,
@@ -1396,6 +1498,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                         transaction: tx, commandType: CommandType.Text);
 
                     await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
+                    await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
 
                     // Bump only for callers on the protocol, as in UpdateCharacterInventory.
                     if (expectedRevision.HasValue)
@@ -1419,8 +1522,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                 {
                     Success = bagRefusal == null,
                     ErrorMessage = bagRefusal ?? "",
-                    ReasonCode = bagRefusal ?? "",
-                    NewEconomyRevision = newRevision
+                    ReasonCode = bagRefusal ?? (supersededBy.HasValue ? "superseded" : ""),
+                    NewEconomyRevision = newRevision,
+                    InventorySaveSeq = supersededBy ?? (writeBag ? saveSeq ?? 0 : 0)
                 };
             }
             catch
@@ -1429,6 +1533,145 @@ namespace OWSData.Repositories.Implementations.Postgres
                 throw;
             }
         }
+
+        public async Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
+            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq)
+        {
+            if (operationId == Guid.Empty || updateCharacterInventory == null || updateCharacterQuests == null
+                || string.IsNullOrEmpty(customFieldName) || fieldValue == null)
+            {
+                return CharacterDataFail("bad_request");
+            }
+
+            using DbConnection conn = CreateConnection();
+            await conn.OpenAsync();
+            using DbTransaction tx = await conn.BeginTransactionAsync();
+            try
+            {
+                var parameters = new DynamicParameters();
+                parameters.Add("@CustomerGUID", customerGUID);
+                parameters.Add("@CharName", characterName);
+
+                CharNameLockRow character = await conn.QuerySingleOrDefaultAsync<CharNameLockRow>(
+                    PlayerShopQueries.LockCharacterByNameForUpdate,
+                    parameters,
+                    transaction: tx, commandType: CommandType.Text);
+
+                if (character == null)
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("bad_request");
+                }
+
+                // Read under the row lock, so a retry that races its own first attempt waits for it and replays it.
+                OperationResultView committed = await conn.QuerySingleOrDefaultAsync<OperationResultView>(
+                    PlayerShopQueries.GetOperation,
+                    new { OperationId = operationId, CustomerGUID = customerGUID },
+                    transaction: tx, commandType: CommandType.Text);
+                if (committed != null)
+                {
+                    await tx.RollbackAsync();
+                    return committed.OpType == RewardClaimOpType && !string.IsNullOrEmpty(committed.ResultJson)
+                        ? JsonSerializer.Deserialize<UpdateCharacterDataResponse>(committed.ResultJson)
+                        : CharacterDataFail("bad_request");
+                }
+
+                if (await IsStaleOwnerUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken))
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("stale_owner");
+                }
+
+                if (!expectedRevision.HasValue)
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("revision_required");
+                }
+
+                if (await SupersedingSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq) != null)
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("superseded");
+                }
+
+                if (expectedRevision.Value != character.EconomyRevision)
+                {
+                    await tx.RollbackAsync();
+                    UpdateCharacterDataResponse stale = CharacterDataFail("stale_revision");
+                    stale.NewEconomyRevision = character.EconomyRevision;
+                    return stale;
+                }
+
+                IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
+                    parameters,
+                    transaction: tx, commandType: CommandType.Text);
+                if (!inventoryIDs.Any())
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("no_inventory");
+                }
+
+                parameters.Add("@CharInventoryID", inventoryIDs.First());
+                await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
+                    parameters,
+                    transaction: tx, commandType: CommandType.Text);
+                await InsertInventoryItems(conn, tx, customerGUID, inventoryIDs.First(), updateCharacterInventory);
+                await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevisionByName,
+                    parameters,
+                    transaction: tx, commandType: CommandType.Text);
+
+                foreach (UpdateCharacterQuest quest in updateCharacterQuests)
+                {
+                    var p = new DynamicParameters();
+                    p.Add("@CustomerGUID", customerGUID);
+                    p.Add("@CharName", characterName);
+                    p.Add("@QuestIDTag", quest.QuestIDTag);
+                    p.Add("@QuestJournalTagContainer", quest.QuestJournalTagContainer);
+                    p.Add("@CustomData", quest.CustomData);
+                    await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text);
+                }
+
+                await conn.ExecuteAsync(PostgresQueries.AddOrUpdateCharacterCustomDataField,
+                    new
+                    {
+                        CustomerGUID = customerGUID,
+                        CharacterID = character.CharacterID,
+                        CustomFieldName = customFieldName,
+                        FieldValue = fieldValue
+                    },
+                    transaction: tx, commandType: CommandType.Text);
+
+                var result = new UpdateCharacterDataResponse
+                {
+                    Success = true,
+                    ErrorMessage = "",
+                    ReasonCode = "",
+                    NewEconomyRevision = newRevision,
+                    InventorySaveSeq = saveSeq ?? 0
+                };
+                await conn.ExecuteAsync(PlayerShopQueries.InsertOperation,
+                    new
+                    {
+                        OperationId = operationId,
+                        CustomerGUID = customerGUID,
+                        OpType = RewardClaimOpType,
+                        ResultJson = JsonSerializer.Serialize(result)
+                    },
+                    transaction: tx, commandType: CommandType.Text);
+
+                await tx.CommitAsync();
+                return result;
+            }
+            catch
+            {
+                try { await tx.RollbackAsync(); } catch { /* connection already gone */ }
+                throw;
+            }
+        }
+
+        private const string RewardClaimOpType = "RewardClaim";
 
         private static UpdateCharacterDataResponse CharacterDataFail(string reasonCode) =>
             new UpdateCharacterDataResponse
@@ -1570,7 +1813,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
             });
 
-        public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest)
+        public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false)
         {
             if (partyRequest == null)
             {
@@ -1591,14 +1834,73 @@ namespace OWSData.Repositories.Implementations.Postgres
             {
                 Guid partyGuid;
                 string actorName = actor.CharName;
-                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(actor.CharGuid), actor.CharName);
+                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, null, actorName);
                 if (actorCharacterId == null)
                 {
                     throw new InvalidOperationException("Party actor character was not found.");
                 }
 
+                PartyMemberInfo[] targets = partyRequest.PartyMembers.Where(member =>
+                    !string.Equals(member.CharName, actorName, StringComparison.OrdinalIgnoreCase)).ToArray();
+                var memberIds = new List<int> { actorCharacterId.Value };
+                if (mutationId.HasValue)
+                {
+                    foreach (PartyMemberInfo member in targets)
+                    {
+                        int? memberId = await GetCharacterId(connection, transaction, customerGUID, null, member.CharName);
+                        if (!memberId.HasValue)
+                        {
+                            throw new InvalidOperationException("Party member character was not found.");
+                        }
+                        memberIds.Add(memberId.Value);
+                    }
+
+                    await LockPartyMutation(connection, transaction, customerGUID, mutationId.Value);
+                    foreach (int memberId in memberIds)
+                    {
+                        bool? committed = await GetPartyMutationReceipt(connection, transaction, customerGUID, mutationId.Value, memberId);
+                        if (committed == true)
+                        {
+                            transaction.Commit();
+                            return null;
+                        }
+                        if (committed == false)
+                        {
+                            throw new InvalidOperationException("Party mutation was canceled.");
+                        }
+                    }
+                }
+
+                if (actorRegistration.HasValue)
+                {
+                    if (!mutationId.HasValue || targets.Length != (inviteeRegistration.HasValue ? 1 : 0))
+                    {
+                        throw new InvalidOperationException("Party mutation registration is required for each participant.");
+                    }
+
+                    foreach (int memberId in memberIds.OrderBy(id => id))
+                    {
+                        await LockPartyMutationParticipant(connection, transaction, memberId);
+                        Guid? current = await ReadPartyMutationRegistration(connection, transaction, customerGUID, memberId);
+                        if (current != (memberId == actorCharacterId.Value ? actorRegistration : inviteeRegistration))
+                        {
+                            throw new InvalidOperationException("A party mutation participant has a newer registration.");
+                        }
+                    }
+                }
+
                 if (partyRequest.PartyAction == PartyAction.MessageTypeCreate)
                 {
+                    if (requiresFormIntent && await connection.ExecuteAsync(
+                        @"DELETE FROM PartyFormCreateIntent
+                          WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
+                            AND MutationId = @MutationId AND RegistrationId = @RegistrationId",
+                        new { CustomerGUID = customerGUID, CharacterID = actorCharacterId.Value, MutationId = mutationId, RegistrationId = actorRegistration },
+                        transaction) != 1)
+                    {
+                        throw new InvalidOperationException("Party form create was not prepared.");
+                    }
+
                     int existingPartyCount = await connection.QuerySingleAsync<int>(
                         @"SELECT COUNT(*) FROM PartyMember WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID",
                         new { CustomerGUID = customerGUID, CharacterID = actorCharacterId.Value },
@@ -1651,14 +1953,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                         new { CustomerGUID = customerGUID, PartyID = partyId, CharacterID = actorCharacterId.Value },
                         transaction);
 
-                    foreach (PartyMemberInfo member in partyRequest.PartyMembers.Where(member => !string.Equals(member.CharName, actorName, StringComparison.OrdinalIgnoreCase)))
+                    for (int i = 0; i < targets.Length; ++i)
                     {
-                        await AddPartyMember(connection, transaction, customerGUID, partyId, member);
+                        await AddPartyMember(connection, transaction, customerGUID, partyId, targets[i],
+                            mutationId.HasValue ? memberIds[i + 1] : null);
                     }
 
                     IEnumerable<PartyStateRow> createRows = await GetPartyState(connection, transaction, customerGUID, partyGuid);
+                    PartyToSend created = BuildPartyToSend(customerGUID, partyRequest.PartyAction, createRows);
+                    await RecordPartyMutationCommit(connection, transaction, customerGUID, mutationId, memberIds);
                     transaction.Commit();
-                    return BuildPartyToSend(customerGUID, partyRequest.PartyAction, createRows);
+                    return created;
                 }
 
                 if (partyRequest.PartyInfo == null || !Guid.TryParse(partyRequest.PartyInfo.PartyGuid, out partyGuid))
@@ -1666,7 +1971,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     throw new InvalidOperationException("A valid party GUID is required.");
                 }
 
-                int? existingPartyId = await GetPartyId(connection, transaction, customerGUID, partyGuid);
+                int? existingPartyId = await LockParty(connection, transaction, customerGUID, partyGuid);
                 if (existingPartyId == null)
                 {
                     throw new InvalidOperationException("Party was not found.");
@@ -1684,14 +1989,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                     throw new InvalidOperationException("Only the party leader can add members.");
                 }
 
-                foreach (PartyMemberInfo member in partyRequest.PartyMembers.Where(member => !string.Equals(member.CharName, actorName, StringComparison.OrdinalIgnoreCase)))
+                for (int i = 0; i < targets.Length; ++i)
                 {
-                    await AddPartyMember(connection, transaction, customerGUID, existingPartyId.Value, member);
+                    await AddPartyMember(connection, transaction, customerGUID, existingPartyId.Value, targets[i],
+                        mutationId.HasValue ? memberIds[i + 1] : null);
                 }
 
                 IEnumerable<PartyStateRow> addRows = await GetPartyState(connection, transaction, customerGUID, partyGuid);
+                PartyToSend response = BuildPartyToSend(customerGUID, partyRequest.PartyAction, addRows);
+                await RecordPartyMutationCommit(connection, transaction, customerGUID, mutationId, memberIds);
                 transaction.Commit();
-                return BuildPartyToSend(customerGUID, partyRequest.PartyAction, addRows);
+                return response;
             }
             catch
             {
@@ -1700,9 +2008,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
-        private static async Task AddPartyMember(DbConnection connection, IDbTransaction transaction, Guid customerGUID, int partyId, PartyMemberInfo member)
+        private static async Task AddPartyMember(DbConnection connection, IDbTransaction transaction, Guid customerGUID, int partyId, PartyMemberInfo member, int? resolvedMemberId)
         {
-            int? memberCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(member.CharGuid), member.CharName);
+            int? memberCharacterId = resolvedMemberId ?? await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(member.CharGuid), member.CharName);
             if (memberCharacterId == null)
             {
                 throw new InvalidOperationException("Party member character was not found.");
@@ -1743,6 +2051,183 @@ namespace OWSData.Repositories.Implementations.Postgres
                 VALUES (@CustomerGUID, @PartyID, @CharacterID, FALSE, 0)",
                 new { CustomerGUID = customerGUID, PartyID = partyId, CharacterID = memberCharacterId.Value },
                 transaction);
+        }
+
+        public async Task<long> RegisterPartyMutationParticipant(Guid customerGUID, string characterName, Guid registrationId,
+            CancellationToken cancellationToken)
+        {
+            using DbConnection connection = CreateConnection();
+            await connection.OpenAsync(cancellationToken);
+            using IDbTransaction transaction = connection.BeginTransaction();
+            int? characterId = await GetCharacterId(connection, transaction, customerGUID, null, characterName);
+            if (!characterId.HasValue)
+            {
+                throw new InvalidOperationException("Party registration character was not found.");
+            }
+
+            await LockPartyMutationParticipant(connection, transaction, characterId.Value, cancellationToken);
+            var parameters = new { CustomerGUID = customerGUID, CharacterID = characterId.Value, RegistrationId = registrationId };
+            await connection.ExecuteAsync(new CommandDefinition(
+                @"INSERT INTO PartyMutationRegistration (CustomerGUID, CharacterID, RegistrationId)
+                  VALUES (@CustomerGUID, @CharacterID, @RegistrationId)
+                  ON CONFLICT (CustomerGUID, CharacterID, RegistrationId) DO NOTHING",
+                parameters, transaction, cancellationToken: cancellationToken));
+            long? sequence = await connection.QuerySingleOrDefaultAsync<long?>(new CommandDefinition(
+                @"SELECT RegistrationOrder FROM (
+                      SELECT RegistrationOrder, RegistrationId FROM PartyMutationRegistration
+                      WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
+                      ORDER BY RegistrationOrder DESC LIMIT 1
+                  ) current_registration WHERE RegistrationId = @RegistrationId",
+                parameters, transaction, cancellationToken: cancellationToken));
+            cancellationToken.ThrowIfCancellationRequested();
+            transaction.Commit();
+            return sequence ?? 0;
+        }
+
+        private static Task LockPartyMutationParticipant(DbConnection connection, IDbTransaction transaction, int characterId,
+            CancellationToken cancellationToken = default)
+            => connection.ExecuteAsync(new CommandDefinition(
+                "SELECT pg_advisory_xact_lock(1346458196, @CharacterID)",
+                new { CharacterID = characterId }, transaction, cancellationToken: cancellationToken));
+
+        private static Task<Guid?> ReadPartyMutationRegistration(DbConnection connection, IDbTransaction transaction,
+            Guid customerGUID, int characterId)
+            => connection.QuerySingleOrDefaultAsync<Guid?>(
+                @"SELECT RegistrationId FROM PartyMutationRegistration
+                  WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
+                  ORDER BY RegistrationOrder DESC LIMIT 1",
+                new { CustomerGUID = customerGUID, CharacterID = characterId }, transaction);
+
+        public async Task PreparePartyFormCreate(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
+        {
+            using DbConnection connection = CreateConnection();
+            await connection.OpenAsync();
+            using IDbTransaction transaction = connection.BeginTransaction();
+            int characterId = await GetCharacterId(connection, transaction, customerGUID, null, characterName)
+                ?? throw new InvalidOperationException("Party character was not found.");
+
+            await LockPartyMutation(connection, transaction, customerGUID, mutationId);
+            await LockPartyMutationParticipant(connection, transaction, characterId);
+            if (await ReadPartyMutationRegistration(connection, transaction, customerGUID, characterId) != registrationId
+                || (await GetPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId)).HasValue)
+            {
+                throw new InvalidOperationException("Party form create is no longer valid.");
+            }
+
+            int recorded = await connection.ExecuteAsync(
+                @"INSERT INTO PartyFormCreateIntent (CustomerGUID, CharacterID, MutationId, RegistrationId)
+                  VALUES (@CustomerGUID, @CharacterID, @MutationId, @RegistrationId)
+                  ON CONFLICT (CustomerGUID, CharacterID, MutationId) DO UPDATE SET RegistrationId = EXCLUDED.RegistrationId
+                  WHERE PartyFormCreateIntent.RegistrationId = EXCLUDED.RegistrationId",
+                new { CustomerGUID = customerGUID, CharacterID = characterId, MutationId = mutationId, RegistrationId = registrationId },
+                transaction);
+            if (recorded != 1)
+            {
+                throw new InvalidOperationException("Party form create belongs to another registration.");
+            }
+            transaction.Commit();
+        }
+
+        public async Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId)
+        {
+            using DbConnection connection = CreateConnection();
+            return await connection.QueryAsync<Guid>(
+                @"SELECT intent.MutationId
+                  FROM PartyFormCreateIntent intent
+                  INNER JOIN Characters c ON c.CustomerGUID = intent.CustomerGUID AND c.CharacterID = intent.CharacterID
+                  WHERE intent.CustomerGUID = @CustomerGUID AND LOWER(c.CharName) = LOWER(@CharacterName)
+                    AND @RegistrationId = (
+                        SELECT RegistrationId FROM PartyMutationRegistration
+                        WHERE CustomerGUID = intent.CustomerGUID AND CharacterID = intent.CharacterID
+                        ORDER BY RegistrationOrder DESC LIMIT 1
+                    )
+                    AND (intent.RegistrationId <> @RegistrationId OR EXISTS (
+                        SELECT 1 FROM PartyMutationReceipt receipt
+                        WHERE receipt.CustomerGUID = intent.CustomerGUID AND receipt.CharacterID = intent.CharacterID
+                          AND receipt.MutationId = intent.MutationId AND NOT receipt.Committed
+                    ))",
+                new { CustomerGUID = customerGUID, CharacterName = characterName, RegistrationId = registrationId });
+        }
+
+        public async Task AcknowledgePartyFormCancellation(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
+        {
+            using DbConnection connection = CreateConnection();
+            await connection.OpenAsync();
+            using IDbTransaction transaction = connection.BeginTransaction();
+            int characterId = await GetCharacterId(connection, transaction, customerGUID, null, characterName)
+                ?? throw new InvalidOperationException("Party character was not found.");
+
+            await LockPartyMutation(connection, transaction, customerGUID, mutationId);
+            await LockPartyMutationParticipant(connection, transaction, characterId);
+            if (await ReadPartyMutationRegistration(connection, transaction, customerGUID, characterId) != registrationId)
+            {
+                throw new InvalidOperationException("Party form acknowledgment needs the current registration.");
+            }
+
+            bool? committed = await GetPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId);
+            int removed = await connection.ExecuteAsync(
+                @"DELETE FROM PartyFormCreateIntent
+                  WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND MutationId = @MutationId
+                    AND (RegistrationId <> @RegistrationId OR @Canceled)",
+                new { CustomerGUID = customerGUID, CharacterID = characterId, MutationId = mutationId,
+                    RegistrationId = registrationId, Canceled = committed == false }, transaction);
+            if (removed == 1 && !committed.HasValue)
+            {
+                await RecordPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId, false);
+            }
+            transaction.Commit();
+        }
+
+        public async Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName)
+        {
+            using DbConnection connection = CreateConnection();
+            await connection.OpenAsync();
+            using IDbTransaction transaction = connection.BeginTransaction();
+            int? characterId = await GetCharacterId(connection, transaction, customerGUID, null, characterName);
+            if (!characterId.HasValue)
+            {
+                throw new InvalidOperationException("Party character was not found.");
+            }
+
+            await LockPartyMutation(connection, transaction, customerGUID, mutationId);
+            bool? committed = await GetPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId.Value);
+            if (!committed.HasValue)
+            {
+                await RecordPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId.Value, false);
+            }
+
+            transaction.Commit();
+            return committed == true;
+        }
+
+        private static Task LockPartyMutation(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid mutationId)
+            => connection.ExecuteAsync("SELECT pg_advisory_xact_lock(hashtextextended(@LockKey, 0))",
+                new { LockKey = $"party-mutation:{customerGUID:D}:{mutationId:D}" }, transaction);
+
+        private static Task<bool?> GetPartyMutationReceipt(DbConnection connection, IDbTransaction transaction,
+            Guid customerGUID, Guid mutationId, int characterId)
+            => connection.QuerySingleOrDefaultAsync<bool?>(
+                @"SELECT Committed FROM PartyMutationReceipt
+                  WHERE CustomerGUID = @CustomerGUID AND MutationId = @MutationId AND CharacterID = @CharacterID",
+                new { CustomerGUID = customerGUID, MutationId = mutationId, CharacterID = characterId }, transaction);
+
+        private static Task RecordPartyMutationReceipt(DbConnection connection, IDbTransaction transaction,
+            Guid customerGUID, Guid mutationId, int characterId, bool committed)
+            => connection.ExecuteAsync(
+                @"INSERT INTO PartyMutationReceipt (CustomerGUID, MutationId, CharacterID, Committed)
+                  VALUES (@CustomerGUID, @MutationId, @CharacterID, @Committed)",
+                new { CustomerGUID = customerGUID, MutationId = mutationId, CharacterID = characterId, Committed = committed }, transaction);
+
+        private static async Task RecordPartyMutationCommit(DbConnection connection, IDbTransaction transaction,
+            Guid customerGUID, Guid? mutationId, IEnumerable<int> memberIds)
+        {
+            if (mutationId.HasValue)
+            {
+                foreach (int memberId in memberIds)
+                {
+                    await RecordPartyMutationReceipt(connection, transaction, customerGUID, mutationId.Value, memberId, true);
+                }
+            }
         }
 
         public async Task<PartyToSend> GetInitialPartySettings(Guid customerGUID, string charName)
@@ -1807,13 +2292,13 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             try
             {
-                int? partyId = await GetPartyId(connection, transaction, customerGUID, partyGuid);
+                int? partyId = await LockParty(connection, transaction, customerGUID, partyGuid);
                 if (partyId == null)
                 {
                     throw new InvalidOperationException("Party was not found.");
                 }
 
-                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(actor.CharGuid), actor.CharName);
+                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, null, actor.CharName);
                 if (actorCharacterId == null)
                 {
                     throw new InvalidOperationException("Party actor character was not found.");
@@ -1858,7 +2343,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                         continue;
                     }
 
-                    int? memberCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(member.CharGuid), member.CharName);
+                    int? memberCharacterId = partyRequest.PartyAction == PartyAction.MessageTypeLeave
+                        ? actorCharacterId
+                        : await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(member.CharGuid), member.CharName);
                     if (memberCharacterId == null)
                     {
                         throw new InvalidOperationException("Party member character was not found.");
@@ -1955,13 +2442,13 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             try
             {
-                int? partyId = await GetPartyId(connection, transaction, customerGUID, partyGuid);
+                int? partyId = await LockParty(connection, transaction, customerGUID, partyGuid);
                 if (partyId == null)
                 {
                     throw new InvalidOperationException("Party was not found.");
                 }
 
-                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(actor.CharGuid), actor.CharName);
+                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, null, actor.CharName);
                 int? newLeaderCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(newLeader.CharGuid), newLeader.CharName);
 
                 if (actorCharacterId == null || newLeaderCharacterId == null)
@@ -2052,13 +2539,14 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             try
             {
-                int? partyId = await GetPartyId(connection, transaction, customerGUID, partyGuid);
+                int? partyId = await LockParty(connection, transaction, customerGUID, partyGuid);
                 if (partyId == null)
                 {
                     throw new InvalidOperationException("Party was not found.");
                 }
 
-                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(actorCharGuid), actorCharName);
+                Guid? actorGuid = string.IsNullOrWhiteSpace(actorCharName) ? TryParseGuid(actorCharGuid) : null;
+                int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, actorGuid, actorCharName);
                 if (actorCharacterId == null)
                 {
                     throw new InvalidOperationException("Party actor character was not found.");
@@ -2123,7 +2611,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             try
             {
-                int? partyId = await GetPartyId(connection, transaction, customerGUID, partyGuid);
+                int? partyId = await LockParty(connection, transaction, customerGUID, partyGuid);
                 if (partyId == null)
                 {
                     throw new InvalidOperationException("Party was not found.");
@@ -2198,7 +2686,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             try
             {
-                int? partyId = await GetPartyId(connection, transaction, customerGUID, partyGuid);
+                int? partyId = await LockParty(connection, transaction, customerGUID, partyGuid);
                 if (partyId == null)
                 {
                     throw new InvalidOperationException("Party was not found.");
@@ -2269,7 +2757,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             try
             {
-                int? partyId = await GetPartyId(connection, transaction, customerGUID, partyGuid);
+                int? partyId = await LockParty(connection, transaction, customerGUID, partyGuid);
                 if (partyId == null)
                 {
                     throw new InvalidOperationException("Party was not found.");

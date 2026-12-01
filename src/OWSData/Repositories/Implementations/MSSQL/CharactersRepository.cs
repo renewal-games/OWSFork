@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Data.SqlClient;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Dapper.Transaction;
 using Microsoft.Extensions.Logging;
@@ -609,18 +610,26 @@ namespace OWSData.Repositories.Implementations.MSSQL
         }
         public Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
-            int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false)
+            int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null)
         {
             throw new NotSupportedException("UpdateCharacterData's single-transaction save is only implemented for Postgres.");
+        }
+
+        public Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
+            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq)
+        {
+            throw new NotSupportedException("CommitRewardClaim is only implemented for Postgres.");
         }
 
         // Durability half of the Postgres fix: the DELETE-then-INSERT rewrite runs in one
         // transaction so a failure mid-loop cannot leave a truncated bag. The economy-revision
         // protocol is Postgres-only (Characters.EconomyRevision ships in the PlayerShops migration),
         // so expectedRevision is rejected here rather than silently ignored — a caller that thinks
-        // it has optimistic protection must not be told the write succeeded without it.
+        // it has optimistic protection must not be told the write succeeded without it. The same goes
+        // for saveSeq: Characters.InventorySaveSeq is Postgres-only too.
         public async Task<UpdateCharacterInventoryResponse> UpdateCharacterInventory(Guid customerGUID, string characterName,
-            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, Guid? ownerToken, long? expectedRevision = null)
+            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, Guid? ownerToken, long? expectedRevision = null, long? saveSeq = null)
         {
             if (expectedRevision.HasValue)
             {
@@ -629,6 +638,16 @@ namespace OWSData.Repositories.Implementations.MSSQL
                     Success = false,
                     ErrorMessage = "revision_unsupported",
                     ReasonCode = "revision_unsupported"
+                };
+            }
+
+            if (saveSeq.HasValue)
+            {
+                return new UpdateCharacterInventoryResponse
+                {
+                    Success = false,
+                    ErrorMessage = "save_seq_unsupported",
+                    ReasonCode = "save_seq_unsupported"
                 };
             }
 
@@ -758,28 +777,9 @@ namespace OWSData.Repositories.Implementations.MSSQL
             }
             return true;
         }
-        public async Task PlayerLogout(Guid customerGUID, string characterName)
-        {
-            using (Connection)
-            {
-                var parameters = new DynamicParameters();
-                parameters.Add("@CustomerGUID", customerGUID);
-                parameters.Add("@CharName", characterName);
+        public Task<bool> PlayerLogout(Guid customerGUID, string characterName, Guid? ownerToken = null) =>
+            throw new NotSupportedException("Session-scoped logout requires Postgres.");
 
-                var outputCharacter = await Connection.QuerySingleOrDefaultAsync<Characters>(GenericQueries.GetCharacterIDByName,
-                    parameters,
-                    commandType: CommandType.Text);
-
-                if (outputCharacter.CharacterId > 0)
-                {
-                    parameters.Add("@CharacterID", outputCharacter.CharacterId);
-
-                    await Connection.ExecuteAsync(GenericQueries.RemoveCharacterFromAllInstances,
-                        parameters,
-                        commandType: CommandType.Text);
-                }
-            }
-        }
         public async Task AddQuestListToDatabase(Guid customerGUID, IEnumerable<AddQuestListToDabase> addQuestListToDabase)
         {
             using (Connection)
@@ -813,8 +813,28 @@ namespace OWSData.Repositories.Implementations.MSSQL
 
             return QuestsFromDb;
         }
-        public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest)
+        public Task<long> RegisterPartyMutationParticipant(Guid customerGUID, string characterName, Guid registrationId, CancellationToken cancellationToken)
+            => throw new NotSupportedException("Party mutation registration requires PostgreSQL.");
+
+        public Task PreparePartyFormCreate(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
+            => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
+
+        public Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId)
+            => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
+
+        public Task AcknowledgePartyFormCancellation(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
+            => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
+
+        public Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName)
+            => throw new NotSupportedException("Party mutation receipts require PostgreSQL.");
+
+        public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false)
         {
+            if (mutationId.HasValue)
+            {
+                throw new NotSupportedException("Party mutation receipts require PostgreSQL.");
+            }
+
             try
             {
                 using (Connection)

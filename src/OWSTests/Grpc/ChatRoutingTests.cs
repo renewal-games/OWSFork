@@ -1,12 +1,23 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using ChatServiceApp.Protos;
+using Google.Protobuf;
 using Grpc.Core;
+using Grpc.Net.Client;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using OWSChat.Service;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
@@ -42,14 +53,15 @@ namespace OWSTests.Grpc
                 await oldest.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             }
             var newest = await chat.Connect("A", user: user);
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => oldest.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            // The oldest stream ends even while its write is stuck, and says why.
+            var error = await Assert.ThrowsAsync<RpcException>(() => oldest.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Aborted, error.StatusCode);
             Assert.False(second.Running.IsCompleted);
             Assert.False(newest.Running.IsCompleted);
             var b = await chat.Connect("B");
             await newest.Send(ChatType.MessageTypeGeneral, "reconnected");
             await chat.Finish();
             Assert.Equal("reconnected", Assert.Single(b.Written).Chat.Text);
-            if (blockedWrite) Assert.True(oldest.WriteCancelled);
         }
 
         [Fact]
@@ -68,7 +80,8 @@ namespace OWSTests.Grpc
             }
             a1.ExpectedFailure = true;
             var replacement = await chat.Connect("A", user: user);
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => a1.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Aborted,
+                (await Assert.ThrowsAsync<RpcException>(() => a1.Running.WaitAsync(TimeSpan.FromSeconds(5)))).StatusCode);
             await replacement.Send(ChatType.MessageTypeGeneral, "over budget after eviction");
             a2.Complete();
             replacement.Complete();
@@ -224,6 +237,117 @@ namespace OWSTests.Grpc
             Assert.Equal(type == ChatType.MessageTypeWhisper ? 0 : 1, c.Written.Count);
         }
 
+        [Theory]
+        [InlineData(ChatType.MessageTypeGeneral)]
+        [InlineData(ChatType.MessageTypeTrade)]
+        [InlineData(ChatType.MessageTypeWhisper)]
+        public async Task OverLengthText_IsRejectedBeforeFanOut_AndMaxLengthStillArrives(ChatType type)
+        {
+            await using var chat = new ChatHarness();
+            var a = await chat.Connect("A");
+            var b = await chat.Connect("B");
+            string atLimit = new string('x', ChatService.MaxMessageLength);
+            string overLimit = new string('y', ChatService.MaxMessageLength + 1);
+
+            await a.Send(type, "  " + atLimit + "  ", "B"); // the limit applies after trimming
+            await a.Send(type, overLimit, "B");
+            await chat.Finish();
+
+            Assert.Equal(atLimit, Assert.Single(b.Written).Chat.Text);
+            Assert.Equal(2, a.Written.Count);
+            Assert.Equal(atLimit, a.Written[0].Chat.Text);
+            Assert.Equal("[Server]", a.Written[1].PlayerName);
+            Assert.Contains(ChatService.MaxMessageLength.ToString(), a.Written[1].Chat.Text);
+            Assert.DoesNotContain(a.Written.Concat(b.Written), m => m.Chat.Text.Contains(overLimit));
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("Different character")]
+        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string newCharacterName)
+        {
+            var users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
+            var sessions = ((SessionRepository)(object)users).Sessions;
+            Guid customer = Guid.NewGuid();
+            Guid sessionA = Guid.NewGuid();
+            Guid sessionB = Guid.NewGuid();
+            Guid userA = Guid.NewGuid();
+            sessions[sessionA] = new GetUserSession { SelectedCharacterName = "A", UserGuid = userA };
+            sessions[sessionB] = new GetUserSession { SelectedCharacterName = "B", UserGuid = Guid.NewGuid() };
+
+            // Kestrel delivers the final gRPC status while the client's request body is still open.
+            using IHost host = await new HostBuilder()
+                .ConfigureWebHost(web => web
+                    .UseKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2))
+                    .ConfigureServices(services =>
+                    {
+                        services.AddRouting();
+                        services.AddGrpc().AddServiceOptions<ChatService>(ChatService.ConfigureGrpc);
+                        services.AddSingleton<ChatService>(new FastRecheckChatService(users));
+                    })
+                    .Configure(app =>
+                    {
+                        app.UseRouting();
+                        app.UseEndpoints(endpoints => endpoints.MapGrpcService<ChatService>());
+                    }))
+                .StartAsync();
+            var addresses = host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>();
+            using var channel = GrpcChannel.ForAddress(addresses.Addresses.Single());
+            TimeSpan timeout = TimeSpan.FromSeconds(5);
+
+            using var b = Connect(sessionB);
+            await b.RequestStream.WriteAsync(new ClientMessage { PlayerName = "B" });
+            await b.RequestStream.WriteAsync(General("ready"));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("ready", b.ResponseStream.Current.Chat.Text);
+
+            using var a = Connect(sessionA);
+            await a.RequestStream.WriteAsync(new ClientMessage { PlayerName = "A" });
+            await a.RequestStream.WriteAsync(General("one"));
+            Assert.True(await a.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("one", b.ResponseStream.Current.Chat.Text);
+
+            if (newCharacterName == null)
+                Assert.True(sessions.TryRemove(sessionA, out _));
+            else
+                sessions[sessionA] = new GetUserSession { SelectedCharacterName = newCharacterName, UserGuid = userA };
+
+            // A leaves its request stream open and sends no frame to trigger revalidation.
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() => a.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            var sendError = await Record.ExceptionAsync(() => a.RequestStream.WriteAsync(General("two")).WaitAsync(timeout));
+            Assert.True(sendError is InvalidOperationException or RpcException, $"Unexpected write result: {sendError}");
+
+            // B can still use chat, and its next message confirms that A's second message never arrived.
+            await b.RequestStream.WriteAsync(General("still connected"));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("still connected", b.ResponseStream.Current.Chat.Text);
+
+            AsyncDuplexStreamingCall<ClientMessage, ServerMessage> Connect(Guid session) =>
+                channel.CreateCallInvoker().AsyncDuplexStreamingCall(new Method<ClientMessage, ServerMessage>(
+                    MethodType.DuplexStreaming, "Chat.ChatApp", "Chat",
+                    Marshallers.Create(m => m.ToByteArray(), ClientMessage.Parser.ParseFrom),
+                    Marshallers.Create(m => m.ToByteArray(), ServerMessage.Parser.ParseFrom)),
+                    null, new CallOptions(new Metadata
+                    {
+                        { GrpcSessionAuth.CustomerGuidHeader, customer.ToString() },
+                        { GrpcSessionAuth.UserSessionGuidHeader, session.ToString() }
+                    }));
+
+            static ClientMessage General(string text) => new()
+            {
+                MesssageType = ChatType.MessageTypeGeneral,
+                Chat = new ClientMessageChat { Text = text }
+            };
+        }
+
+        private sealed class FastRecheckChatService : ChatService
+        {
+            public FastRecheckChatService(IUsersRepository users) : base(users, null, new ChatLogWriter(null), null) { }
+            protected override TimeSpan SessionRecheckInterval => TimeSpan.FromMilliseconds(25);
+        }
+
         private sealed class ChatHarness : IAsyncDisposable
         {
             public Guid Customer { get; } = Guid.NewGuid();
@@ -277,9 +401,9 @@ namespace OWSTests.Grpc
 
         public class SessionRepository : DispatchProxy
         {
-            public Dictionary<Guid, GetUserSession> Sessions { get; } = new();
+            public ConcurrentDictionary<Guid, GetUserSession> Sessions { get; } = new();
             protected override object Invoke(MethodInfo method, object[] args) => method.Name == nameof(IUsersRepository.GetUserSession)
-                ? Task.FromResult(Sessions[(Guid)args[1]]) : throw new NotSupportedException(method.Name);
+                ? Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1])) : throw new NotSupportedException(method.Name);
         }
 
         // Acknowledge each frame on the next MoveNext, after Chat has processed it. Completing all
@@ -293,7 +417,6 @@ namespace OWSTests.Grpc
             public bool ExpectedFailure { get; set; }
             public Task Identified { get; set; } = Task.CompletedTask;
             public bool BlockWrites { get; set; }
-            public bool WriteCancelled { get; private set; }
             public TaskCompletionSource WriteStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public ClientMessage Current { get; private set; }
             public WriteOptions WriteOptions { get; set; }
@@ -319,18 +442,14 @@ namespace OWSTests.Grpc
             }
             public Task WriteAsync(ServerMessage message)
             {
-                Written.Add(message);
-                return Task.CompletedTask;
-            }
-            public async Task WriteAsync(ServerMessage message, CancellationToken cancellationToken)
-            {
                 if (BlockWrites)
                 {
+                    // A transport that never drains: the write never completes.
                     WriteStarted.TrySetResult();
-                    try { await Task.Delay(Timeout.Infinite, cancellationToken); }
-                    catch (OperationCanceledException) { WriteCancelled = true; throw; }
+                    return new TaskCompletionSource().Task;
                 }
-                await WriteAsync(message);
+                Written.Add(message);
+                return Task.CompletedTask;
             }
         }
 

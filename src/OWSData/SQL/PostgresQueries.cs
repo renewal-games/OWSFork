@@ -324,6 +324,14 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 				WHERE CustomerGUID = @CustomerGUID
 				  AND MapInstanceID = @MapInstanceID";
 
+		//GetZoneInstance: the instance row plus its map's names, which the UE plugin's zone-server boot reads (it needs ZoneName).
+		//LEFT JOIN so an instance whose Maps row is missing still comes back, as it did when this read MapInstances alone.
+		public static readonly string GetZoneInstance = @"SELECT MI.*, M.MapName, M.ZoneName, M.WorldCompContainsFilter, M.WorldCompListFilter
+				FROM MapInstances MI
+				LEFT JOIN Maps M ON M.MapID = MI.MapID AND M.CustomerGUID = MI.CustomerGUID
+				WHERE MI.CustomerGUID = @CustomerGUID
+				  AND MI.MapInstanceID = @MapInstanceID";
+
 		public static readonly string AddMapInstance = @"INSERT INTO MapInstances (CustomerGUID, WorldServerID, MapID, Port, Status, PlayerGroupID, LastUpdateFromServer)
 		VALUES (@CustomerGUID, @WorldServerID, @MapID, @Port, 1, @PlayerGroupID, NOW())
 		RETURNING mapinstanceid";
@@ -567,6 +575,21 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         public static readonly string InsertCharacterInventoryItem = @"INSERT INTO CharInventoryItems
                 (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
                 VALUES (@CustomerGUID, @CharInventoryID, @ItemIDTag, @Quantity, @InSlotNumber, @CustomData, @InstanceId)";
+
+        // Bag save order (Characters.InventorySaveSeq and InventorySaveSeqOwner, AddInventorySaveSeq_2026-11-14.sql).
+        // Both run with the Characters row locked FOR UPDATE by the same transaction, so the values read are the ones
+        // the write is decided against: saves, claims and restore all take that lock before changing any of them.
+        // Only a save that sends a SaveSeq runs them: a save without one touches neither the columns nor these queries.
+        // CurrentOwner is NULL for a character nobody has claimed.
+        public static readonly string GetInventorySaveOrder = @"SELECT C.InventorySaveSeq AS SaveSeq, C.InventorySaveSeqOwner AS SeqOwner,
+                    CO.OwnerToken AS CurrentOwner
+                FROM Characters C
+                LEFT JOIN CharacterOwners CO ON CO.CustomerGUID = C.CustomerGUID AND CO.CharacterID = C.CharacterID
+                WHERE C.CustomerGUID = @CustomerGUID AND C.CharacterID = @CharacterID";
+
+        public static readonly string SetInventorySaveOrder = @"UPDATE Characters
+                SET InventorySaveSeq = @SaveSeq, InventorySaveSeqOwner = @OwnerToken
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
         }
 
         #endregion
