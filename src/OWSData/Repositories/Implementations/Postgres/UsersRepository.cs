@@ -311,7 +311,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             return outputObject;
         }
 
-        public async Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID)
+        public async Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID, CancellationToken cancellationToken = default)
         {
             GetUserSession outputObject;
 
@@ -321,9 +321,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                 p.Add("@CustomerGUID", customerGUID);
                 p.Add("@UserSessionGUID", userSessionGUID);
 
-                outputObject = await Connection.QuerySingleOrDefaultAsync<GetUserSession>("select * from GetUserSession(@CustomerGUID,@UserSessionGUID)",
+                // Dapper opens the connection and runs the query under the token.
+                outputObject = await Connection.QuerySingleOrDefaultAsync<GetUserSession>(new CommandDefinition(
+                    "select * from GetUserSession(@CustomerGUID,@UserSessionGUID)",
                     p,
-                    commandType: CommandType.Text);
+                    commandType: CommandType.Text,
+                    cancellationToken: cancellationToken));
             }
 
             return outputObject;

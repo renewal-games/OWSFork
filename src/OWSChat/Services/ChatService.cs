@@ -20,7 +20,7 @@ namespace OWSChat.Service
     {
         private readonly TimeSpan _recheckInterval;
         private readonly TimeSpan _writeDrainTimeout;
-        private static readonly TimeSpan LookupTimeout = TimeSpan.FromSeconds(5);
+        private readonly TimeSpan _lookupTimeout;
         private static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(1);
         // CancelAfter rejects delays over int.MaxValue ms; a deadline further away than that is left to later checks.
         private static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(int.MaxValue);
@@ -97,7 +97,8 @@ namespace OWSChat.Service
             var settings = options?.Value ?? new ChatSessionOptions();
             _recheckInterval = settings.RecheckInterval;
             _writeDrainTimeout = settings.WriteDrainTimeout;
-            if (_recheckInterval <= TimeSpan.Zero || _writeDrainTimeout <= TimeSpan.Zero)
+            _lookupTimeout = settings.LookupTimeout;
+            if (_recheckInterval <= TimeSpan.Zero || _writeDrainTimeout <= TimeSpan.Zero || _lookupTimeout <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(options));
         }
 
@@ -118,16 +119,11 @@ namespace OWSChat.Service
             {
                 if (GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
                 {
-                    var session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
-                    me.Name = session?.SelectedCharacterName?.Trim();
-                    me.UserGuid = session?.UserGuid;
                     me.CustomerGuid = customerGuid;
                     me.UserSessionGuid = userSessionGuid;
-                    me.ExpiresAt = session?.ExpiresAt;
                 }
 
-                if (!me.UserGuid.HasValue || string.IsNullOrEmpty(me.Name) || me.ExpiresAt <= DateTime.UtcNow ||
-                    !await RefreshSanctions(me, context.CancellationToken))
+                if (!me.UserSessionGuid.HasValue || !await Admit(me, context))
                     throw Reject(context, InvalidSession);
             }
 
@@ -260,9 +256,34 @@ namespace OWSChat.Service
             }
         }
 
+        /// <summary>
+        /// Reads the session and sanctions for a new stream. A lookup that fails or outlives the lookup timeout is
+        /// cancelled in the database and refused with a retryable status.
+        /// </summary>
+        private async Task<bool> Admit(Client client, ServerCallContext context)
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
+            attempt.CancelAfter(_lookupTimeout);
+            Task<bool> check = Authorize(client, attempt.Token);
+            try
+            {
+                return await check.WaitAsync(attempt.Token);
+            }
+            catch (Exception) when (!context.CancellationToken.IsCancellationRequested)
+            {
+                Observe(check);
+                throw new RpcException(UnverifiableSession);
+            }
+        }
+
         private async Task<Status> Revalidate(Client client, CancellationToken stop)
         {
             int failures = 0;
+            // This stream's last check. Its token is cancelled when it times out, the session's deadline passes or
+            // the stream ends, which aborts the pool wait or the query. Until it has finished unwinding no new check
+            // starts, so a database that ignores or is slow to act on cancellation never holds more than one
+            // connection or pool slot for this stream.
+            Task<bool> inFlight = Task.FromResult(true);
             // The lookup cadence runs on a monotonic clock and the session deadline on the wall clock.
             // A timer can fire slightly before the deadline it was set for, so a wait that ends early
             // just waits again (at least 1 ms, since Task.Delay truncates sub-millisecond delays to 0)
@@ -283,19 +304,31 @@ namespace OWSChat.Service
                 }
 
                 sinceLookup.Restart();
+                if (!inFlight.IsCompleted)
+                {
+                    // The previous check was cancelled but has not finished; it still counts against the stream.
+                    if (++failures >= MaxLookupFailures)
+                        return UnverifiableSession;
+                    continue;
+                }
+
                 // The known deadline holds while a lookup is in flight, so a slow lookup cannot carry the
                 // stream past it. CancelAfter's timer is monotonic and may fire slightly early.
                 using var lookup = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 if (untilExpiry < MaxTimerDelay)
                     lookup.CancelAfter(untilExpiry < MinimumWait ? MinimumWait : untilExpiry);
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(lookup.Token);
+                attempt.CancelAfter(_lookupTimeout);
+                inFlight = Authorize(client, attempt.Token);
                 try
                 {
-                    if (!await IsStillAuthorized(client, lookup.Token))
+                    if (!await inFlight.WaitAsync(attempt.Token))
                         return InvalidSession;
                     failures = 0;
                 }
                 catch (OperationCanceledException) when (lookup.IsCancellationRequested && !stop.IsCancellationRequested)
                 {
+                    Observe(inFlight);
                     DateTime deadline = client.ExpiresAt.Value;
                     while (DateTime.UtcNow < deadline)
                         await Task.Delay(MinimumWait, stop);
@@ -303,41 +336,52 @@ namespace OWSChat.Service
                 }
                 catch (Exception) when (!stop.IsCancellationRequested)
                 {
-                    // Bound access during a lookup outage; a hung lookup also counts as a failure.
+                    // Bound access during a lookup outage; a timed-out lookup also counts as a failure.
+                    Observe(inFlight);
                     if (++failures >= MaxLookupFailures)
                         return UnverifiableSession;
+                }
+                catch
+                {
+                    Observe(inFlight);
+                    throw;
                 }
             }
         }
 
         /// <summary>
-        /// Whether the stream's session still exists, is unexpired and still belongs to the same user and
-        /// character, and the account is not banned. Refreshes the known expiry and mute on success.
+        /// Whether the stream's session exists, is unexpired and names a character, and the account is not banned.
+        /// Once the stream is admitted the session must also still belong to the same user and character.
+        /// Records the user, character, expiry and mute on success. Both lookups run under
+        /// <paramref name="cancellationToken"/>, so cancelling it aborts the database work as well as the wait.
         /// </summary>
-        private async Task<bool> IsStillAuthorized(Client client, CancellationToken cancellationToken)
+        private async Task<bool> Authorize(Client client, CancellationToken cancellationToken)
         {
-            var session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value)
-                .WaitAsync(LookupTimeout, cancellationToken);
-            if (session == null || session.ExpiresAt <= DateTime.UtcNow || session.UserGuid != client.UserGuid ||
-                !string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+            var session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value,
+                cancellationToken);
+            string name = session?.SelectedCharacterName?.Trim();
+            if (session == null || !session.UserGuid.HasValue || string.IsNullOrEmpty(name) || session.ExpiresAt <= DateTime.UtcNow)
+                return false;
+            if (client.UserGuid.HasValue &&
+                (session.UserGuid != client.UserGuid || !string.Equals(name, client.Name, StringComparison.Ordinal)))
                 return false;
 
-            if (!await RefreshSanctions(client, cancellationToken))
-                return false;
-            client.ExpiresAt = session.ExpiresAt;
-            return true;
-        }
-
-        /// <summary>Reads the account's sanctions: false if it is banned, otherwise records its mute.</summary>
-        private async Task<bool> RefreshSanctions(Client client, CancellationToken cancellationToken)
-        {
-            var sanctions = await _sanctionsRepository.GetActive(client.CustomerGuid.Value, client.UserGuid.Value)
-                .WaitAsync(LookupTimeout, cancellationToken);
+            var sanctions = await _sanctionsRepository.GetActive(client.CustomerGuid.Value, session.UserGuid.Value,
+                cancellationToken);
             if (sanctions.Ban != null)
                 return false;
+
+            client.UserGuid = session.UserGuid;
+            client.Name = name;
+            client.ExpiresAt = session.ExpiresAt;
             client.Mute = sanctions.Mute;
             return true;
         }
+
+        /// <summary>Observes the outcome of a check the stream stopped waiting for, so its failure is not left unobserved.</summary>
+        private static void Observe(Task check) =>
+            check.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
         private static RpcException Reject(ServerCallContext context, Status status)
         {

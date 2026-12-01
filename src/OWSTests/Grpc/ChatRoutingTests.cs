@@ -245,6 +245,10 @@ namespace OWSTests.Grpc
             Assert.Equal(StatusCode.Unauthenticated, error.StatusCode);
             Assert.True(DateTime.UtcNow >= expiresAt);
             Assert.False(held.Task.IsCompleted);
+            // The deadline was passed down to the repository, so the database work is cancelled too.
+            await Settle(() => Volatile.Read(ref chat.Sessions.CancelledLookups) == 1);
+            Assert.Equal(1, chat.Sessions.HeldLookups);
+            Assert.Equal(1, chat.Sessions.CancelledLookups);
 
             _ = a.Queue(new ClientMessage { Chat = new ClientMessageChat { Text = "after" } });
             await b.Send(ChatType.MessageTypeGeneral, "from B");
@@ -252,6 +256,44 @@ namespace OWSTests.Grpc
             await chat.Finish();
             Assert.Empty(a.Written);
             Assert.Equal("from B", Assert.Single(b.Written).Chat.Text);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Stream_CancelsTimedOutLookups_AndNeverStacksThem(bool lookupHonorsCancellation)
+        {
+            // As in production (30 s / 5 s), a lookup times out well before the next one is due.
+            await using var chat = new ChatHarness(TimeSpan.FromMilliseconds(100), lookupTimeout: TimeSpan.FromMilliseconds(30));
+            var a = await chat.Connect("A");
+            a.ExpectedStatus = StatusCode.Unavailable;
+            // From now on A's session lookups hang until cancelled (or, for a database slow to act on cancellation,
+            // past it), standing in for a pool that has no free connection.
+            var held = new TaskCompletionSource<GetUserSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            chat.Sessions.HoldHonorsCancellation = lookupHonorsCancellation;
+            chat.Sessions.HoldFor = a.SessionGuid;
+            chat.Sessions.Hold = held;
+
+            var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Unavailable, error.StatusCode);
+
+            // Every lookup the stream started was cancelled through the repository's token. Cancellation callbacks
+            // can still be running on the timer thread when the call ends, so let the counts settle first.
+            int expectedOutstanding = lookupHonorsCancellation ? 0 : 1;
+            await Settle(() => Volatile.Read(ref chat.Sessions.CancelledLookups) == Volatile.Read(ref chat.Sessions.HeldLookups) &&
+                Volatile.Read(ref chat.Sessions.OutstandingLookups) == expectedOutstanding);
+            Assert.Equal(chat.Sessions.HeldLookups, chat.Sessions.CancelledLookups);
+            // Honoring cancellation, each timed-out lookup unwound before the next began and none outlives the
+            // stream. Ignoring it, the one lookup that would not unwind blocked any further lookup for this stream.
+            Assert.Equal(lookupHonorsCancellation ? 3 : 1, chat.Sessions.HeldLookups);
+            Assert.Equal(expectedOutstanding, Volatile.Read(ref chat.Sessions.OutstandingLookups));
+            held.SetResult(null);
+        }
+
+        private static async Task Settle(Func<bool> condition)
+        {
+            for (int i = 0; i < 200 && !condition(); i++)
+                await Task.Delay(10);
         }
 
         [Theory]
@@ -343,7 +385,12 @@ namespace OWSTests.Grpc
         private sealed class ChatHarness : IAsyncDisposable
         {
             private readonly TimeSpan _interval;
-            public ChatHarness(TimeSpan? interval = null) => _interval = interval ?? TimeSpan.FromSeconds(30);
+            private readonly TimeSpan _lookupTimeout;
+            public ChatHarness(TimeSpan? interval = null, TimeSpan? lookupTimeout = null)
+            {
+                _interval = interval ?? TimeSpan.FromSeconds(30);
+                _lookupTimeout = lookupTimeout ?? TimeSpan.FromSeconds(5);
+            }
             public Guid Customer { get; } = Guid.NewGuid();
             public MembershipRepository Membership { get; } = new();
             private readonly List<Connection> _connections = new();
@@ -360,7 +407,7 @@ namespace OWSTests.Grpc
                 _connections.Add(connection);
                 Task identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
                 connection.Running = new ChatService(_users, _sanctions, new ChatLogWriter(null), Membership,
-                    Microsoft.Extensions.Options.Options.Create(new ChatSessionOptions { RecheckInterval = _interval }))
+                    Microsoft.Extensions.Options.Options.Create(new ChatSessionOptions { RecheckInterval = _interval, LookupTimeout = _lookupTimeout }))
                     .Chat(connection, connection, new CallContext(customer ?? Customer, session));
                 await identified.WaitAsync(TimeSpan.FromSeconds(5));
                 return connection;
@@ -404,14 +451,30 @@ namespace OWSTests.Grpc
             // Lookups for HoldFor return Hold's task, which the test completes (or not) itself.
             public Guid HoldFor;
             public volatile TaskCompletionSource<GetUserSession> Hold;
+            // Whether a held lookup ends when its token is cancelled, as Npgsql's does, or keeps running regardless.
+            public volatile bool HoldHonorsCancellation;
+            public int HeldLookups;
+            public int CancelledLookups;
+            public int OutstandingLookups;
             public TaskCompletionSource LookupHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             protected override object Invoke(MethodInfo method, object[] args)
             {
                 if (method.Name != nameof(IUsersRepository.GetUserSession)) throw new NotSupportedException(method.Name);
                 if (Hold is { } hold && (Guid)args[1] == HoldFor)
                 {
+                    var cancellationToken = (CancellationToken)args[2];
+                    Interlocked.Increment(ref HeldLookups);
+                    Interlocked.Increment(ref OutstandingLookups);
+                    cancellationToken.Register(() => Interlocked.Increment(ref CancelledLookups));
+                    Task<GetUserSession> lookup = HoldHonorsCancellation ? hold.Task.WaitAsync(cancellationToken) : hold.Task;
+                    // Counted down before the caller can observe the lookup's end.
+                    lookup = lookup.ContinueWith(t =>
+                    {
+                        Interlocked.Decrement(ref OutstandingLookups);
+                        return t;
+                    }, TaskContinuationOptions.ExecuteSynchronously).Unwrap();
                     LookupHeld.TrySetResult();
-                    return hold.Task;
+                    return lookup;
                 }
                 if (Failure)
                 {
