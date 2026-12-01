@@ -12,12 +12,36 @@ namespace OWSChat.Service
     {
         private static readonly Registry<Guid> Users = new();
         private static readonly Registry<string> Addresses = new();
+        private static int _pendingSessionLookups;
 
         internal static int Setting(string name, int fallback) =>
             int.TryParse(Environment.GetEnvironmentVariable(name), out int value) && value > 0 ? value : fallback;
 
-        internal static Lease TryAcquireUser(Guid user, Action evict) => Users.Acquire(user,
-            Math.Min(2, Setting("OWS_CHAT_MAX_STREAMS_PER_USER", 2)), retainBudget: true, evict);
+        /// <summary>How long a stream may take to authenticate, and then to send its first frame.</summary>
+        internal static TimeSpan HandshakeTimeout => TimeSpan.FromSeconds(Setting("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", 10));
+
+        /// <summary>
+        /// Reserves a slot for one session lookup, or returns null when too many are running. Lookups are
+        /// counted apart from admitted streams, so lookups that stall cannot take the global stream slots.
+        /// </summary>
+        internal static IDisposable TryBeginSessionLookup()
+        {
+            if (Interlocked.Increment(ref _pendingSessionLookups) > Setting("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS", 128))
+            {
+                Interlocked.Decrement(ref _pendingSessionLookups);
+                return null;
+            }
+            return new Lease(() => Interlocked.Decrement(ref _pendingSessionLookups), null);
+        }
+
+        /// <summary>
+        /// Admits an authenticated stream: one account slot plus one global stream slot, which the lease owns.
+        /// When the account is at its cap, the oldest stream is replaced and its global slot passes to the
+        /// new stream, so an account can reconnect even while the global pool is full. Returns null only when
+        /// the account has no stream to replace and the global pool is full.
+        /// </summary>
+        internal static Lease TryAdmitUser(Guid user, Action evict) => Users.Acquire(user,
+            Math.Min(2, Setting("OWS_CHAT_MAX_STREAMS_PER_USER", 2)), retainBudget: true, evict, GrpcStreamGuard.TryAcquireConnection);
 
         internal static Lease TryAcquireAddress(string peer)
         {
@@ -33,14 +57,23 @@ namespace OWSChat.Service
         {
             private Action _release;
             private readonly Action _evict;
+            private GrpcStreamGuard.ConnectionLease _connection;
             internal GrpcStreamGuard.MessageRateLimiter RateLimiter { get; }
-            internal Lease(Action release, GrpcStreamGuard.MessageRateLimiter limiter, Action evict = null)
+            internal Lease(Action release, GrpcStreamGuard.MessageRateLimiter limiter, Action evict = null,
+                GrpcStreamGuard.ConnectionLease connection = null)
             {
                 _release = release;
                 RateLimiter = limiter;
                 _evict = evict;
+                _connection = connection;
             }
-            public void Dispose() => Interlocked.Exchange(ref _release, null)?.Invoke();
+            public void Dispose()
+            {
+                // Leave the registry first: once this node is gone, no replacement can take the connection.
+                Interlocked.Exchange(ref _release, null)?.Invoke();
+                Interlocked.Exchange(ref _connection, null)?.Dispose();
+            }
+            internal GrpcStreamGuard.ConnectionLease TakeConnection() => Interlocked.Exchange(ref _connection, null);
             internal void Evict() => _evict?.Invoke();
         }
 
@@ -57,7 +90,8 @@ namespace OWSChat.Service
             private readonly Dictionary<TKey, Entry> _entries = new();
             private DateTime _nextSweep;
 
-            internal Lease Acquire(TKey key, int cap, bool retainBudget, Action evict = null)
+            internal Lease Acquire(TKey key, int cap, bool retainBudget, Action evict = null,
+                Func<GrpcStreamGuard.ConnectionLease> acquireConnection = null)
             {
                 Lease oldest = null;
                 Lease admitted;
@@ -72,12 +106,27 @@ namespace OWSChat.Service
                     }
                     if (!_entries.TryGetValue(key, out var entry))
                         _entries.Add(key, entry = new Entry());
-                    if (entry.Streams.Count >= cap)
+
+                    bool replace = entry.Streams.Count >= cap;
+                    if (replace && evict == null)
+                        return null;
+
+                    // A replacement inherits the oldest stream's global slot. The oldest node is still listed,
+                    // so its own disposal has not run and the slot is still there to take.
+                    GrpcStreamGuard.ConnectionLease connection = null;
+                    if (acquireConnection != null)
                     {
-                        if (evict == null) return null;
+                        connection = replace ? entry.Streams.First.Value.TakeConnection() : null;
+                        connection ??= acquireConnection();
+                        if (connection == null)
+                            return null;
+                    }
+                    if (replace)
+                    {
                         oldest = entry.Streams.First.Value;
                         entry.Streams.RemoveFirst();
                     }
+
                     LinkedListNode<Lease> node = null;
                     admitted = new Lease(() =>
                     {
@@ -94,7 +143,7 @@ namespace OWSChat.Service
                                     _entries.Remove(key);
                             }
                         }
-                    }, entry.Limiter, evict);
+                    }, entry.Limiter, evict, connection);
                     node = entry.Streams.AddLast(admitted);
                 }
                 // Cancellation callbacks and ordinary disposal may re-enter chat cleanup.

@@ -65,6 +65,85 @@ namespace OWSTests.Grpc
         }
 
         [Fact]
+        public async Task AccountCap_ReplacementGetsInWhileTheGlobalPoolIsFull_AndSlotsBalance()
+        {
+            using var settings = new Settings(("OWS_GRPC_MAX_CONNECTIONS", "2"));
+            await using var chat = new ChatHarness();
+            var user = Guid.NewGuid();
+            var oldest = await chat.Connect("A", user: user);
+            oldest.ExpectedFailure = true;
+            var second = await chat.Connect("A", user: user);
+
+            // The pool is full: another account is refused, but A's third stream replaces its oldest.
+            await AssertRefused(chat.Start("B"), StatusCode.ResourceExhausted);
+            var newest = await chat.Connect("A", user: user);
+            var error = await Assert.ThrowsAsync<RpcException>(() => oldest.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Aborted, error.StatusCode);
+            Assert.False(second.Running.IsCompleted);
+            Assert.False(newest.Running.IsCompleted);
+
+            // The oldest stream's slot moved to the newest rather than being copied: the pool is still full...
+            await AssertRefused(chat.Start("C"), StatusCode.ResourceExhausted);
+
+            // ...and once A's streams end, exactly two slots come back.
+            second.Complete();
+            newest.Complete();
+            await Task.WhenAll(second.Running, newest.Running).WaitAsync(TimeSpan.FromSeconds(5));
+            await chat.Connect("D");
+            await chat.Connect("E");
+            await AssertRefused(chat.Start("F"), StatusCode.ResourceExhausted);
+        }
+
+        [Fact]
+        public async Task StalledSessionLookup_HoldsNoStreamSlot_TimesOut_AndLookupsAreBounded()
+        {
+            using var settings = new Settings(("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", "1"),
+                ("OWS_GRPC_MAX_CONNECTIONS", "1"), ("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS", "2"));
+            await using var chat = new ChatHarness();
+            // Without RunContinuationsAsynchronously, completing it frees the lookup slots before SetResult returns.
+            var stall = new TaskCompletionSource<GetUserSession>();
+            try
+            {
+                var stalled = chat.Start("A", lookup: stall.Task);
+                stalled.ExpectedFailure = true;
+
+                // A lookup in progress holds no stream slot: B still gets the only one.
+                var b = await chat.Connect("B");
+
+                // Lookups have their own bound: with two stalled, the next stream is refused before its lookup.
+                var stalledToo = chat.Start("C", lookup: stall.Task);
+                stalledToo.ExpectedFailure = true;
+                Assert.Contains("session checks", (await AssertRefused(chat.Start("D"), StatusCode.ResourceExhausted)).Status.Detail);
+
+                // The stalled streams give up after the handshake timeout.
+                foreach (var waiting in new[] { stalled, stalledToo })
+                {
+                    var timedOut = await Assert.ThrowsAsync<RpcException>(() => waiting.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+                    Assert.Equal(StatusCode.DeadlineExceeded, timedOut.StatusCode);
+                }
+
+                // Their lookup slots stay taken until the queries themselves finish, and then come back.
+                await AssertRefused(chat.Start("E"), StatusCode.ResourceExhausted);
+                stall.SetResult(null);
+                b.Complete();
+                await b.Running.WaitAsync(TimeSpan.FromSeconds(5));
+                await chat.Connect("F");
+            }
+            finally
+            {
+                stall.TrySetResult(null);
+            }
+        }
+
+        private static async Task<RpcException> AssertRefused(Connection connection, StatusCode status)
+        {
+            connection.ExpectedFailure = true;
+            var error = await Assert.ThrowsAsync<RpcException>(() => connection.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(status, error.StatusCode);
+            return error;
+        }
+
+        [Fact]
         public async Task AccountBudget_IsSharedAcrossStreams_AndSurvivesReconnect()
         {
             using var settings = new Settings(("OWS_GRPC_MSGS_PER_WINDOW", "20"), ("OWS_GRPC_RATE_WINDOW_SECONDS", "60"));
@@ -362,10 +441,13 @@ namespace OWSTests.Grpc
                 return connection;
             }
 
-            public Connection Start(string name, Guid? customer = null, Guid? user = null, bool firstFrame = true)
+            public Connection Start(string name, Guid? customer = null, Guid? user = null, bool firstFrame = true,
+                Task<GetUserSession> lookup = null)
             {
                 Guid session = Guid.NewGuid();
-                ((SessionRepository)(object)_users).Sessions[session] = new GetUserSession { SelectedCharacterName = name, UserGuid = user ?? Guid.NewGuid() };
+                var sessions = (SessionRepository)(object)_users;
+                sessions.Sessions[session] = new GetUserSession { SelectedCharacterName = name, UserGuid = user ?? Guid.NewGuid() };
+                if (lookup != null) sessions.Pending[session] = lookup;
                 var connection = new Connection();
                 _connections.Add(connection);
                 if (firstFrame) connection.Identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
@@ -402,8 +484,11 @@ namespace OWSTests.Grpc
         public class SessionRepository : DispatchProxy
         {
             public ConcurrentDictionary<Guid, GetUserSession> Sessions { get; } = new();
+            /// <summary>Sessions whose lookup answers only when the test completes the task.</summary>
+            public ConcurrentDictionary<Guid, Task<GetUserSession>> Pending { get; } = new();
             protected override object Invoke(MethodInfo method, object[] args) => method.Name == nameof(IUsersRepository.GetUserSession)
-                ? Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1])) : throw new NotSupportedException(method.Name);
+                ? Pending.GetValueOrDefault((Guid)args[1]) ?? Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1]))
+                : throw new NotSupportedException(method.Name);
         }
 
         // Acknowledge each frame on the next MoveNext, after Chat has processed it. Completing all
