@@ -526,9 +526,14 @@ stop arriving (the box or Alloy is down), and posts to Discord `#dev-observation
 ### Refused logins and API box host alerts
 
 Health checks stay green while chat or party refuses every stream, as in the 2026-10-18 chat outage. With
-session auth on (the default), each refused stream logs `grpc_session_rejected {Service} {Reason}` at Warning:
-`no_credentials` means the client sent no session (a client bug); `invalid_session` means the session is unknown,
-expired, or bound to another character. The log line has no session GUID and no IP.
+session auth on (the default), each refused stream logs `grpc_session_rejected {Service} {Reason} {Method} {Cause}` at
+Warning: `no_credentials` means the client sent no session (a client bug); `invalid_session` means the session is
+unknown, expired, or bound to another character. The alert groups by Service and Reason only. `Method` is the gRPC
+method (for example `/party.PartyApp/SendPartyMsg`). Party sets `Cause` to the check that refused the call:
+`no_credentials`, `customer_mismatch` (the body's customer GUID is not the session's), `session_missing_or_expired`,
+`character_mismatch` (the session has another character selected), or `no_actor` (the body names no acting character,
+such as a leader action with no `party_leader`). Chat and guild log `unclassified`. The log line has no session GUID
+and no IP.
 
 More alerts in folder `OWS API box`, same contact point. They live only in Grafana:
 

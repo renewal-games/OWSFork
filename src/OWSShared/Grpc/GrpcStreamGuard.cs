@@ -139,14 +139,42 @@ namespace OWSShared.Grpc
         }
 
         /// <summary>
-        /// Logs a refused stream as grpc_session_rejected, which a Grafana alert counts. no_credentials: the client sent
-        /// no session (a client bug); invalid_session: the session is unknown, expired, or another character's.
+        /// Logs a refused stream as grpc_session_rejected, which a Grafana alert counts by Service and Reason.
+        /// Reason: no_credentials, the client sent no session (a client bug); invalid_session, the session is unknown,
+        /// expired, or another character's. Method is the gRPC method, and Cause says which check refused the call
+        /// (see <see cref="RejectCause"/>), or "unclassified" when the caller does not say.
         /// </summary>
-        public static void LogRejected(ServerCallContext context, string service)
+        public static void LogRejected(ServerCallContext context, string service, RejectCause? cause = null)
         {
             string reason = TryReadCredentials(context, out _, out _) ? "invalid_session" : "no_credentials";
-            Log.Warning("grpc_session_rejected {Service} {Reason}", service, reason);
+            Log.Warning("grpc_session_rejected {Service} {Reason} {Method} {Cause}",
+                service, reason, context.Method, cause.HasValue ? CauseLabel(cause.Value) : "unclassified");
         }
+
+        /// <summary>Which session check refused a call. Logged as the Cause of grpc_session_rejected.</summary>
+        public enum RejectCause
+        {
+            /// <summary>The customerguid/usersessionguid metadata is missing or not a GUID.</summary>
+            NoCredentials,
+            /// <summary>The customer GUID in the request body is not the one in the metadata.</summary>
+            CustomerMismatch,
+            /// <summary>No session matches the metadata: it never existed, was logged out, or has expired.</summary>
+            SessionMissingOrExpired,
+            /// <summary>The session is live but its selected character is not the one the request names.</summary>
+            CharacterMismatch,
+            /// <summary>The request body names no acting character (for example a leader action with no party_leader).</summary>
+            NoActor
+        }
+
+        public static string CauseLabel(RejectCause cause) => cause switch
+        {
+            RejectCause.NoCredentials => "no_credentials",
+            RejectCause.CustomerMismatch => "customer_mismatch",
+            RejectCause.SessionMissingOrExpired => "session_missing_or_expired",
+            RejectCause.CharacterMismatch => "character_mismatch",
+            RejectCause.NoActor => "no_actor",
+            _ => "unclassified"
+        };
 
         private static Guid ReadGuid(ServerCallContext context, string headerName)
         {

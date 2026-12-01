@@ -1,13 +1,23 @@
 using System;
-using System.Collections.Generic;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using ChatServiceApp.Protos;
+using Google.Protobuf;
 using Grpc.Core;
+using Grpc.Net.Client;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using OWSChat.Service;
 using OWSData.Models.StoredProcs;
 using OWSData.Models.Composites;
@@ -242,6 +252,92 @@ namespace OWSTests.Grpc
             await chat.Finish();
             Assert.Empty(a.Written);
             Assert.Equal("from B", Assert.Single(b.Written).Chat.Text);
+        }
+
+        [Theory]
+        [InlineData("deleted")]
+        [InlineData("character")]
+        [InlineData("ban")]
+        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string change)
+        {
+            var users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
+            var sessions = ((SessionRepository)(object)users).Sessions;
+            var sanctions = DispatchProxy.Create<ISanctionsRepository, SanctionsRepository>();
+            Guid customer = Guid.NewGuid();
+            Guid sessionA = Guid.NewGuid();
+            Guid sessionB = Guid.NewGuid();
+            Guid userA = Guid.NewGuid();
+            sessions[sessionA] = new GetUserSession { SelectedCharacterName = "A", UserGuid = userA };
+            sessions[sessionB] = new GetUserSession { SelectedCharacterName = "B", UserGuid = Guid.NewGuid() };
+
+            // Kestrel delivers the final gRPC status while the client's request body is still open.
+            using IHost host = await new HostBuilder()
+                .ConfigureWebHost(web => web
+                    .UseKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2))
+                    .ConfigureServices(services =>
+                    {
+                        services.AddRouting();
+                        services.AddGrpc().AddServiceOptions<ChatService>(ChatService.ConfigureGrpc);
+                        services.AddSingleton(new ChatService(users, sanctions, new ChatLogWriter(null), null,
+                            Microsoft.Extensions.Options.Options.Create(new ChatSessionOptions { RecheckInterval = TimeSpan.FromMilliseconds(25) })));
+                    })
+                    .Configure(app =>
+                    {
+                        app.UseRouting();
+                        app.UseEndpoints(endpoints => endpoints.MapGrpcService<ChatService>());
+                    }))
+                .StartAsync();
+            var addresses = host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>();
+            using var channel = GrpcChannel.ForAddress(addresses.Addresses.Single());
+            TimeSpan timeout = TimeSpan.FromSeconds(5);
+
+            using var b = Connect(sessionB);
+            await b.RequestStream.WriteAsync(new ClientMessage { PlayerName = "B" });
+            await b.RequestStream.WriteAsync(General("ready"));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("ready", b.ResponseStream.Current.Chat.Text);
+
+            using var a = Connect(sessionA);
+            await a.RequestStream.WriteAsync(new ClientMessage { PlayerName = "A" });
+            await a.RequestStream.WriteAsync(General("one"));
+            Assert.True(await a.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("one", b.ResponseStream.Current.Chat.Text);
+
+            switch (change)
+            {
+                case "deleted": Assert.True(sessions.TryRemove(sessionA, out _)); break;
+                case "character": sessions[sessionA] = new GetUserSession { SelectedCharacterName = "Different character", UserGuid = userA }; break;
+                case "ban": ((SanctionsRepository)(object)sanctions).BannedUser = userA; break;
+            }
+
+            // A leaves its request stream open and sends no frame to trigger revalidation.
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() => a.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            var sendError = await Record.ExceptionAsync(() => a.RequestStream.WriteAsync(General("two")).WaitAsync(timeout));
+            Assert.True(sendError is InvalidOperationException or RpcException, $"Unexpected write result: {sendError}");
+
+            // B can still use chat, and its next message confirms that A's second message never arrived.
+            await b.RequestStream.WriteAsync(General("still connected"));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("still connected", b.ResponseStream.Current.Chat.Text);
+
+            AsyncDuplexStreamingCall<ClientMessage, ServerMessage> Connect(Guid session) =>
+                channel.CreateCallInvoker().AsyncDuplexStreamingCall(new Method<ClientMessage, ServerMessage>(
+                    MethodType.DuplexStreaming, "Chat.ChatApp", "Chat",
+                    Marshallers.Create(m => m.ToByteArray(), ClientMessage.Parser.ParseFrom),
+                    Marshallers.Create(m => m.ToByteArray(), ServerMessage.Parser.ParseFrom)),
+                    null, new CallOptions(new Metadata
+                    {
+                        { GrpcSessionAuth.CustomerGuidHeader, customer.ToString() },
+                        { GrpcSessionAuth.UserSessionGuidHeader, session.ToString() }
+                    }));
+
+            static ClientMessage General(string text) => new()
+            {
+                MesssageType = ChatType.MessageTypeGeneral,
+                Chat = new ClientMessageChat { Text = text }
+            };
         }
 
         private sealed class ChatHarness : IAsyncDisposable

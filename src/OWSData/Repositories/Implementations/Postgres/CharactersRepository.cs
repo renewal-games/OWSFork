@@ -1534,6 +1534,145 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
+        public async Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
+            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq)
+        {
+            if (operationId == Guid.Empty || updateCharacterInventory == null || updateCharacterQuests == null
+                || string.IsNullOrEmpty(customFieldName) || fieldValue == null)
+            {
+                return CharacterDataFail("bad_request");
+            }
+
+            using DbConnection conn = CreateConnection();
+            await conn.OpenAsync();
+            using DbTransaction tx = await conn.BeginTransactionAsync();
+            try
+            {
+                var parameters = new DynamicParameters();
+                parameters.Add("@CustomerGUID", customerGUID);
+                parameters.Add("@CharName", characterName);
+
+                CharNameLockRow character = await conn.QuerySingleOrDefaultAsync<CharNameLockRow>(
+                    PlayerShopQueries.LockCharacterByNameForUpdate,
+                    parameters,
+                    transaction: tx, commandType: CommandType.Text);
+
+                if (character == null)
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("bad_request");
+                }
+
+                // Read under the row lock, so a retry that races its own first attempt waits for it and replays it.
+                OperationResultView committed = await conn.QuerySingleOrDefaultAsync<OperationResultView>(
+                    PlayerShopQueries.GetOperation,
+                    new { OperationId = operationId, CustomerGUID = customerGUID },
+                    transaction: tx, commandType: CommandType.Text);
+                if (committed != null)
+                {
+                    await tx.RollbackAsync();
+                    return committed.OpType == RewardClaimOpType && !string.IsNullOrEmpty(committed.ResultJson)
+                        ? JsonSerializer.Deserialize<UpdateCharacterDataResponse>(committed.ResultJson)
+                        : CharacterDataFail("bad_request");
+                }
+
+                if (await IsStaleOwnerUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken))
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("stale_owner");
+                }
+
+                if (!expectedRevision.HasValue)
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("revision_required");
+                }
+
+                if (await SupersedingSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq) != null)
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("superseded");
+                }
+
+                if (expectedRevision.Value != character.EconomyRevision)
+                {
+                    await tx.RollbackAsync();
+                    UpdateCharacterDataResponse stale = CharacterDataFail("stale_revision");
+                    stale.NewEconomyRevision = character.EconomyRevision;
+                    return stale;
+                }
+
+                IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
+                    parameters,
+                    transaction: tx, commandType: CommandType.Text);
+                if (!inventoryIDs.Any())
+                {
+                    await tx.RollbackAsync();
+                    return CharacterDataFail("no_inventory");
+                }
+
+                parameters.Add("@CharInventoryID", inventoryIDs.First());
+                await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
+                    parameters,
+                    transaction: tx, commandType: CommandType.Text);
+                await InsertInventoryItems(conn, tx, customerGUID, inventoryIDs.First(), updateCharacterInventory);
+                await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevisionByName,
+                    parameters,
+                    transaction: tx, commandType: CommandType.Text);
+
+                foreach (UpdateCharacterQuest quest in updateCharacterQuests)
+                {
+                    var p = new DynamicParameters();
+                    p.Add("@CustomerGUID", customerGUID);
+                    p.Add("@CharName", characterName);
+                    p.Add("@QuestIDTag", quest.QuestIDTag);
+                    p.Add("@QuestJournalTagContainer", quest.QuestJournalTagContainer);
+                    p.Add("@CustomData", quest.CustomData);
+                    await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text);
+                }
+
+                await conn.ExecuteAsync(PostgresQueries.AddOrUpdateCharacterCustomDataField,
+                    new
+                    {
+                        CustomerGUID = customerGUID,
+                        CharacterID = character.CharacterID,
+                        CustomFieldName = customFieldName,
+                        FieldValue = fieldValue
+                    },
+                    transaction: tx, commandType: CommandType.Text);
+
+                var result = new UpdateCharacterDataResponse
+                {
+                    Success = true,
+                    ErrorMessage = "",
+                    ReasonCode = "",
+                    NewEconomyRevision = newRevision,
+                    InventorySaveSeq = saveSeq ?? 0
+                };
+                await conn.ExecuteAsync(PlayerShopQueries.InsertOperation,
+                    new
+                    {
+                        OperationId = operationId,
+                        CustomerGUID = customerGUID,
+                        OpType = RewardClaimOpType,
+                        ResultJson = JsonSerializer.Serialize(result)
+                    },
+                    transaction: tx, commandType: CommandType.Text);
+
+                await tx.CommitAsync();
+                return result;
+            }
+            catch
+            {
+                try { await tx.RollbackAsync(); } catch { /* connection already gone */ }
+                throw;
+            }
+        }
+
+        private const string RewardClaimOpType = "RewardClaim";
+
         private static UpdateCharacterDataResponse CharacterDataFail(string reasonCode) =>
             new UpdateCharacterDataResponse
             {
@@ -1674,7 +1813,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
             });
 
-        public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null)
+        public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false)
         {
             if (partyRequest == null)
             {
@@ -1752,6 +1891,16 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 if (partyRequest.PartyAction == PartyAction.MessageTypeCreate)
                 {
+                    if (requiresFormIntent && await connection.ExecuteAsync(
+                        @"DELETE FROM PartyFormCreateIntent
+                          WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
+                            AND MutationId = @MutationId AND RegistrationId = @RegistrationId",
+                        new { CustomerGUID = customerGUID, CharacterID = actorCharacterId.Value, MutationId = mutationId, RegistrationId = actorRegistration },
+                        transaction) != 1)
+                    {
+                        throw new InvalidOperationException("Party form create was not prepared.");
+                    }
+
                     int existingPartyCount = await connection.QuerySingleAsync<int>(
                         @"SELECT COUNT(*) FROM PartyMember WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID",
                         new { CustomerGUID = customerGUID, CharacterID = actorCharacterId.Value },
@@ -1948,6 +2097,86 @@ namespace OWSData.Repositories.Implementations.Postgres
                   WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
                   ORDER BY RegistrationOrder DESC LIMIT 1",
                 new { CustomerGUID = customerGUID, CharacterID = characterId }, transaction);
+
+        public async Task PreparePartyFormCreate(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
+        {
+            using DbConnection connection = CreateConnection();
+            await connection.OpenAsync();
+            using IDbTransaction transaction = connection.BeginTransaction();
+            int characterId = await GetCharacterId(connection, transaction, customerGUID, null, characterName)
+                ?? throw new InvalidOperationException("Party character was not found.");
+
+            await LockPartyMutation(connection, transaction, customerGUID, mutationId);
+            await LockPartyMutationParticipant(connection, transaction, characterId);
+            if (await ReadPartyMutationRegistration(connection, transaction, customerGUID, characterId) != registrationId
+                || (await GetPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId)).HasValue)
+            {
+                throw new InvalidOperationException("Party form create is no longer valid.");
+            }
+
+            int recorded = await connection.ExecuteAsync(
+                @"INSERT INTO PartyFormCreateIntent (CustomerGUID, CharacterID, MutationId, RegistrationId)
+                  VALUES (@CustomerGUID, @CharacterID, @MutationId, @RegistrationId)
+                  ON CONFLICT (CustomerGUID, CharacterID, MutationId) DO UPDATE SET RegistrationId = EXCLUDED.RegistrationId
+                  WHERE PartyFormCreateIntent.RegistrationId = EXCLUDED.RegistrationId",
+                new { CustomerGUID = customerGUID, CharacterID = characterId, MutationId = mutationId, RegistrationId = registrationId },
+                transaction);
+            if (recorded != 1)
+            {
+                throw new InvalidOperationException("Party form create belongs to another registration.");
+            }
+            transaction.Commit();
+        }
+
+        public async Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId)
+        {
+            using DbConnection connection = CreateConnection();
+            return await connection.QueryAsync<Guid>(
+                @"SELECT intent.MutationId
+                  FROM PartyFormCreateIntent intent
+                  INNER JOIN Characters c ON c.CustomerGUID = intent.CustomerGUID AND c.CharacterID = intent.CharacterID
+                  WHERE intent.CustomerGUID = @CustomerGUID AND LOWER(c.CharName) = LOWER(@CharacterName)
+                    AND @RegistrationId = (
+                        SELECT RegistrationId FROM PartyMutationRegistration
+                        WHERE CustomerGUID = intent.CustomerGUID AND CharacterID = intent.CharacterID
+                        ORDER BY RegistrationOrder DESC LIMIT 1
+                    )
+                    AND (intent.RegistrationId <> @RegistrationId OR EXISTS (
+                        SELECT 1 FROM PartyMutationReceipt receipt
+                        WHERE receipt.CustomerGUID = intent.CustomerGUID AND receipt.CharacterID = intent.CharacterID
+                          AND receipt.MutationId = intent.MutationId AND NOT receipt.Committed
+                    ))",
+                new { CustomerGUID = customerGUID, CharacterName = characterName, RegistrationId = registrationId });
+        }
+
+        public async Task AcknowledgePartyFormCancellation(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
+        {
+            using DbConnection connection = CreateConnection();
+            await connection.OpenAsync();
+            using IDbTransaction transaction = connection.BeginTransaction();
+            int characterId = await GetCharacterId(connection, transaction, customerGUID, null, characterName)
+                ?? throw new InvalidOperationException("Party character was not found.");
+
+            await LockPartyMutation(connection, transaction, customerGUID, mutationId);
+            await LockPartyMutationParticipant(connection, transaction, characterId);
+            if (await ReadPartyMutationRegistration(connection, transaction, customerGUID, characterId) != registrationId)
+            {
+                throw new InvalidOperationException("Party form acknowledgment needs the current registration.");
+            }
+
+            bool? committed = await GetPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId);
+            int removed = await connection.ExecuteAsync(
+                @"DELETE FROM PartyFormCreateIntent
+                  WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND MutationId = @MutationId
+                    AND (RegistrationId <> @RegistrationId OR @Canceled)",
+                new { CustomerGUID = customerGUID, CharacterID = characterId, MutationId = mutationId,
+                    RegistrationId = registrationId, Canceled = committed == false }, transaction);
+            if (removed == 1 && !committed.HasValue)
+            {
+                await RecordPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId, false);
+            }
+            transaction.Commit();
+        }
 
         public async Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName)
         {

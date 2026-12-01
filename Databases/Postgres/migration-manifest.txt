@@ -62,3 +62,4 @@ SamsaraUpdates/AddInventorySaveSeq_2026-11-14.sql
 SamsaraUpdates/PartyMutationReceipts_2026-11-26.sql
 SamsaraUpdates/PartyMutationRegistration_2026-11-26.sql
 SamsaraUpdates/AddForaasAIMap_2026-11-28.sql
+SamsaraUpdates/PartyFormCreateIntent_2026-11-26.sql

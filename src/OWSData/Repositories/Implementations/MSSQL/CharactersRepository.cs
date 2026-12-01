@@ -615,6 +615,13 @@ namespace OWSData.Repositories.Implementations.MSSQL
             throw new NotSupportedException("UpdateCharacterData's single-transaction save is only implemented for Postgres.");
         }
 
+        public Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
+            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq)
+        {
+            throw new NotSupportedException("CommitRewardClaim is only implemented for Postgres.");
+        }
+
         // Durability half of the Postgres fix: the DELETE-then-INSERT rewrite runs in one
         // transaction so a failure mid-loop cannot leave a truncated bag. The economy-revision
         // protocol is Postgres-only (Characters.EconomyRevision ships in the PlayerShops migration),
@@ -809,10 +816,19 @@ namespace OWSData.Repositories.Implementations.MSSQL
         public Task<long> RegisterPartyMutationParticipant(Guid customerGUID, string characterName, Guid registrationId, CancellationToken cancellationToken)
             => throw new NotSupportedException("Party mutation registration requires PostgreSQL.");
 
+        public Task PreparePartyFormCreate(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
+            => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
+
+        public Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId)
+            => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
+
+        public Task AcknowledgePartyFormCancellation(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
+            => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
+
         public Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName)
             => throw new NotSupportedException("Party mutation receipts require PostgreSQL.");
 
-        public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null)
+        public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false)
         {
             if (mutationId.HasValue)
             {

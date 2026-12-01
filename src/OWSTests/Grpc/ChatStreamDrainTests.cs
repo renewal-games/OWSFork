@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.IO.Pipelines;
+using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,7 +14,9 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
-using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OWSChat.Service;
@@ -25,8 +29,9 @@ namespace OWSTests.Grpc
 {
     /// <summary>
     /// A revoked stream must not end its call while a response write is still in flight. Runs the real service
-    /// over an in-process HTTP/2 host with session auth on; one peer's response flushes are held open to stand
-    /// in for a client that has stopped reading.
+    /// over a loopback Kestrel HTTP/2 host with session auth on; one peer's response flushes are held open to
+    /// stand in for a client that has stopped reading. Kestrel, as in production: a stream ends while its client's
+    /// request body is still open, which the in-memory test server rejects.
     /// </summary>
     [Collection(SessionAuthEnvironmentCollection.Name)]
     public class ChatStreamDrainTests : IDisposable
@@ -138,7 +143,7 @@ namespace OWSTests.Grpc
                 string gated = harness.SessionB.ToString();
                 harness._host = new HostBuilder()
                     .ConfigureWebHost(web => web
-                        .UseTestServer()
+                        .UseKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2))
                         .ConfigureServices(services =>
                         {
                             services.AddRouting();
@@ -164,10 +169,8 @@ namespace OWSTests.Grpc
                         }))
                     .Build();
                 await harness._host.StartAsync();
-                harness._channel = GrpcChannel.ForAddress("http://localhost", new GrpcChannelOptions
-                {
-                    HttpHandler = harness._host.GetTestServer().CreateHandler()
-                });
+                var addresses = harness._host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>();
+                harness._channel = GrpcChannel.ForAddress(addresses.Addresses.Single());
                 return harness;
             }
 

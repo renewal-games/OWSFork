@@ -24,6 +24,14 @@ namespace OWSChat.Service
         private static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(1);
         // CancelAfter rejects delays over int.MaxValue ms; a deadline further away than that is left to later checks.
         private static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(int.MaxValue);
+        // Consecutive failed revalidation lookups after which a stream is closed as unverifiable.
+        private const int MaxLookupFailures = 3;
+
+        private static readonly Status InvalidSession = new(StatusCode.Unauthenticated, "Invalid session for chat.");
+        private static readonly Status ExpiredSession = new(StatusCode.Unauthenticated, "Chat session expired.");
+        // The session may still be valid, so close with a retryable status: Unauthenticated tells the client its
+        // login was rejected and stops it reconnecting.
+        private static readonly Status UnverifiableSession = new(StatusCode.Unavailable, "Unable to verify chat session; reconnect.");
 
         /// <summary>
         /// Longest chat text, in UTF-16 chars after trimming, that the server fans out. The Unreal client
@@ -57,9 +65,12 @@ namespace OWSChat.Service
             public string Name;
             public Guid? CustomerGuid;
             public Guid? UserGuid;
-            public Sanction Mute;
-            public Guid SessionGuid;
+            public Guid? UserSessionGuid;
             public DateTime? ExpiresAt;
+            public Sanction Mute;
+            // The transport write itself, kept so the handler can wait for it: cancelling only the wait around a
+            // write the peer is not reading leaves it in flight, and the handler must not return before it ends.
+            public Task PendingWrite = Task.CompletedTask;
             public Channel<ServerMessage> Outbox = Channel.CreateBounded<ServerMessage>(new BoundedChannelOptions(128)
             {
                 SingleReader = true,
@@ -102,59 +113,78 @@ namespace OWSChat.Service
                 throw new RpcException(new Status(StatusCode.ResourceExhausted, "Chat connection limit reached."));
 
             // With session auth on, the stream speaks as the session's character, not the name the client sends.
-            string sessionCharacterName = null;
-            GetUserSession session = null;
-            Guid customerGuid = Guid.Empty;
+            var me = new Client();
             if (GrpcSessionAuth.IsRequired)
             {
-                (session, customerGuid) = await GetSession(context);
-                sessionCharacterName = session?.SelectedCharacterName?.Trim();
-                if (string.IsNullOrEmpty(sessionCharacterName))
+                if (GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
                 {
-                    GrpcSessionAuth.LogRejected(context, "chat");
-                    throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
+                    var session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
+                    me.Name = session?.SelectedCharacterName?.Trim();
+                    me.UserGuid = session?.UserGuid;
+                    me.CustomerGuid = customerGuid;
+                    me.UserSessionGuid = userSessionGuid;
+                    me.ExpiresAt = session?.ExpiresAt;
                 }
+
+                if (!me.UserGuid.HasValue || string.IsNullOrEmpty(me.Name) || me.ExpiresAt <= DateTime.UtcNow ||
+                    !await RefreshSanctions(me, context.CancellationToken))
+                    throw Reject(context, InvalidSession);
             }
 
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
+            Task<Status?> sessionCheck = me.UserSessionGuid.HasValue
+                ? CheckSessionLifetime(me, lifetime)
+                : Task.FromResult<Status?>(null);
+            Status? ended;
+            try
+            {
+                await RouteChat(requestStream, responseStream, me, context, lifetime.Token);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+                // The call ended or its session was invalidated.
+            }
+            finally
+            {
+                lifetime.Cancel();
+                ended = await sessionCheck;
+            }
+
+            if (ended is Status status)
+                throw status.StatusCode == StatusCode.Unauthenticated ? Reject(context, status) : new RpcException(status);
+        }
+
+        private async Task RouteChat(IAsyncStreamReader<ClientMessage> requestStream,
+            IServerStreamWriter<ServerMessage> responseStream, Client me, ServerCallContext context,
+            CancellationToken streamCancellation)
+        {
+            CancellationToken callCancellation = context.CancellationToken;
+
             // The first frame identifies the client and is not broadcast as chat.
-            if (!await requestStream.MoveNext())
+            // Cancel our wait independently of the transport so gRPC can send the final status.
+            if (!await requestStream.MoveNext(callCancellation).WaitAsync(streamCancellation))
                 return;
 
+            streamCancellation.ThrowIfCancellationRequested();
             var first = requestStream.Current;
             if (string.IsNullOrWhiteSpace(first.PlayerName))
                 return;
 
-            var me = new Client
-            {
-                Name = sessionCharacterName ?? first.PlayerName.Trim(),
-                CustomerGuid = session != null ? customerGuid : null,
-                UserGuid = session?.UserGuid,
-                ExpiresAt = session?.ExpiresAt
-            };
-            if (session != null)
-            {
-                GrpcSessionAuth.TryReadCredentials(context, out _, out me.SessionGuid);
-                await ValidateSession(me, context.CancellationToken);
-            }
+            me.Name ??= first.PlayerName.Trim();
             _clients.TryAdd(responseStream, me);
 
             // Per-connection message rate limit; over-limit messages are dropped, not broadcast.
             GrpcStreamGuard.MessageRateLimiter rateLimiter = GrpcStreamGuard.CreateMessageRateLimiter();
 
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
-            Task validationLoop = session == null ? Task.CompletedTask : Revalidate(me, stop);
-            // The transport write itself, kept so the handler can wait for it: cancelling only the wait around a
-            // write the peer is not reading leaves it in flight, and the handler must not return before it ends.
-            Task pendingWrite = Task.CompletedTask;
             var writerLoop = Task.Run(async () =>
             {
                 try
                 {
-                    await foreach (var msg in me.Outbox.Reader.ReadAllAsync(stop.Token))
+                    await foreach (var msg in me.Outbox.Reader.ReadAllAsync(streamCancellation))
                     {
-                        stop.Token.ThrowIfCancellationRequested();
-                        pendingWrite = responseStream.WriteAsync(msg);
-                        await pendingWrite.WaitAsync(stop.Token);
+                        streamCancellation.ThrowIfCancellationRequested();
+                        me.PendingWrite = responseStream.WriteAsync(msg);
+                        await me.PendingWrite.WaitAsync(streamCancellation);
                     }
                 }
                 catch
@@ -165,28 +195,21 @@ namespace OWSChat.Service
 
             try
             {
-                await foreach (var incoming in requestStream.ReadAllAsync(stop.Token))
+                while (await requestStream.MoveNext(callCancellation).WaitAsync(streamCancellation))
                 {
-                    stop.Token.ThrowIfCancellationRequested();
+                    streamCancellation.ThrowIfCancellationRequested();
                     if (!rateLimiter.Allow())
                         continue;
 
-                    await BroadcastFrom(incoming, me, stop.Token);
+                    await BroadcastFrom(requestStream.Current, me, streamCancellation).WaitAsync(streamCancellation);
                 }
-            }
-            catch (OperationCanceledException) when (validationLoop.IsFaulted)
-            {
-                await validationLoop;
             }
             finally
             {
                 _clients.TryRemove(responseStream, out _);
                 me.Outbox.Writer.TryComplete();
                 await writerLoop;
-                stop.Cancel();
-                await DrainPendingWrite(pendingWrite, context);
-                try { await validationLoop; }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                await DrainPendingWrite(me.PendingWrite, context);
             }
         }
 
@@ -211,94 +234,118 @@ namespace OWSChat.Service
             }
         }
 
-        private async Task<(GetUserSession Session, Guid CustomerGuid)> GetSession(ServerCallContext context)
+        /// <summary>
+        /// Re-reads the stream's session and sanctions every recheck interval and ends the stream at its known
+        /// expiry. Runs independently of incoming messages so idle listeners lose access as well. Cancels
+        /// <paramref name="lifetime"/> and returns the status to end the call with, or null once the call ends.
+        /// </summary>
+        private async Task<Status?> CheckSessionLifetime(Client client, CancellationTokenSource lifetime)
         {
-            if (!GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
-                return (null, Guid.Empty);
-
-            var session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
-            if (session == null || !session.UserGuid.HasValue || session.ExpiresAt <= DateTime.UtcNow)
-                return (null, Guid.Empty);
-
-            return (session, customerGuid);
-        }
-
-        private async Task ValidateSession(Client client, CancellationToken cancellationToken)
-        {
-            var session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.SessionGuid)
-                .WaitAsync(LookupTimeout, cancellationToken);
-            if (session == null || session.ExpiresAt <= DateTime.UtcNow || session.UserGuid != client.UserGuid ||
-                !string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
-                throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
-
-            var sanctions = await _sanctionsRepository.GetActive(client.CustomerGuid.Value, client.UserGuid.Value)
-                .WaitAsync(LookupTimeout, cancellationToken);
-            if (sanctions.Ban != null)
-                throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
-            client.ExpiresAt = session.ExpiresAt;
-            client.Mute = sanctions.Mute;
-        }
-
-        // Runs independently of incoming messages so idle listeners lose access as well.
-        private async Task Revalidate(Client client, CancellationTokenSource stop)
-        {
-            int failures = 0;
+            CancellationToken stop = lifetime.Token;
             try
             {
-                // The lookup cadence runs on a monotonic clock and the session deadline on the wall clock.
-                // A timer can fire slightly before the deadline it was set for, so a wait that ends early
-                // just waits again (at least 1 ms, since Task.Delay truncates sub-millisecond delays to 0)
-                // and spends no lookup before the interval is really up.
-                var sinceLookup = Stopwatch.StartNew();
-                while (true)
-                {
-                    var untilExpiry = client.ExpiresAt.HasValue ? client.ExpiresAt.Value - DateTime.UtcNow : TimeSpan.MaxValue;
-                    if (untilExpiry <= TimeSpan.Zero)
-                        throw new RpcException(new Status(StatusCode.Unauthenticated, "Chat session expired."));
-
-                    var untilLookup = _recheckInterval - sinceLookup.Elapsed;
-                    if (untilLookup > TimeSpan.Zero)
-                    {
-                        var delay = untilExpiry < untilLookup ? untilExpiry : untilLookup;
-                        await Task.Delay(delay < MinimumWait ? MinimumWait : delay, stop.Token);
-                        continue;
-                    }
-
-                    sinceLookup.Restart();
-                    // The known deadline holds while a lookup is in flight, so a slow lookup cannot carry the
-                    // stream past it. CancelAfter's timer is monotonic and may fire slightly early.
-                    using var lookup = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-                    if (untilExpiry < MaxTimerDelay)
-                        lookup.CancelAfter(untilExpiry < MinimumWait ? MinimumWait : untilExpiry);
-                    try
-                    {
-                        await ValidateSession(client, lookup.Token);
-                        failures = 0;
-                    }
-                    catch (OperationCanceledException) when (lookup.IsCancellationRequested && !stop.IsCancellationRequested)
-                    {
-                        DateTime deadline = client.ExpiresAt.Value;
-                        while (DateTime.UtcNow < deadline)
-                            await Task.Delay(MinimumWait, stop.Token);
-                        throw new RpcException(new Status(StatusCode.Unauthenticated, "Chat session expired."));
-                    }
-                    catch (Exception ex) when (ex is not RpcException && ex is not OperationCanceledException)
-                    {
-                        // Bound access during a lookup outage; a hung lookup also counts as a failure. The session
-                        // may still be valid, so close with a retryable status: Unauthenticated tells the client
-                        // its login was rejected and stops it reconnecting.
-                        if (++failures >= 3)
-                            throw new RpcException(new Status(StatusCode.Unavailable, "Unable to verify chat session; reconnect."));
-                    }
-                }
+                Status ended = await Revalidate(client, stop);
+                lifetime.Cancel();
+                return ended;
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+                return null;
             }
             catch
             {
-                stop.Cancel();
+                // Never leave a stream running unchecked.
+                lifetime.Cancel();
                 throw;
             }
         }
 
+        private async Task<Status> Revalidate(Client client, CancellationToken stop)
+        {
+            int failures = 0;
+            // The lookup cadence runs on a monotonic clock and the session deadline on the wall clock.
+            // A timer can fire slightly before the deadline it was set for, so a wait that ends early
+            // just waits again (at least 1 ms, since Task.Delay truncates sub-millisecond delays to 0)
+            // and spends no lookup before the interval is really up.
+            var sinceLookup = Stopwatch.StartNew();
+            while (true)
+            {
+                var untilExpiry = client.ExpiresAt.HasValue ? client.ExpiresAt.Value - DateTime.UtcNow : TimeSpan.MaxValue;
+                if (untilExpiry <= TimeSpan.Zero)
+                    return ExpiredSession;
+
+                var untilLookup = _recheckInterval - sinceLookup.Elapsed;
+                if (untilLookup > TimeSpan.Zero)
+                {
+                    var delay = untilExpiry < untilLookup ? untilExpiry : untilLookup;
+                    await Task.Delay(delay < MinimumWait ? MinimumWait : delay, stop);
+                    continue;
+                }
+
+                sinceLookup.Restart();
+                // The known deadline holds while a lookup is in flight, so a slow lookup cannot carry the
+                // stream past it. CancelAfter's timer is monotonic and may fire slightly early.
+                using var lookup = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                if (untilExpiry < MaxTimerDelay)
+                    lookup.CancelAfter(untilExpiry < MinimumWait ? MinimumWait : untilExpiry);
+                try
+                {
+                    if (!await IsStillAuthorized(client, lookup.Token))
+                        return InvalidSession;
+                    failures = 0;
+                }
+                catch (OperationCanceledException) when (lookup.IsCancellationRequested && !stop.IsCancellationRequested)
+                {
+                    DateTime deadline = client.ExpiresAt.Value;
+                    while (DateTime.UtcNow < deadline)
+                        await Task.Delay(MinimumWait, stop);
+                    return ExpiredSession;
+                }
+                catch (Exception) when (!stop.IsCancellationRequested)
+                {
+                    // Bound access during a lookup outage; a hung lookup also counts as a failure.
+                    if (++failures >= MaxLookupFailures)
+                        return UnverifiableSession;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Whether the stream's session still exists, is unexpired and still belongs to the same user and
+        /// character, and the account is not banned. Refreshes the known expiry and mute on success.
+        /// </summary>
+        private async Task<bool> IsStillAuthorized(Client client, CancellationToken cancellationToken)
+        {
+            var session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value)
+                .WaitAsync(LookupTimeout, cancellationToken);
+            if (session == null || session.ExpiresAt <= DateTime.UtcNow || session.UserGuid != client.UserGuid ||
+                !string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+                return false;
+
+            if (!await RefreshSanctions(client, cancellationToken))
+                return false;
+            client.ExpiresAt = session.ExpiresAt;
+            return true;
+        }
+
+        /// <summary>Reads the account's sanctions: false if it is banned, otherwise records its mute.</summary>
+        private async Task<bool> RefreshSanctions(Client client, CancellationToken cancellationToken)
+        {
+            var sanctions = await _sanctionsRepository.GetActive(client.CustomerGuid.Value, client.UserGuid.Value)
+                .WaitAsync(LookupTimeout, cancellationToken);
+            if (sanctions.Ban != null)
+                return false;
+            client.Mute = sanctions.Mute;
+            return true;
+        }
+
+        private static RpcException Reject(ServerCallContext context, Status status)
+        {
+            GrpcSessionAuth.LogRejected(context, "chat");
+            return new RpcException(status);
+        }
+
+        /// <summary>The sender's active mute, as last read by the stream's session check.</summary>
         private static Sanction GetActiveMute(Client sender)
         {
             Sanction mute = sender.Mute;
@@ -379,6 +426,7 @@ namespace OWSChat.Service
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 if (rejection != null)
                 {
                     LogChat(sender, messageType, recipientName, text, dropped: true);

@@ -68,6 +68,12 @@ namespace OWSData.Repositories.Interfaces
         Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null);
+        // A dialogue reward claim: the whole bag, quest rows and one custom data field in one transaction, all or
+        // nothing. expectedRevision is required and every bag refusal (revision_required, superseded, stale_revision)
+        // refuses the whole claim. operationId makes a retry safe: a committed claim replays its stored result.
+        Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
+            IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
+            string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq);
         // Absolute wallet write. expectedRevision is opt-in, mirroring UpdateCharacterInventory: pass the
         // Characters.EconomyRevision the wallet was computed from to have a stale copy rejected instead of
         // undoing a shop transaction that committed in the meantime; pass null for legacy last-write-wins.
@@ -86,8 +92,11 @@ namespace OWSData.Repositories.Interfaces
         Task AddQuestListToDatabase(Guid customerGUID, IEnumerable<AddQuestListToDabase> addQuestListToDabase);
         Task<IEnumerable<GetQuestsFromDb>> GetQuestsFromDatabase(Guid customerGUID);
 
-        Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null);
+        Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false);
         Task<long> RegisterPartyMutationParticipant(Guid customerGUID, string characterName, Guid registrationId, CancellationToken cancellationToken);
+        Task PreparePartyFormCreate(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId);
+        Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId);
+        Task AcknowledgePartyFormCancellation(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId);
         Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName);
         Task<PartyToSend> GetInitialPartySettings(Guid customerGUID, string charName);
 
