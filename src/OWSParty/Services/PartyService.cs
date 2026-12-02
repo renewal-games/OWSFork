@@ -388,14 +388,14 @@ namespace OWSParty.Service
                 _ => request.PartyMembers
             };
 
-            await BroadcastToMembers(removedPartyMembers, removedParty);
-
-            if (request.PartyAction == PartyAction.MessageTypeDismiss)
+            // The change is already committed. Survivors go first: a removed member is often the one whose
+            // stream is closing (they disconnected or zoned), and their stale roster matters least.
+            if (request.PartyAction != PartyAction.MessageTypeDismiss)
             {
-                return;
+                await BroadcastToMembers(party.PartyMembers, party);
             }
 
-            await BroadcastToMembers(party.PartyMembers, party);
+            await BroadcastToMembers(removedPartyMembers, removedParty);
         }
 
         // Only party_info.party_name is applied. Description, exp and loot distribution reach the same
@@ -463,7 +463,10 @@ namespace OWSParty.Service
 
         // A member with no registered RegisterParty stream is skipped, and the caller still sees the
         // action succeed — the roster simply never reaches them. Log it: silence here is the reason a
-        // working party action looks like nothing happened.
+        // working party action looks like nothing happened. A write that fails (a stream closing
+        // mid-write, or the roster re-read throwing) is logged the same way and does not fail the
+        // broadcast: the party change is already committed, and one dead stream must not stop the
+        // caller's other broadcasts or turn the action into an error.
         public static async Task BroadcastPartyUpdate(IEnumerable<PartyMemberInfo> partyMembers, PartyToSend message, ILogger logger = null)
         {
             List<Task> partyTasks = new List<Task>();
@@ -482,7 +485,7 @@ namespace OWSParty.Service
                     continue;
                 }
 
-                partyTasks.Add(client.WriteAsync(message, rosterUpdate: true));
+                partyTasks.Add(WritePartyUpdate(client, partyMember.CharName, message, logger));
             }
 
             if (unreachableMembers.Count > 0)
@@ -496,6 +499,19 @@ namespace OWSParty.Service
             }
 
             await Task.WhenAll(partyTasks);
+        }
+
+        private static async Task WritePartyUpdate(ClientInfo client, string charName, PartyToSend message, ILogger logger)
+        {
+            try
+            {
+                await client.WriteAsync(message, rosterUpdate: true);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex, "Party {PartyAction} update not delivered to {CharName}: the party stream write failed.",
+                    message.PartyAction, charName);
+            }
         }
 
         private static Guid ValidateCustomerGuid(PartyToSend request)
