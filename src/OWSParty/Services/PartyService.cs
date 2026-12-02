@@ -124,18 +124,22 @@ namespace OWSParty.Service
             GrpcSessionAuth.RejectCause? invalidSession;
             try
             {
+                // Startup reads and writes stop at the stream lifetime too, so a session invalidated while a
+                // read is pending ends the call without waiting for the read or writing what it returned.
+                CancellationToken streamOpen = lifetime.Token;
                 PartyAction snapshotAction = PartyAction.MessageTypeInitialRestore;
                 if (mutationId.HasValue)
                 {
-                    bool committed = await _charactersRepository.ResolvePartyMutation(parsedCustomerGuid, mutationId.Value, userName);
+                    bool committed = await _charactersRepository.ResolvePartyMutation(parsedCustomerGuid, mutationId.Value, userName)
+                        .WaitAsync(streamOpen);
                     snapshotAction = committed ? PartyAction.MessageTypeMutationCommitted : PartyAction.MessageTypeMutationCanceled;
                 }
 
                 PartyToSend party;
                 do
                 {
-                    lifetime.Token.ThrowIfCancellationRequested();
-                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName);
+                    streamOpen.ThrowIfCancellationRequested();
+                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName).WaitAsync(streamOpen);
                 }
                 while (!clientInfo.TryFinishSnapshot());
 
@@ -143,25 +147,31 @@ namespace OWSParty.Service
                 {
                     party ??= new PartyToSend { CustomerGuid = parsedCustomerGuid.ToString() };
                     party.PartyAction = snapshotAction;
-                    await responseStream.WriteAsync(party).WaitAsync(lifetime.Token);
+                    await WriteStartup(party);
                 }
                 else if (party != null && party.PartyMembers.Count != 0)
                 {
-                    await responseStream.WriteAsync(party).WaitAsync(lifetime.Token);
+                    await WriteStartup(party);
                 }
 
                 if (recoversForms)
                 {
                     foreach (Guid canceled in await _charactersRepository.GetCanceledPartyFormCreates(
-                        parsedCustomerGuid, userName, registration.Value))
+                        parsedCustomerGuid, userName, registration.Value).WaitAsync(streamOpen))
                     {
-                        await responseStream.WriteAsync(new PartyToSend
+                        await WriteStartup(new PartyToSend
                         {
                             CustomerGuid = parsedCustomerGuid.ToString(),
                             PartyAction = PartyAction.MessageTypeFormCanceled,
                             PartyInfo = new PartyInfo { PartyGuid = canceled.ToString() }
-                        }).WaitAsync(lifetime.Token);
+                        });
                     }
+                }
+
+                Task WriteStartup(PartyToSend message)
+                {
+                    streamOpen.ThrowIfCancellationRequested();
+                    return responseStream.WriteAsync(message).WaitAsync(streamOpen);
                 }
 
                 clientInfo.ReleaseSnapshotWriter();
