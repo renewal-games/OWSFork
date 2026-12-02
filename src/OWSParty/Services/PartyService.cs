@@ -388,14 +388,18 @@ namespace OWSParty.Service
                 _ => request.PartyMembers
             };
 
-            // The change is already committed. Survivors go first: a removed member is often the one whose
-            // stream is closing (they disconnected or zoned), and their stale roster matters least.
-            if (request.PartyAction != PartyAction.MessageTypeDismiss)
+            // Removed members go first and the authoritative roster last: the database resolves a kick target
+            // by GUID or name, so a request's target name can still be a survivor, and a stream without
+            // snapshot support forwards both messages as sent. A failed write is logged in
+            // BroadcastPartyUpdate rather than thrown, so the survivor broadcast always runs.
+            await BroadcastToMembers(removedPartyMembers, removedParty);
+
+            if (request.PartyAction == PartyAction.MessageTypeDismiss)
             {
-                await BroadcastToMembers(party.PartyMembers, party);
+                return;
             }
 
-            await BroadcastToMembers(removedPartyMembers, removedParty);
+            await BroadcastToMembers(party.PartyMembers, party);
         }
 
         // Only party_info.party_name is applied. Description, exp and loot distribution reach the same

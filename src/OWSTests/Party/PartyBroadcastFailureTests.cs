@@ -86,6 +86,62 @@ namespace OWSTests.Party
             }
         }
 
+        // The database resolves a kick target by GUID or name, so the request can name a member who stays
+        // in the party while the GUID removes someone else. That member's stream is then in both recipient
+        // groups; a stream without snapshot support forwards both messages as sent, so the authoritative
+        // roster must be the one that arrives last.
+        [Fact]
+        public async Task KickTargetNameStillInParty_LegacyStreamEndsOnSurvivorRoster()
+        {
+            using PartySessionAuthTests.SessionAuthFlag flag = new PartySessionAuthTests.SessionAuthFlag(false);
+            string suffix = Guid.NewGuid().ToString("N");
+            string leaderName = "Leader" + suffix;
+            string survivorName = "Survivor" + suffix;
+            string partyGuid = Guid.NewGuid().ToString();
+
+            PartyToSend remaining = new PartyToSend
+            {
+                CustomerGuid = CustomerGuid.ToString(),
+                PartyInfo = new PartyInfo { PartyGuid = partyGuid }
+            };
+            remaining.PartyMembers.Add(new PartyMemberInfo { CharName = leaderName, PartyLeader = true });
+            remaining.PartyMembers.Add(new PartyMemberInfo { CharName = survivorName });
+
+            ICharactersRepository characters = FakeRepository.Create<ICharactersRepository>((method, args) =>
+            {
+                Assert.Equal(nameof(ICharactersRepository.LeaveParty), method.Name);
+                return Task.FromResult(remaining.Clone());
+            });
+            IUsersRepository users = FakeRepository.Create<IUsersRepository>((method, args) => throw new NotSupportedException());
+            PartyService service = new PartyService(characters, users, new HeaderCustomerGUID(), NullLogger<PartyService>.Instance);
+
+            RecordingStreamWriter survivorStream = new RecordingStreamWriter();
+            ClientInfo survivor = Register(survivorName, survivorStream);
+
+            PartyToSend request = new PartyToSend
+            {
+                CustomerGuid = CustomerGuid.ToString(),
+                PartyAction = PartyAction.MessageTypeKick,
+                PartyInfo = new PartyInfo { PartyGuid = partyGuid }
+            };
+            request.PartyMembers.Add(new PartyMemberInfo { CharName = leaderName, PartyLeader = true });
+            request.PartyMembers.Add(new PartyMemberInfo { CharName = survivorName, CharGuid = Guid.NewGuid().ToString() });
+
+            try
+            {
+                await service.SendPartyMsg(request, new TestServerCallContext());
+
+                Assert.Equal(2, survivorStream.Messages.Count);
+                PartyToSend last = survivorStream.Messages[^1];
+                Assert.Equal(partyGuid, last.PartyInfo?.PartyGuid);
+                Assert.Equal(new[] { leaderName, survivorName }, Names(last));
+            }
+            finally
+            {
+                Unregister(survivorName, survivor);
+            }
+        }
+
         private static ClientInfo Register(string name, IServerStreamWriter<PartyToSend> stream)
         {
             ClientInfo client = new ClientInfo { Id = name, UserName = name, ServerStreamWriter = stream };
