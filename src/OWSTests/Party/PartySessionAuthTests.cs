@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
@@ -227,6 +228,207 @@ namespace OWSTests.Party
             log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", expectedCause);
         }
 
+        // Logout or the 72h cutoff removes the session; selecting another character changes its name. Either way
+        // an open RegisterParty stream must end on its own, without the transport cancelling the call.
+        [Theory]
+        [InlineData(null, "session_missing_or_expired")]
+        [InlineData("Different character", "character_mismatch")]
+        public async Task SessionAuthOn_SessionInvalidatedWhileIdle_EndsRegisterPartyAndStopsDelivery(string newCharacterName, string expectedCause)
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            TimeSpan timeout = TimeSpan.FromSeconds(5);
+            string name = "Stale-" + Guid.NewGuid().ToString("N");
+            string asker = "Asker-" + Guid.NewGuid().ToString("N");
+            Guid user = Guid.NewGuid();
+            Guid staleSession = Guid.NewGuid();
+            Guid replacementSession = Guid.NewGuid();
+            Guid askerSession = Guid.NewGuid();
+            ConcurrentDictionary<Guid, GetUserSession> sessions = new ConcurrentDictionary<Guid, GetUserSession>();
+            sessions[staleSession] = new GetUserSession { UserGuid = user, SelectedCharacterName = name };
+            sessions[replacementSession] = new GetUserSession { UserGuid = user, SelectedCharacterName = name };
+            sessions[askerSession] = new GetUserSession { UserGuid = Guid.NewGuid(), SelectedCharacterName = asker };
+
+            IUsersRepository users = FakeRepository.Create<IUsersRepository>((method, args) =>
+            {
+                Assert.Equal(nameof(IUsersRepository.GetUserSession), method.Name);
+                return Task.FromResult(sessions.GetValueOrDefault((Guid)args[1]));
+            });
+            ICharactersRepository characters = FakeRepository.Create<ICharactersRepository>((method, args) =>
+                method.Name == nameof(ICharactersRepository.GetInitialPartySettings)
+                    ? Task.FromResult(new PartyToSend())
+                    : throw new NotSupportedException(method.Name));
+            PartyService service = new FastRecheckPartyService(characters, users);
+
+            RecordingWriter staleWriter = new RecordingWriter();
+            Task stale = service.RegisterParty(Register(name), staleWriter, RegisterContext(staleSession));
+            ClientInfo staleClient = await WaitForRegistration(name, staleWriter, timeout);
+            await service.SendPartyMsg(Ask(asker, name), SessionContext(askerSession));
+            Assert.Single(staleWriter.Written);
+
+            // A re-login opens a replacement stream for the same character before the old one goes away.
+            using CancellationTokenSource replacementCall = new CancellationTokenSource();
+            RecordingWriter replacementWriter = new RecordingWriter();
+            TestServerCallContext replacementContext = RegisterContext(replacementSession);
+            replacementContext.CallCancellation = replacementCall.Token;
+            Task replacement = service.RegisterParty(Register(name), replacementWriter, replacementContext);
+            ClientInfo replacementClient = await WaitForRegistration(name, replacementWriter, timeout);
+
+            if (newCharacterName == null)
+            {
+                Assert.True(sessions.TryRemove(staleSession, out _));
+            }
+            else
+            {
+                sessions[staleSession] = new GetUserSession { UserGuid = user, SelectedCharacterName = newCharacterName };
+            }
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() => stale.WaitAsync(timeout));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", expectedCause);
+
+            // Traffic that had already reached the closed registration is dropped, not written to its stream.
+            await staleClient.WriteAsync(Ask(asker, name)).WaitAsync(timeout);
+            await staleClient.WriteAsync(Ask(asker, name), rosterUpdate: true).WaitAsync(timeout);
+            Assert.Single(staleWriter.Written);
+
+            // The stale stream's cleanup leaves the replacement registered and receiving.
+            Assert.True(PartyService._partyClients.TryGetValue(name, out ClientInfo registered));
+            Assert.Same(replacementClient, registered);
+            await service.SendPartyMsg(Ask(asker, name), SessionContext(askerSession));
+            Assert.Single(replacementWriter.Written);
+            Assert.False(replacement.IsCompleted);
+
+            replacementCall.Cancel();
+            await replacement.WaitAsync(timeout);
+            Assert.False(PartyService._partyClients.ContainsKey(name));
+        }
+
+        // A session invalidated while the startup snapshot read is still pending must end the call without
+        // waiting for the read, and the snapshot it later returns must never reach the stream.
+        [Theory]
+        [InlineData(null, "session_missing_or_expired")]
+        [InlineData("Different character", "character_mismatch")]
+        public async Task SessionAuthOn_SessionInvalidatedDuringSnapshotRead_EndsWithoutWritingSnapshot(string newCharacterName, string expectedCause)
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            TimeSpan timeout = TimeSpan.FromSeconds(5);
+            string name = "Snapshot-" + Guid.NewGuid().ToString("N");
+            Guid user = Guid.NewGuid();
+            Guid session = Guid.NewGuid();
+            ConcurrentDictionary<Guid, GetUserSession> sessions = new ConcurrentDictionary<Guid, GetUserSession>();
+            sessions[session] = new GetUserSession { UserGuid = user, SelectedCharacterName = name };
+
+            TaskCompletionSource readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<PartyToSend> snapshotRead = new TaskCompletionSource<PartyToSend>(TaskCreationOptions.RunContinuationsAsynchronously);
+            IUsersRepository users = FakeRepository.Create<IUsersRepository>((method, args) =>
+            {
+                Assert.Equal(nameof(IUsersRepository.GetUserSession), method.Name);
+                return Task.FromResult(sessions.GetValueOrDefault((Guid)args[1]));
+            });
+            ICharactersRepository characters = FakeRepository.Create<ICharactersRepository>((method, args) =>
+            {
+                if (method.Name != nameof(ICharactersRepository.GetInitialPartySettings))
+                {
+                    throw new NotSupportedException(method.Name);
+                }
+                readStarted.TrySetResult();
+                return snapshotRead.Task;
+            });
+            PartyService service = new FastRecheckPartyService(characters, users);
+
+            RecordingWriter writer = new RecordingWriter();
+            TestServerCallContext context = RegisterContext(session);
+            context.Headers.Add("party-snapshot-v1", "1");
+            Task call = service.RegisterParty(Register(name), writer, context);
+            await readStarted.Task.WaitAsync(timeout);
+
+            if (newCharacterName == null)
+            {
+                Assert.True(sessions.TryRemove(session, out _));
+            }
+            else
+            {
+                sessions[session] = new GetUserSession { UserGuid = user, SelectedCharacterName = newCharacterName };
+            }
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() => call.WaitAsync(timeout));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", expectedCause);
+            Assert.False(PartyService._partyClients.ContainsKey(name));
+
+            PartyToSend snapshot = new PartyToSend { CustomerGuid = CustomerGuid.ToString(), PartyInfo = new PartyInfo { PartyGuid = Guid.NewGuid().ToString() } };
+            snapshot.PartyMembers.Add(new PartyMemberInfo { CharName = name, PartyLeader = true });
+            snapshotRead.SetResult(snapshot);
+            await Task.Delay(100);
+            Assert.Empty(writer.Written);
+        }
+
+        private static PartyRegister Register(string userName) =>
+            new PartyRegister { CustomerGuid = CustomerGuid.ToString(), UserId = "1", UserName = userName };
+
+        private static TestServerCallContext RegisterContext(Guid session)
+        {
+            TestServerCallContext context = SessionContext(session);
+            context.MethodName = "/party.PartyApp/RegisterParty";
+            return context;
+        }
+
+        private static PartyToSend Ask(string from, string to)
+        {
+            PartyToSend ask = new PartyToSend { CustomerGuid = CustomerGuid.ToString(), PartyAction = PartyAction.MessageTypeAsk };
+            ask.PartyMembers.Add(new PartyMemberInfo { CharName = from });
+            ask.PartyMembers.Add(new PartyMemberInfo { CharName = to });
+            return ask;
+        }
+
+        private static async Task<ClientInfo> WaitForRegistration(string name, RecordingWriter writer, TimeSpan timeout)
+        {
+            DateTime deadline = DateTime.UtcNow + timeout;
+            while (!PartyService._partyClients.TryGetValue(name, out ClientInfo client) || client.ServerStreamWriter != writer)
+            {
+                Assert.True(DateTime.UtcNow < deadline, $"{name} never registered its party stream.");
+                await Task.Delay(10);
+            }
+            return PartyService._partyClients[name];
+        }
+
+        private sealed class FastRecheckPartyService : PartyService
+        {
+            public FastRecheckPartyService(ICharactersRepository characters, IUsersRepository users)
+                : base(characters, users, new HeaderCustomerGUID(), NullLogger<PartyService>.Instance) { }
+
+            protected override TimeSpan SessionRecheckInterval => TimeSpan.FromMilliseconds(25);
+        }
+
+        private sealed class RecordingWriter : IServerStreamWriter<PartyToSend>
+        {
+            private readonly List<PartyToSend> _written = new List<PartyToSend>();
+
+            public IReadOnlyList<PartyToSend> Written
+            {
+                get
+                {
+                    lock (_written)
+                    {
+                        return _written.ToArray();
+                    }
+                }
+            }
+
+            public WriteOptions WriteOptions { get; set; }
+
+            public Task WriteAsync(PartyToSend message)
+            {
+                lock (_written)
+                {
+                    _written.Add(message);
+                }
+                return Task.CompletedTask;
+            }
+        }
+
         [Fact]
         public async Task SessionAuthOn_AuthorizedAction_LogsNoRejection()
         {
@@ -395,7 +597,8 @@ namespace OWSTests.Party
         protected override string PeerCore => "ipv4:127.0.0.1:0";
         protected override DateTime DeadlineCore => DateTime.MaxValue;
         protected override Metadata RequestHeadersCore => Headers;
-        protected override CancellationToken CancellationTokenCore => CancellationToken.None;
+        public CancellationToken CallCancellation { get; set; }
+        protected override CancellationToken CancellationTokenCore => CallCancellation;
         protected override Metadata ResponseTrailersCore { get; } = new Metadata();
         protected override Status StatusCore { get; set; }
         protected override WriteOptions WriteOptionsCore { get; set; }
