@@ -178,6 +178,14 @@ namespace OWSDatabaseMigrations
         // List only scripts that are safe to run on a database that has the rest of the schema.
         private static readonly IReadOnlyDictionary<string, string> BaselineChecks = new Dictionary<string, string>
         {
+            // Every stats, quest and ability save writes the version columns, and every claim the owner's save mode, with
+            // or without a SaveSequence: without them each of those fails. The script only adds columns.
+            ["SamsaraUpdates/AddCharacterSaveOrdering_2026-11-19.sql"] =
+                "SELECT COUNT(*) = 11 FROM information_schema.columns WHERE table_schema = 'public' AND (" +
+                "    (table_name IN ('charstats', 'charquests', 'charabilities') " +
+                "        AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat')) " +
+                "    OR (table_name = 'characterowners' AND column_name IN ('sequencedsaves', 'previousownersequencedsaves')))",
+
             ["SamsaraUpdates/PartyFormCreateIntent_2026-11-26.sql"] =
                 "SELECT to_regclass('public.partyformcreateintent') IS NOT NULL",
 
