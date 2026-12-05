@@ -91,6 +91,25 @@ so the zone server must send it rather than omit it. Rollout:
    and on `stale_revision` resyncs and recomputes rather than resending.
 2. Then set `RequireExpectedRevision` to `true`. Turning it on first rejects every autosave.
 
+CharacterPersistence counts bag, wallet and character-data saves by whether they carry
+`ExpectedRevision`. The first save without it logs the `economy_revisionless_saves` warning at
+once. After that a timer reports every five-minute window that saw any save, whether or not more
+saves arrive: `economy_revisionless_saves` (warning, counts per save: inventory, currency,
+characterData, plus how many did carry a revision) if any save in the window omitted it, otherwise
+`economy_revision_saves_ok` (information, the count that carried one). Pending counts are also
+written at shutdown. A window with no saves logs nothing, so a missing warning on its own proves
+nothing: it may only mean no zone server saved. Step 2 is safe only when all of these hold:
+
+- every running zone server has been restarted on the step-1 build. The bag and wallet saves carry
+  no zone instance ID, so these logs cannot tell which zone sent a save; check the deployment;
+- since the last of those restarts, with players online, `economy_revision_saves_ok` lines appear
+  for every CharacterPersistence instance and no `economy_revisionless_saves` warning does.
+
+A wallet save refused `stale_revision` answers
+`Success = false` (as the bag save does), with `NewEconomyRevision` and `AuthoritativeGold` set
+so the zone server can correct its wallet without writing; reading it as a success would adopt
+the new revision and let the same stale wallet through on the next save.
+
 `UpdateCharacterCurrency` also refuses negative gold, and gold above `OWSEconomyConfig:MaxGold`
 when that is set (0 = uncapped), with `gold_out_of_range`.
 
