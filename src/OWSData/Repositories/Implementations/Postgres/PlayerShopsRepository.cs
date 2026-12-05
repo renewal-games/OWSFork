@@ -905,6 +905,97 @@ namespace OWSData.Repositories.Implementations.Postgres
         private static VendorTradeResult VendorTradeFail(string reason) =>
             new VendorTradeResult { Success = false, ReasonCode = reason };
 
+        // ------------------------------------------------------------------
+        // PlayerTrade — two characters' bags and gold, committed together or not at all.
+        // ------------------------------------------------------------------
+        public async Task<PlayerTradeResult> PlayerTrade(Guid customerGUID, PlayerTradeInput input)
+        {
+            if (input == null || input.OperationId == Guid.Empty || input.First == null || input.Second == null)
+                return PlayerTradeFail("bad_request");
+            if (input.First.CharacterID <= 0 || input.Second.CharacterID <= 0
+                || input.First.CharacterID == input.Second.CharacterID
+                || input.First.JuriGiven < 0 || input.Second.JuriGiven < 0)
+                return PlayerTradeFail("bad_request");
+
+            using DbConnection conn = CreateConnection();
+            await conn.OpenAsync();
+
+            PlayerTradeResult replay = await ReplayOperation<PlayerTradeResult>(conn, customerGUID, input.OperationId);
+            if (replay != null) return replay;
+
+            using DbTransaction tx = await conn.BeginTransactionAsync();
+            try
+            {
+                // Lock in CharacterID order so two trades between the same pair cannot deadlock.
+                PlayerTradeSide[] lockOrder = input.First.CharacterID < input.Second.CharacterID
+                    ? new[] { input.First, input.Second }
+                    : new[] { input.Second, input.First };
+                var locked = new Dictionary<int, CharLockRow>();
+                foreach (PlayerTradeSide side in lockOrder)
+                {
+                    CharLockRow row = await conn.QuerySingleOrDefaultAsync<CharLockRow>(
+                        PlayerShopQueries.LockCharacterForUpdate,
+                        new { CustomerGUID = customerGUID, CharacterID = side.CharacterID },
+                        transaction: tx, commandType: CommandType.Text);
+                    if (row == null) { await tx.RollbackAsync(); return PlayerTradeFail("bad_request"); }
+                    if (row.EconomyRevision != side.ExpectedRevision)
+                        { await tx.RollbackAsync(); return PlayerTradeFail("stale"); }
+                    locked[side.CharacterID] = row;
+                }
+
+                CharLockRow firstRow = locked[input.First.CharacterID];
+                CharLockRow secondRow = locked[input.Second.CharacterID];
+                long firstGold = checked((long)firstRow.Gold - input.First.JuriGiven + input.Second.JuriGiven);
+                long secondGold = checked((long)secondRow.Gold - input.Second.JuriGiven + input.First.JuriGiven);
+                if (firstGold < 0 || secondGold < 0)
+                    { await tx.RollbackAsync(); return PlayerTradeFail("insufficient_funds"); }
+                if (ExceedsGoldCap(firstGold, firstRow.Gold, input.GoldCap) || ExceedsGoldCap(secondGold, secondRow.Gold, input.GoldCap))
+                    { await tx.RollbackAsync(); return PlayerTradeFail("gold_cap"); }
+
+                await ReplaceInventory(conn, tx, customerGUID, input.First.CharacterID, input.First.PostTradeInventory);
+                long firstRevision = await conn.ExecuteScalarAsync<long>(
+                    PlayerShopQueries.SetGoldAndBumpRevision,
+                    new { CustomerGUID = customerGUID, CharacterID = input.First.CharacterID, Gold = (int)firstGold },
+                    transaction: tx, commandType: CommandType.Text);
+                await ReplaceInventory(conn, tx, customerGUID, input.Second.CharacterID, input.Second.PostTradeInventory);
+                long secondRevision = await conn.ExecuteScalarAsync<long>(
+                    PlayerShopQueries.SetGoldAndBumpRevision,
+                    new { CustomerGUID = customerGUID, CharacterID = input.Second.CharacterID, Gold = (int)secondGold },
+                    transaction: tx, commandType: CommandType.Text);
+
+                PlayerTradeResult result = new PlayerTradeResult
+                {
+                    Success = true,
+                    ReasonCode = "",
+                    FirstNewRevision = firstRevision,
+                    FirstNewGold = (int)firstGold,
+                    SecondNewRevision = secondRevision,
+                    SecondNewGold = (int)secondGold
+                };
+                await RecordOperation(conn, tx, customerGUID, input.OperationId, "PlayerTrade", result);
+                await tx.CommitAsync();
+                return result;
+            }
+            catch (PostgresException pg) when (pg.SqlState == "23505" && IsOperationIdTaken(pg))
+            {
+                await SafeRollback(tx);
+                PlayerTradeResult committed = await ReplayOperation<PlayerTradeResult>(conn, customerGUID, input.OperationId);
+                return committed ?? PlayerTradeFail("abandoned");
+            }
+            catch
+            {
+                await SafeRollback(tx);
+                throw;
+            }
+        }
+
+        // Same rule as VendorTrade: int.MaxValue always; the configured cap only when the gold increases.
+        private static bool ExceedsGoldCap(long newGold, int oldGold, int goldCap) =>
+            newGold > int.MaxValue || (goldCap > 0 && newGold > oldGold && newGold > goldCap);
+
+        private static PlayerTradeResult PlayerTradeFail(string reason) =>
+            new PlayerTradeResult { Success = false, ReasonCode = reason };
+
         public async Task<OperationResultView> GetOperationResult(Guid customerGUID, Guid operationId)
         {
             using DbConnection conn = CreateConnection();
