@@ -35,6 +35,184 @@ namespace OWSTests.Grpc
         public void Dispose() => Environment.SetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable, _previous);
 
         [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task AccountCap_NewestReplacesOldest_LeavesGlobalSlotForAnotherAccount(bool waitingForFirstFrame, bool blockedWrite)
+        {
+            using var settings = new Settings(("OWS_GRPC_MAX_CONNECTIONS", "3"));
+            await using var chat = new ChatHarness();
+            var user = Guid.NewGuid();
+            var oldest = waitingForFirstFrame ? chat.Start("A", user: user, firstFrame: false) : await chat.Connect("A", user: user);
+            oldest.ExpectedFailure = true;
+            var second = await chat.Connect("A", user: user);
+            if (blockedWrite)
+            {
+                oldest.BlockWrites = true;
+                await second.Send(ChatType.MessageTypeGeneral, "start blocked write");
+                await oldest.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            var newest = await chat.Connect("A", user: user);
+            // The oldest stream ends even while its write is stuck, and says why.
+            var error = await Assert.ThrowsAsync<RpcException>(() => oldest.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Aborted, error.StatusCode);
+            Assert.False(second.Running.IsCompleted);
+            Assert.False(newest.Running.IsCompleted);
+            var b = await chat.Connect("B");
+            await newest.Send(ChatType.MessageTypeGeneral, "reconnected");
+            await chat.Finish();
+            Assert.Equal("reconnected", Assert.Single(b.Written).Chat.Text);
+        }
+
+        [Fact]
+        public async Task AccountCap_ReplacementGetsInWhileTheGlobalPoolIsFull_AndSlotsBalance()
+        {
+            using var settings = new Settings(("OWS_GRPC_MAX_CONNECTIONS", "2"));
+            await using var chat = new ChatHarness();
+            var user = Guid.NewGuid();
+            var oldest = await chat.Connect("A", user: user);
+            oldest.ExpectedFailure = true;
+            var second = await chat.Connect("A", user: user);
+
+            // The pool is full: another account is refused, but A's third stream replaces its oldest.
+            await AssertRefused(chat.Start("B"), StatusCode.ResourceExhausted);
+            var newest = await chat.Connect("A", user: user);
+            var error = await Assert.ThrowsAsync<RpcException>(() => oldest.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Aborted, error.StatusCode);
+            Assert.False(second.Running.IsCompleted);
+            Assert.False(newest.Running.IsCompleted);
+
+            // The oldest stream's slot moved to the newest rather than being copied: the pool is still full...
+            await AssertRefused(chat.Start("C"), StatusCode.ResourceExhausted);
+
+            // ...and once A's streams end, exactly two slots come back.
+            second.Complete();
+            newest.Complete();
+            await Task.WhenAll(second.Running, newest.Running).WaitAsync(TimeSpan.FromSeconds(5));
+            await chat.Connect("D");
+            await chat.Connect("E");
+            await AssertRefused(chat.Start("F"), StatusCode.ResourceExhausted);
+        }
+
+        [Fact]
+        public async Task StalledSessionLookup_HoldsNoStreamSlot_TimesOut_AndLookupsAreBounded()
+        {
+            using var settings = new Settings(("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", "1"),
+                ("OWS_GRPC_MAX_CONNECTIONS", "1"), ("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS", "2"));
+            await using var chat = new ChatHarness();
+            // Without RunContinuationsAsynchronously, completing it frees the lookup slots before SetResult returns.
+            var stall = new TaskCompletionSource<GetUserSession>();
+            try
+            {
+                var stalled = chat.Start("A", lookup: stall.Task);
+                stalled.ExpectedFailure = true;
+
+                // A lookup in progress holds no stream slot: B still gets the only one.
+                var b = await chat.Connect("B");
+
+                // Lookups have their own bound: with two stalled, the next stream is refused before its lookup.
+                var stalledToo = chat.Start("C", lookup: stall.Task);
+                stalledToo.ExpectedFailure = true;
+                Assert.Contains("session checks", (await AssertRefused(chat.Start("D"), StatusCode.ResourceExhausted)).Status.Detail);
+
+                // The stalled streams give up after the handshake timeout.
+                foreach (var waiting in new[] { stalled, stalledToo })
+                {
+                    var timedOut = await Assert.ThrowsAsync<RpcException>(() => waiting.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+                    Assert.Equal(StatusCode.DeadlineExceeded, timedOut.StatusCode);
+                }
+
+                // Their lookup slots stay taken until the queries themselves finish, and then come back.
+                await AssertRefused(chat.Start("E"), StatusCode.ResourceExhausted);
+                stall.SetResult(null);
+                b.Complete();
+                await b.Running.WaitAsync(TimeSpan.FromSeconds(5));
+                await chat.Connect("F");
+            }
+            finally
+            {
+                stall.TrySetResult(null);
+            }
+        }
+
+        private static async Task<RpcException> AssertRefused(Connection connection, StatusCode status)
+        {
+            connection.ExpectedFailure = true;
+            var error = await Assert.ThrowsAsync<RpcException>(() => connection.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(status, error.StatusCode);
+            return error;
+        }
+
+        [Fact]
+        public async Task AccountBudget_IsSharedAcrossStreams_AndSurvivesReconnect()
+        {
+            using var settings = new Settings(("OWS_GRPC_MSGS_PER_WINDOW", "20"), ("OWS_GRPC_RATE_WINDOW_SECONDS", "60"));
+            await using var chat = new ChatHarness();
+            var user = Guid.NewGuid();
+            var a1 = await chat.Connect("A", user: user);
+            var a2 = await chat.Connect("A", user: user);
+            var b = await chat.Connect("B");
+            for (int i = 0; i < 11; i++)
+            {
+                await a1.Send(ChatType.MessageTypeGeneral, "one");
+                await a2.Send(ChatType.MessageTypeGeneral, "two");
+            }
+            a1.ExpectedFailure = true;
+            var replacement = await chat.Connect("A", user: user);
+            Assert.Equal(StatusCode.Aborted,
+                (await Assert.ThrowsAsync<RpcException>(() => a1.Running.WaitAsync(TimeSpan.FromSeconds(5)))).StatusCode);
+            await replacement.Send(ChatType.MessageTypeGeneral, "over budget after eviction");
+            a2.Complete();
+            replacement.Complete();
+            await Task.WhenAll(a2.Running, replacement.Running);
+            var reconnected = await chat.Connect("A", user: user);
+            await reconnected.Send(ChatType.MessageTypeGeneral, "over budget after reconnect");
+            await chat.Finish();
+            Assert.Equal(20, b.Written.Count);
+            Assert.DoesNotContain(b.Written, m => m.Chat.Text.Contains("over budget"));
+        }
+
+        [Fact]
+        public async Task FirstFrameTimeout_ReleasesAllAdmissionSlots()
+        {
+            using var settings = new Settings(("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", "1"),
+                ("OWS_GRPC_MAX_CONNECTIONS", "1"), ("OWS_CHAT_MAX_STREAMS_PER_USER", "1"), ("OWS_CHAT_MAX_STREAMS_PER_IP", "1"));
+            await using var chat = new ChatHarness();
+            var user = Guid.NewGuid();
+            var idle = chat.Start("A", user: user, firstFrame: false);
+            idle.ExpectedFailure = true;
+            var error = await Assert.ThrowsAsync<RpcException>(() => idle.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.DeadlineExceeded, error.StatusCode);
+            await chat.Connect("A", user: user);
+        }
+
+        [Fact]
+        public async Task AddressCap_IsAppliedBeforeSessionLookup_AndIgnoresSourcePort()
+        {
+            using var settings = new Settings(("OWS_CHAT_MAX_STREAMS_PER_IP", "1"));
+            await using var chat = new ChatHarness();
+            await chat.Connect("A");
+            var rejected = new Connection();
+            var error = await Assert.ThrowsAsync<RpcException>(() => new ChatService(null, null, null, null)
+                .Chat(rejected, rejected, new CallContext(Guid.NewGuid(), Guid.NewGuid(), "ipv4:127.0.0.1:999")));
+            Assert.Equal(StatusCode.ResourceExhausted, error.StatusCode);
+        }
+
+        private sealed class Settings : IDisposable
+        {
+            private readonly (string Name, string Value)[] _previous;
+            public Settings(params (string Name, string Value)[] values)
+            {
+                _previous = values.Select(v => (v.Name, Environment.GetEnvironmentVariable(v.Name))).ToArray();
+                foreach (var v in values) Environment.SetEnvironmentVariable(v.Name, v.Value);
+            }
+            public void Dispose()
+            {
+                foreach (var v in _previous) Environment.SetEnvironmentVariable(v.Name, v.Value);
+            }
+        }
+
+        [Theory]
         [InlineData(ChatType.MessageTypeParty)]
         [InlineData(ChatType.MessageTypeGuild)]
         public async Task GroupChat_ReachesOnlyCurrentMembersOfSendersTenant_AndRejectsSoloSender(ChatType type)
@@ -256,16 +434,25 @@ namespace OWSTests.Grpc
             private readonly List<Connection> _connections = new();
             private readonly IUsersRepository _users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
 
-            public async Task<Connection> Connect(string name, Guid? customer = null)
+            public async Task<Connection> Connect(string name, Guid? customer = null, Guid? user = null)
+            {
+                var connection = Start(name, customer, user);
+                await connection.Identified.WaitAsync(TimeSpan.FromSeconds(5));
+                return connection;
+            }
+
+            public Connection Start(string name, Guid? customer = null, Guid? user = null, bool firstFrame = true,
+                Task<GetUserSession> lookup = null)
             {
                 Guid session = Guid.NewGuid();
-                ((SessionRepository)(object)_users).Sessions[session] = new GetUserSession { SelectedCharacterName = name, UserGuid = Guid.NewGuid() };
+                var sessions = (SessionRepository)(object)_users;
+                sessions.Sessions[session] = new GetUserSession { SelectedCharacterName = name, UserGuid = user ?? Guid.NewGuid() };
+                if (lookup != null) sessions.Pending[session] = lookup;
                 var connection = new Connection();
                 _connections.Add(connection);
-                Task identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
+                if (firstFrame) connection.Identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
                 connection.Running = new ChatService(_users, null, new ChatLogWriter(null), Membership)
                     .Chat(connection, connection, new CallContext(customer ?? Customer, session));
-                await identified.WaitAsync(TimeSpan.FromSeconds(5));
                 return connection;
             }
 
@@ -273,7 +460,8 @@ namespace OWSTests.Grpc
             {
                 foreach (var connection in _connections)
                     connection.Complete();
-                await Task.WhenAll(_connections.Select(c => c.Running)).WaitAsync(TimeSpan.FromSeconds(10));
+                await Task.WhenAll(_connections.Select(c => c.ExpectedFailure
+                    ? c.Running.ContinueWith(_ => { }) : c.Running)).WaitAsync(TimeSpan.FromSeconds(10));
             }
 
             public async ValueTask DisposeAsync() => await Finish();
@@ -296,8 +484,11 @@ namespace OWSTests.Grpc
         public class SessionRepository : DispatchProxy
         {
             public ConcurrentDictionary<Guid, GetUserSession> Sessions { get; } = new();
+            /// <summary>Sessions whose lookup answers only when the test completes the task.</summary>
+            public ConcurrentDictionary<Guid, Task<GetUserSession>> Pending { get; } = new();
             protected override object Invoke(MethodInfo method, object[] args) => method.Name == nameof(IUsersRepository.GetUserSession)
-                ? Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1])) : throw new NotSupportedException(method.Name);
+                ? Pending.GetValueOrDefault((Guid)args[1]) ?? Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1]))
+                : throw new NotSupportedException(method.Name);
         }
 
         // Acknowledge each frame on the next MoveNext, after Chat has processed it. Completing all
@@ -308,6 +499,10 @@ namespace OWSTests.Grpc
             private TaskCompletionSource _processed;
             public List<ServerMessage> Written { get; } = new();
             public Task Running { get; set; } = Task.CompletedTask;
+            public bool ExpectedFailure { get; set; }
+            public Task Identified { get; set; } = Task.CompletedTask;
+            public bool BlockWrites { get; set; }
+            public TaskCompletionSource WriteStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public ClientMessage Current { get; private set; }
             public WriteOptions WriteOptions { get; set; }
             public Task Queue(ClientMessage message)
@@ -332,6 +527,12 @@ namespace OWSTests.Grpc
             }
             public Task WriteAsync(ServerMessage message)
             {
+                if (BlockWrites)
+                {
+                    // A transport that never drains: the write never completes.
+                    WriteStarted.TrySetResult();
+                    return new TaskCompletionSource().Task;
+                }
                 Written.Add(message);
                 return Task.CompletedTask;
             }
@@ -340,14 +541,16 @@ namespace OWSTests.Grpc
         private sealed class CallContext : ServerCallContext
         {
             private readonly Metadata _headers = new();
-            public CallContext(Guid customer, Guid session)
+            private readonly string _peer;
+            public CallContext(Guid customer, Guid session, string peer = "ipv4:127.0.0.1:1")
             {
+                _peer = peer;
                 _headers.Add(GrpcSessionAuth.CustomerGuidHeader, customer.ToString());
                 _headers.Add(GrpcSessionAuth.UserSessionGuidHeader, session.ToString());
             }
             protected override string MethodCore => "/Chat.ChatApp/Chat";
             protected override string HostCore => "localhost";
-            protected override string PeerCore => "ipv4:127.0.0.1:1";
+            protected override string PeerCore => _peer;
             protected override DateTime DeadlineCore => DateTime.MaxValue;
             protected override Metadata RequestHeadersCore => _headers;
             protected override CancellationToken CancellationTokenCore => CancellationToken.None;
