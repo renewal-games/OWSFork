@@ -105,6 +105,53 @@ namespace OWSTests.Database
         [PostgresTheory]
         [InlineData(SchemaSource.SetupSql)]
         [InlineData(SchemaSource.Migrated)]
+        public async Task RegisterLauncher_ReplayPreservesIdentityAndActivation(SchemaSource source)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            string launcherGUID = Guid.NewGuid().ToString();
+            InstanceManagementRepository instanceManagement = InstanceManagement(source);
+            await using NpgsqlConnection connection = Connection(source);
+
+            async Task Register()
+            {
+                var result = await instanceManagement.RegisterLauncher(customerGUID, launcherGUID, "10.0.0.1", 10, "10.0.0.1", 7778, ServerRegions.Default);
+                Assert.True(result.Success, result.ErrorMessage);
+            }
+
+            Task<(int Id, int Status, DateTime? Heartbeat)> ReadLauncher() =>
+                connection.QuerySingleAsync<(int, int, DateTime?)>(
+                    "SELECT WorldServerID, ServerStatus, LastHeartbeat FROM WorldServers WHERE CustomerGUID = @CustomerGUID",
+                    new { CustomerGUID = customerGUID });
+
+            await Register();
+            var inactive = await ReadLauncher();
+            Assert.True(inactive.Id > 0);
+            Assert.Equal(0, inactive.Status);
+            Assert.Null(inactive.Heartbeat);
+
+            await Register();
+            Assert.Equal(inactive, await ReadLauncher());
+
+            Assert.Equal(inactive.Id, await instanceManagement.StartWorldServer(customerGUID, launcherGUID));
+            var active = await ReadLauncher();
+            Assert.Equal(1, active.Status);
+            Assert.NotNull(active.Heartbeat);
+
+            await Register();
+            Assert.Equal(active, await ReadLauncher());
+
+            var shutdown = await instanceManagement.ShutDownWorldServer(customerGUID, inactive.Id);
+            Assert.True(shutdown.Success, shutdown.ErrorMessage);
+            var stopped = await ReadLauncher();
+            Assert.Equal(0, stopped.Status);
+
+            await Register();
+            Assert.Equal(stopped, await ReadLauncher());
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
         public async Task FailedSpinUpPublish_LeavesNoStartingInstanceBehind(SchemaSource source)
         {
             Guid customerGUID = Guid.NewGuid();

@@ -22,8 +22,8 @@ using Xunit;
 namespace OWSTests.InstanceLauncher
 {
     /// <summary>
-    /// Drives the real listener against real child processes. The listener only connects to RabbitMQ from DoWork, which
-    /// these tests never call, so the handlers are called directly.
+    /// Drives the real listener against real child processes. Startup uses a fake broker, then the tests call the
+    /// command handlers directly.
     /// </summary>
     public sealed class ZoneProcessLifecycleTests : IDisposable
     {
@@ -421,10 +421,11 @@ namespace OWSTests.InstanceLauncher
             };
             ConfigureFakeServer(options);
 
-            var rabbitMQ = Microsoft.Extensions.Options.Options.Create(new RabbitMQOptions { RabbitMQHostName = "127.0.0.1", RabbitMQPort = 1, RabbitMQUserName = "none", RabbitMQPassword = "none" });
-
-            return new ServerLauncherMQListener(new FixedWritableOptions(options), Microsoft.Extensions.Options.Options.Create(new APIPathOptions()), rabbitMQ,
-                new StubHttpClientFactory(_http), processes ?? _processes, new FixedWorldServerRepository());
+            var broker = new LauncherBrokerConnectTests.FakeBroker();
+            var listener = new ServerLauncherMQListener(new FixedWritableOptions(options), Microsoft.Extensions.Options.Options.Create(new APIPathOptions()),
+                new StubHttpClientFactory(_http), processes ?? _processes, new OWSInstanceLauncherDataRepository(), broker.Factory);
+            listener.DoWork();
+            return listener;
         }
 
         //A dedicated server that ignores its arguments and stays up until it is killed.
@@ -508,14 +509,6 @@ namespace OWSTests.InstanceLauncher
             public OWSInstanceLauncherOptions Value { get; }
 
             public void Update(Action<OWSInstanceLauncherOptions> applyChanges) => applyChanges(Value);
-        }
-
-        private sealed class FixedWorldServerRepository : IOWSInstanceLauncherDataRepository
-        {
-            public void SetWorldServerID(int worldServerID) { }
-            public int GetWorldServerID() => WorldServerId;
-            public void SetLauncherGuid(Guid launcherGuid) { }
-            public Guid GetLauncherGuid() => Guid.Empty;
         }
 
         //Exited handlers run on the thread pool, so unlike the in-memory repository this one can be used from several threads.
@@ -607,6 +600,11 @@ namespace OWSTests.InstanceLauncher
                     {
                         Content = new StringContent(JsonSerializer.Serialize(row ?? new { MapInstanceID = 0 }), Encoding.UTF8, "application/json")
                     };
+                }
+
+                if (path.EndsWith("StartInstanceLauncher"))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(WorldServerId.ToString()) };
                 }
 
                 return new HttpResponseMessage(HttpStatusCode.OK)

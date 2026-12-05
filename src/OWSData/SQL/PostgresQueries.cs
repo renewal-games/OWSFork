@@ -9,6 +9,7 @@ namespace OWSData.SQL
 
 	    #region To Refactor
 
+	    // Registration retries update configuration while Start and ShutDown own the server's status.
 	    public static readonly string AddOrUpdateWorldServerSQL = @"INSERT INTO WorldServers (CustomerGUID, ServerIP, MaxNumberOfInstances, Port, ServerStatus, InternalServerIP,
                           StartingMapInstancePort, ZoneServerGUID, ServerRegion)
     (SELECT @CustomerGUID::UUID           AS CustomerGUID,
@@ -24,7 +25,6 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
     DO UPDATE SET ServerIP                = @ServerIP,
                   MaxNumberOfInstances    = @MaxNumberOfInstances,
                   Port                    = 8081,
-                  ServerStatus            = 0,
                   InternalServerIP        = @InternalServerIP,
                   StartingMapInstancePort = @StartingMapInstancePort,
                   ZoneServerGUID          = @ZoneServerGUID::UUID,

@@ -16,7 +16,6 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
 using System.Threading.Tasks;
 using Serilog;
 
@@ -40,7 +39,7 @@ namespace OWSInstanceLauncher.Services
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly IZoneServerProcessesRepository _zoneServerProcessesRepository;
         private readonly IOWSInstanceLauncherDataRepository _owsInstanceLauncherDataRepository;
-        private readonly int _worldServerId;
+        private int _worldServerId;
         private readonly string _serverIP;
         private readonly int _MaxNumberOfInstances;
         private readonly string _InternalServerIP;
@@ -48,9 +47,11 @@ namespace OWSInstanceLauncher.Services
         private readonly string _ServerRegion;
 
         private readonly IConnectionFactory _connectionFactory;
-        //Held while connecting and starting the consumers, so two DoWork calls can never both register consumers.
-        private readonly object _consumerSetupLock = new object();
+        //Serialize startup attempts and keep shutdown from racing an in-flight activation.
+        private readonly object _startupLock = new object();
+        private bool _launcherRegistered;
         private bool _consumersStarted;
+        private bool _disposed;
 
         public ServerLauncherMQListener(IWritableOptions<OWSInstanceLauncherOptions> owsInstanceLauncherOptions, IOptions<APIPathOptions> owsAPIPathOptions, IOptions<RabbitMQOptions> rabbitMQOptions, IHttpClientFactory httpClientFactory, IZoneServerProcessesRepository zoneServerProcessesRepository,
             IOWSInstanceLauncherDataRepository owsInstanceLauncherDataRepository)
@@ -86,12 +87,8 @@ namespace OWSInstanceLauncher.Services
             _StartingInstancePort = owsInstanceLauncherOptions.Value.StartingInstancePort;
             _ServerRegion = owsInstanceLauncherOptions.Value.ServerRegion;
 
-            RegisterLauncher();
-
-            _worldServerId = GetWorldServerID();
-
-            //RabbitMQ is connected from DoWork, not here: DoWork is retried until it succeeds, so a broker that is down
-            //when the launcher starts is picked up once it is back instead of leaving the launcher deaf until a restart.
+            //The shared ID signals readiness to the health monitor for this startup.
+            _owsInstanceLauncherDataRepository.SetWorldServerID(0);
         }
 
         private static IConnectionFactory CreateConnectionFactory(RabbitMQOptions rabbitMQOptions)
@@ -104,43 +101,6 @@ namespace OWSInstanceLauncher.Services
                 Password = rabbitMQOptions.RabbitMQPassword,
                 DispatchConsumersAsync = true
             };
-        }
-
-        public void RegisterLauncher()
-        {
-            //The region is logged because it decides which players this host can ever receive: a blank or
-            //misspelled value registers the host in the default region and silently strands the other one.
-            Log.Information($"Attempting to register Launcher GUID: {_launcherGUID} in region: {(String.IsNullOrWhiteSpace(_ServerRegion) ? "(default)" : _ServerRegion)}");
-            var isregistered = RegisterInstanceLauncherRequest();
-
-            if (isregistered == 1)
-            {
-                Log.Information($"Success!  Registered: {_launcherGUID}");
-            }
-            else
-            {
-                Log.Error($"Error Registering: {_launcherGUID}");
-            }
-        }
-
-        /*
-        private Guid GetLauncherGuid()
-        {
-            return Guid.Parse(File.ReadAllText("Guid.txt"));
-        }
-        */
-
-        private int GetWorldServerID()
-        {
-            int worldServerID = _owsInstanceLauncherDataRepository.GetWorldServerID();
-
-            if (worldServerID < 1)
-            {
-                worldServerID = StartInstanceLauncherRequest();
-                _owsInstanceLauncherDataRepository.SetWorldServerID(worldServerID);
-            }
-
-            return worldServerID;
         }
 
         //Throws if RabbitMQ can't be reached or the queues can't be declared; the caller closes whatever was opened.
@@ -170,30 +130,26 @@ namespace OWSInstanceLauncher.Services
             connection.ConnectionShutdown += RabbitMQ_ConnectionShutdown;
         }
 
-        //Run by TimedHostedService, which calls it again every 10 seconds until a call returns without throwing. So a failed
-        //connect throws: the launcher keeps trying until RabbitMQ is reachable. Once connected, RabbitMQ.Client's automatic
-        //recovery restores the connection, channels and consumers after a later drop, so this only has to succeed once.
-        //protected override Task ExecuteAsync(CancellationToken stoppingToken)
+        //TimedHostedService retries failed startup attempts every 10 seconds. RabbitMQ.Client recovers the consumers
+        //after a connection drop once startup has succeeded.
         public void DoWork()
         {
-            //This will be null if there was a problem with initialization in the constructor
-            if (_owsInstanceLauncherOptions == null)
+            lock (_startupLock)
             {
-                return;
-            }
-
-            //A connect can take longer than the timer interval, so the next call may arrive while one is still running. It
-            //must throw rather than return: returning counts as success and stops the retries.
-            if (!Monitor.TryEnter(_consumerSetupLock))
-            {
-                throw new InvalidOperationException("Still connecting to RabbitMQ.");
-            }
-
-            try
-            {
-                if (_consumersStarted)
+                if (_disposed || _consumersStarted)
                 {
                     return;
+                }
+
+                if (!_launcherRegistered)
+                {
+                    RegisterInstanceLauncherRequest();
+                    _launcherRegistered = true;
+                }
+
+                if (_worldServerId < 1)
+                {
+                    _worldServerId = StartInstanceLauncherRequest();
                 }
 
                 try
@@ -209,12 +165,10 @@ namespace OWSInstanceLauncher.Services
                     throw;
                 }
 
+                //Start seeds the database heartbeat. Let health monitoring renew it only once both queues are consuming.
+                _owsInstanceLauncherDataRepository.SetWorldServerID(_worldServerId);
                 _consumersStarted = true;
                 Log.Information("Registered OWS Instance Launcher with RabbitMQ ServerSpinUp Queue Success!");
-            }
-            finally
-            {
-                Monitor.Exit(_consumerSetupLock);
             }
         }
 
@@ -563,92 +517,53 @@ namespace OWSInstanceLauncher.Services
             }
         }
 
-        private int RegisterInstanceLauncherRequest()
+        private void RegisterInstanceLauncherRequest()
         {
-            try
+            Log.Information("Registering launcher {LauncherGuid} in region {ServerRegion}.",
+                _launcherGUID, String.IsNullOrWhiteSpace(_ServerRegion) ? "(default)" : _ServerRegion);
+            using var client = _httpClientFactory.CreateClient("OWSInstanceManagement");
+
+            var payload = new
             {
-                var instanceManagementHttpClient = _httpClientFactory.CreateClient("OWSInstanceManagement");
-
-                var RegisterLauncherPayload = new
+                request = new RegisterInstanceLauncherRequestPayload
                 {
-                    request = new RegisterInstanceLauncherRequestPayload
-                    {
-                        launcherGUID = _launcherGUID.ToString(),
-                        ServerIP = _serverIP,
-                        MaxNumberOfInstances = _MaxNumberOfInstances,
-                        InternalServerIP = _InternalServerIP,
-                        StartingInstancePort = _StartingInstancePort,
-                        ServerRegion = _ServerRegion
-                    }
-                };
-
-                var RegisterLauncherPayloadRequest = new StringContent(JsonSerializer.Serialize(RegisterLauncherPayload), Encoding.UTF8, "application/json");
-
-                var responseMessageAsync = instanceManagementHttpClient.PostAsync("api/Instance/RegisterLauncher", RegisterLauncherPayloadRequest);
-                var responseMessage = responseMessageAsync.Result;
-                var responseContentAsync = responseMessage.Content.ReadAsStringAsync();
-
-                if (responseMessage == null)
-                {
-                    return -1;
+                    launcherGUID = _launcherGUID.ToString(),
+                    ServerIP = _serverIP,
+                    MaxNumberOfInstances = _MaxNumberOfInstances,
+                    InternalServerIP = _InternalServerIP,
+                    StartingInstancePort = _StartingInstancePort,
+                    ServerRegion = _ServerRegion
                 }
+            };
 
-                if (!responseMessage.IsSuccessStatusCode)
-                {
-                    return -1;
-                }
-
-                return 1;
+            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            using var response = client.PostAsync("api/Instance/RegisterLauncher", content).GetAwaiter().GetResult();
+            response.EnsureSuccessStatusCode();
+            string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            var result = JsonSerializer.Deserialize<SuccessAndErrorMessage>(body,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (result?.Success != true)
+            {
+                throw new InvalidOperationException("Instance Management did not acknowledge launcher registration.");
             }
 
-            catch (Exception ex)
-            {
-                Log.Error($"Error connecting to Instance Management API: {ex.Message} - {ex.InnerException}");
-            }
-
-            return -1;
+            Log.Information("Registered launcher {LauncherGuid}.", _launcherGUID);
         }
 
         private int StartInstanceLauncherRequest()
         {
-            try
+            using var client = _httpClientFactory.CreateClient("OWSInstanceManagement");
+            using var request = new HttpRequestMessage(HttpMethod.Get, "api/Instance/StartInstanceLauncher");
+            request.Headers.Add("X-LauncherGUID", _launcherGUID.ToString());
+            using var response = client.SendAsync(request).GetAwaiter().GetResult();
+            response.EnsureSuccessStatusCode();
+            string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            if (!Int32.TryParse(body, out int worldServerId) || worldServerId < 1)
             {
-                var instanceManagementHttpClient = _httpClientFactory.CreateClient("OWSInstanceManagement");
-
-                var request = new HttpRequestMessage()
-                {
-                    RequestUri = new Uri(instanceManagementHttpClient.BaseAddress + "api/Instance/StartInstanceLauncher"),
-                    Method = HttpMethod.Get
-                };
-                request.Headers.Add("X-LauncherGUID", _launcherGUID.ToString());
-                var responseMessageAsync = instanceManagementHttpClient.SendAsync(request);
-                var responseMessage = responseMessageAsync.Result;
-
-                if (responseMessage == null)
-                {
-                    return -1;
-                }
-
-                if (!responseMessage.IsSuccessStatusCode)
-                {
-                    return -1;
-                }
-
-                var responseContentAsync = responseMessage.Content.ReadAsStringAsync();
-                string responseContentString = responseContentAsync.Result;
-
-                int worldServerID = -1;
-                if (Int32.TryParse(responseContentString, out worldServerID))
-                {
-                    return worldServerID;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Error($"Error connecting to Instance Management API: {ex.Message} - {ex.InnerException}");
+                throw new InvalidOperationException("Instance Management did not return a valid World Server ID when starting the launcher.");
             }
 
-            return -1;
+            return worldServerId;
         }
 
         private async Task ShutDownInstanceLauncherRequest(int worldServerId)
@@ -827,6 +742,17 @@ namespace OWSInstanceLauncher.Services
 
         public void Dispose()
         {
+            lock (_startupLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _owsInstanceLauncherDataRepository.SetWorldServerID(0);
+            }
+
             Log.Information("Shutting Down OWS Instance Launcher...");
 
             if (_worldServerId > 0)
