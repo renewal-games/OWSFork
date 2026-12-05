@@ -111,7 +111,8 @@ namespace OWSManagement.Controllers
                 {
                     var e when e.StartsWith("shop_escrow:", StringComparison.Ordinal) =>
                         "Restore refused because these shops were created after the backup and still have open listings or unclaimed escrow: " + e.Substring("shop_escrow:".Length) + ". Close and claim them, then compare again.",
-                    "online" => "The character is in the world. Kick them, wait a minute, then restore.",
+                    "guild_storage_transfer" => "Restore refused because the character moved items to or from guild storage after this backup. Restoring the bag would duplicate or erase those items; use a later backup.",
+                    "online" =>"The character is in the world. Kick them, wait a minute, then restore.",
                     "not_in_backup" => "The backup has no character with this name.",
                     "different_character" => "This name belongs to a different character than in the backup.",
                     "staging_changed" => "Another backup is loaded or loading now. Compare again before you restore.",

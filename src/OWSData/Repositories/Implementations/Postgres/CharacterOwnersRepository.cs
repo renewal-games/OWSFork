@@ -15,7 +15,7 @@ namespace OWSData.Repositories.Implementations.Postgres
     public class CharacterOwnersRepository : ICharacterOwnersRepository
     {
         // A zone server lets a character trade or drop items only this long after CheckOwners last confirmed it.
-        private const int OwnershipLeaseSeconds = 8;
+        internal const int OwnershipLeaseSeconds = 8;
         // How long a replaced live owner's saves still land, and how long the claiming zone server waits to load.
         // The old copy stops transfers within the lease, so its last saves have the rest of this time to arrive.
         private const int HandoverSeconds = 20;
@@ -96,6 +96,36 @@ namespace OWSData.Repositories.Implementations.Postgres
         internal const string RevokeOwnerSql = @"UPDATE CharacterOwners SET OwnerToken = @UnheldToken, LastConfirmedAt = NULL,
                     PreviousOwnerToken = NULL, PreviousOwnerUntil = NULL
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
+
+        // RevokeOwnerSql for a write that changes the character's rows outside its zone server (a guild storage
+        // transfer), run under the character row lock. It also creates the row for a character nobody has claimed, so
+        // that from then on only a fresh claim, which loads the changed rows, can write the character.
+        // MapInstanceID 0 and ClaimKind 1 are placeholders: nothing reads them for an unheld token.
+        internal const string FenceOwnerSql = @"INSERT INTO CharacterOwners (CustomerGUID, CharacterID, OwnerToken, MapInstanceID, ClaimKind,
+                    ClaimedAt, LastConfirmedAt, PreviousOwnerToken, PreviousOwnerUntil)
+                VALUES (@CustomerGUID, @CharacterID, @UnheldToken, 0, 1, NOW(), NULL, NULL, NULL)
+                ON CONFLICT (CustomerGUID, CharacterID) DO UPDATE SET OwnerToken = EXCLUDED.OwnerToken, LastConfirmedAt = NULL,
+                    PreviousOwnerToken = NULL, PreviousOwnerUntil = NULL";
+
+        // Locks the character's owner row, if it has one. CheckOwners renews a lease by updating this row without taking
+        // the character row lock, so a caller that reads the lease and then replaces the token must hold this from the
+        // read until it commits. A renewal then waits, re-reads the row, and finds the token it holds is gone.
+        internal const string LockOwnerSql = @"SELECT OwnerToken FROM CharacterOwners
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID FOR UPDATE";
+
+        // True while a zone server may hold the character: its owner was confirmed within the lease (a claim counts as
+        // a confirmation, and CheckOwners runs every few seconds), a handover is running, it is on a map instance, or it
+        // sent a position in the last minute. The last two are the checks restore makes. Run under the character row
+        // lock, which claims take first, so no claim can begin until the caller commits, and under LockOwnerSql, so no
+        // renewal can land between this read and the caller's commit.
+        internal const string HeldInWorldSql = @"SELECT EXISTS (SELECT 1 FROM CharacterOwners
+                    WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
+                      AND (LastConfirmedAt > NOW() - make_interval(secs => @LeaseSeconds) OR PreviousOwnerUntil > NOW()))
+                OR EXISTS (SELECT 1 FROM CharOnMapInstance WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID)
+                OR EXISTS (SELECT 1 FROM LivePositions LP
+                    INNER JOIN Characters C ON C.CustomerGUID = LP.CustomerGUID AND LOWER(C.CharName) = LOWER(LP.CharacterName)
+                    WHERE C.CustomerGUID = @CustomerGUID AND C.CharacterID = @CharacterID
+                      AND LP.UpdatedAt > NOW() - INTERVAL '1 minute')";
 
         private sealed class ClaimedTicketRow
         {
