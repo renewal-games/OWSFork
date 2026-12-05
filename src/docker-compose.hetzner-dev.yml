@@ -95,6 +95,12 @@ services:
 
   messaging:
     image: rabbitmq:3.9.0-management-alpine
+    # RabbitMQ keys its data directory by node name (rabbit@<hostname>). A fixed hostname keeps a recreated
+    # container on the same broker database instead of starting an empty one beside it in the volume.
+    hostname: "${RABBITMQ_NODE_HOSTNAME:?Set RABBITMQ_NODE_HOSTNAME (see docs/hosting/rabbitmq.md)}"
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER:?Set a RabbitMQ application user}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS:?Set a unique RabbitMQ password}"
     restart: unless-stopped
     logging: *default-logging
     volumes:
