@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using OWSData.Models.Composites;
 
@@ -10,7 +11,11 @@ namespace OWSData.Repositories.Interfaces
     /// </summary>
     public interface ISanctionsRepository
     {
-        Task<ActiveSanctions> GetActive(Guid customerGUID, Guid userGUID);
+        /// <summary>
+        /// The account's open ban and mute. Cancelling <paramref name="cancellationToken"/> abandons the wait for a
+        /// pooled connection and cancels the query on the server.
+        /// </summary>
+        Task<ActiveSanctions> GetActive(Guid customerGUID, Guid userGUID, CancellationToken cancellationToken = default);
         Task<IEnumerable<Sanction>> GetForUser(Guid customerGUID, Guid userGUID);
         Task<Sanction> GetById(Guid customerGUID, Guid userGUID, long sanctionID);
         Task<IEnumerable<Sanction>> GetRecent(Guid customerGUID, bool activeOnly, int limit);
