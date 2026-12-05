@@ -52,7 +52,7 @@ namespace OWSInstanceLauncher.Services
 
             if (worldServerID < 1)
             {
-                Log.Warning("Server Health Monitoring is waiting for a valid World Server ID...");
+                Log.Warning("Server Health Monitoring is waiting for launcher startup to finish...");
                 return;
             }
 
