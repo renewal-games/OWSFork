@@ -548,7 +548,16 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                     if (characterId != null)
                     {
-                        // Re-read membership after locking because the character may have moved to another party.
+                        // The character's party fence before its parties, the order CharactersRepository.LockJoiningCharacters
+                        // and PurgeStressBots use (PostgresQueries.LockPartyCharacterShared): a party add of this character
+                        // that holds it commits first and is seen below; a later one waits, then finds the character gone.
+                        await connection.ExecuteAsync(PostgresQueries.LockPartyCharacterExclusive,
+                            new { CharacterID = characterId.Value }, transaction);
+
+                        // Lock the character's party rows first, as every party write in CharactersRepository does
+                        // (LockParty), then read the membership again: a party add, leave or leader change running now
+                        // finishes first, so the leader handover and the empty-party delete below see its result. If the
+                        // character moved party while we waited, lock the new one too. Ascending PartyID order.
                         var lockedPartyIds = new HashSet<int>();
                         IEnumerable<dynamic> partyMemberships;
                         while (true)
