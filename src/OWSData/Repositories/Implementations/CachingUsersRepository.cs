@@ -49,11 +49,14 @@ namespace OWSData.Repositories.Implementations
                 return cached;
             }
 
+            // Taken before the database read: an invalidation that commits after this read ends the
+            // generation, so the row read here is not cached however long this request stalls.
+            string generation = await _cache.GetUserSessionGeneration(customerGUID, userSessionGUID);
             GetUserSession fromDb = await _inner.GetUserSession(customerGUID, userSessionGUID);
 
             // Only cache valid sessions, so a not-yet-created or just-invalidated session is
             // never poisoned by a negative result. The TTL never outlives the session itself.
-            if (fromDb != null && fromDb.UserGuid.HasValue)
+            if (generation != null && fromDb != null && fromDb.UserGuid.HasValue)
             {
                 TimeSpan ttl = TimeSpan.FromSeconds(_options.SessionTtlSeconds);
                 TimeSpan remaining = RemainingLifetime(fromDb);
@@ -63,7 +66,7 @@ namespace OWSData.Repositories.Implementations
                 }
                 if (ttl > TimeSpan.Zero)
                 {
-                    await _cache.SetUserSession(customerGUID, userSessionGUID, fromDb, ttl);
+                    await _cache.SetUserSession(customerGUID, userSessionGUID, fromDb, ttl, generation);
                 }
             }
 

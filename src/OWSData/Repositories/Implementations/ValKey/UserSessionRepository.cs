@@ -33,7 +33,23 @@ namespace OWSData.Repositories.Implementations.ValKey
         // re-cache it: past its ExpiresAt a cached copy is no longer served.
         private static readonly TimeSpan InvalidationTombstoneTtl = TimeSpan.FromSeconds(10);
 
-        private const string SetSessionScript = @"
+        // The tombstone alone only covers readers that write within its 10 s. Each session also has a
+        // generation: a reader takes it before its database read, the cache write requires it unchanged,
+        // and every invalidation deletes it. A deleted or expired generation is replaced by a new random
+        // one, never an earlier value, so a reader that read before an invalidation can never cache what
+        // it read. The TTL only clears generations of idle sessions; a write that outlasts it is skipped.
+        private static readonly TimeSpan GenerationTtl = TimeSpan.FromSeconds(60);
+
+        internal const string GenerationScript = @"
+local generation = redis.call('GET', KEYS[1])
+if not generation then
+    generation = ARGV[1]
+    redis.call('PSETEX', KEYS[1], ARGV[2], generation)
+end
+return generation";
+
+        internal const string SetSessionScript = @"
+if redis.call('GET', KEYS[5]) ~= ARGV[5] then return 0 end
 if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 if ARGV[4] == '1' and redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
 if tonumber(ARGV[2]) > 0 then
@@ -56,11 +72,11 @@ return 1";
 
         // Only ever extends the tombstone: a repeated logout or a late selected-character change
         // must not cut a revoked session's tombstone back to the short one.
-        private const string InvalidateSessionScript = @"
+        internal const string InvalidateSessionScript = @"
 if redis.call('PTTL', KEYS[2]) < tonumber(ARGV[1]) then
     redis.call('PSETEX', KEYS[2], ARGV[1], '1')
 end
-redis.call('DEL', KEYS[1])
+redis.call('DEL', KEYS[1], KEYS[3])
 return 1";
 
         private readonly ConfigurationOptions _configurationOptions;
@@ -117,9 +133,33 @@ return 1";
             }
         }
 
-        public async Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive)
+        public async Task<string> GetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid)
         {
-            if (userSession == null)
+            string key = ConstructUserSessionKey(customerGuid, userSessionGuid);
+            if (key == null || CircuitOpen)
+            {
+                return null;
+            }
+
+            try
+            {
+                RedisResult generation = await Database.ScriptEvaluateAsync(GenerationScript,
+                    new RedisKey[] { GenerationKey(key) },
+                    new RedisValue[] { Guid.NewGuid().ToString("N"), (long)GenerationTtl.TotalMilliseconds });
+                CircuitReset();
+                return generation.IsNull ? null : (string)generation;
+            }
+            catch (Exception)
+            {
+                // No generation means nothing is cached; the read itself still goes to the DB.
+                CircuitTrip();
+                return null;
+            }
+        }
+
+        public async Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive, string generation)
+        {
+            if (userSession == null || generation == null)
             {
                 return;
             }
@@ -136,7 +176,7 @@ return 1";
                 long ttlMilliseconds = timeToLive > TimeSpan.Zero
                     ? (long)Math.Max(1, Math.Ceiling(timeToLive.TotalMilliseconds))
                     : 0;
-                // Session and user tombstone checks, the cache write, and the user-index update
+                // Generation and tombstone checks, the cache write, and the user-index update
                 // are one operation: a logout or role change can run between separate calls.
                 // The index lets a user-level change find this session (RemoveUserSessionsForUser).
                 string userIndexKey = userSession.UserGuid.HasValue
@@ -145,9 +185,9 @@ return 1";
                 await Database.ScriptEvaluateAsync(SetSessionScript,
                     new RedisKey[] { key, TombstoneKey(key),
                         userIndexKey == null ? key : TombstoneKey(userIndexKey),
-                        userIndexKey ?? key },
+                        userIndexKey ?? key, GenerationKey(key) },
                     new RedisValue[] { userSessionJson, ttlMilliseconds, userSessionGuid.ToString(),
-                        userIndexKey == null ? 0 : 1 });
+                        userIndexKey == null ? 0 : 1, generation });
                 CircuitReset();
             }
             catch (Exception)
@@ -177,7 +217,7 @@ return 1";
                 // Invalidation is attempted even while the read/write circuit is open. A
                 // successful script makes the tombstone and deletion indivisible to readers.
                 await Database.ScriptEvaluateAsync(InvalidateSessionScript,
-                    new RedisKey[] { key, TombstoneKey(key) },
+                    new RedisKey[] { key, TombstoneKey(key), GenerationKey(key) },
                     new RedisValue[] { (long)Math.Ceiling(tombstoneTtl.TotalMilliseconds) });
                 CircuitReset();
             }
@@ -221,6 +261,8 @@ return 1";
         }
 
         private string TombstoneKey(string sessionKey) => sessionKey + ":invalidated";
+
+        private string GenerationKey(string sessionKey) => sessionKey + ":generation";
 
         private static bool CircuitOpen => DateTime.UtcNow.Ticks < Interlocked.Read(ref _skipCacheUntilTicks);
 

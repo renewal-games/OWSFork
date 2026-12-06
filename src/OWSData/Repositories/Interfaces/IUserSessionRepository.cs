@@ -12,11 +12,25 @@ namespace OWSData.Repositories.Interfaces
     public interface IUserSessionRepository
     {
         Task<GetUserSession> TryGetUserSession(Guid customerGuid, Guid userSessionGuid);
-        Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive);
 
         /// <summary>
-        /// Evicts a session that is still live, and briefly blocks it from being re-cached, so its next
-        /// read sees the change that was just committed.
+        /// The session's current cache generation, started if it has none. Take it before reading the
+        /// session from the database and pass it to <see cref="SetUserSession"/>: every invalidation
+        /// ends the generation, so a row read before an invalidation cannot be cached after it, however
+        /// late its write arrives. Null when the cache is unavailable.
+        /// </summary>
+        Task<string> GetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid);
+
+        /// <summary>
+        /// Caches <paramref name="userSession"/> only while <paramref name="generation"/>, from
+        /// <see cref="GetUserSessionGeneration"/>, is still the session's generation. A null generation
+        /// caches nothing.
+        /// </summary>
+        Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive, string generation);
+
+        /// <summary>
+        /// Evicts a session that is still live, ends its cache generation, and briefly blocks it from being
+        /// re-cached, so its next read sees the change that was just committed.
         /// </summary>
         Task RemoveUserSession(Guid customerGuid, Guid userSessionGuid);
 

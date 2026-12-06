@@ -137,9 +137,9 @@ namespace OWSTests.SessionCache
             Guid second = Guid.NewGuid();
             Guid other = Guid.NewGuid();
             TimeSpan ttl = TimeSpan.FromSeconds(60);
-            await cache.SetUserSession(Customer, first, Session(demoted, first, UserRoles.Admin), ttl);
-            await cache.SetUserSession(Customer, second, Session(demoted, second, UserRoles.Admin), ttl);
-            await cache.SetUserSession(Customer, other, Session(bystander, other, UserRoles.Admin), ttl);
+            await UserSessionInvalidationTests.SetWithCurrentGeneration(cache, Customer, first, Session(demoted, first, UserRoles.Admin), ttl);
+            await UserSessionInvalidationTests.SetWithCurrentGeneration(cache, Customer, second, Session(demoted, second, UserRoles.Admin), ttl);
+            await UserSessionInvalidationTests.SetWithCurrentGeneration(cache, Customer, other, Session(bystander, other, UserRoles.Admin), ttl);
             Assert.NotNull(await cache.TryGetUserSession(Customer, first));
 
             await cache.RemoveUserSessionsForUser(Customer, demoted);
@@ -149,7 +149,7 @@ namespace OWSTests.SessionCache
             Assert.Equal(UserRoles.Admin, (await cache.TryGetUserSession(Customer, other)).Role);
 
             // A reader that loaded the pre-change row before the eviction must not re-cache it.
-            await cache.SetUserSession(Customer, first, Session(demoted, first, UserRoles.Admin), ttl);
+            await UserSessionInvalidationTests.SetWithCurrentGeneration(cache, Customer, first, Session(demoted, first, UserRoles.Admin), ttl);
             Assert.Null(await cache.TryGetUserSession(Customer, first));
         }
 
@@ -229,7 +229,9 @@ namespace OWSTests.SessionCache
             public Task<GetUserSession> TryGetUserSession(Guid customerGuid, Guid userSessionGuid)
                 => Task.FromResult(_sessions.TryGetValue((customerGuid, userSessionGuid), out GetUserSession s) ? s : null);
 
-            public Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive)
+            public Task<string> GetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid) => Task.FromResult("current");
+
+            public Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive, string generation)
             {
                 _sessions[(customerGuid, userSessionGuid)] = userSession;
                 return Task.CompletedTask;
