@@ -229,7 +229,9 @@ namespace OWSTests.SessionCache
             public Task<GetUserSession> TryGetUserSession(Guid customerGuid, Guid userSessionGuid)
                 => Task.FromResult(_sessions.TryGetValue((customerGuid, userSessionGuid), out GetUserSession s) ? s : null);
 
-            public Task<string> GetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid) => Task.FromResult("current");
+            public Task<string> TryGetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid) => Task.FromResult("current");
+
+            public Task<string> StartUserSessionGeneration(Guid customerGuid, Guid userSessionGuid) => Task.FromResult("current");
 
             public Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive, string generation)
             {

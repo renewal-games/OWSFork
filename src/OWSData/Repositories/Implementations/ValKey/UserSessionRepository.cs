@@ -37,10 +37,12 @@ namespace OWSData.Repositories.Implementations.ValKey
         // generation: a reader takes it before its database read, the cache write requires it unchanged,
         // and every invalidation deletes it. A deleted or expired generation is replaced by a new random
         // one, never an earlier value, so a reader that read before an invalidation can never cache what
-        // it read. The TTL only clears generations of idle sessions; a write that outlasts it is skipped.
-        private static readonly TimeSpan GenerationTtl = TimeSpan.FromSeconds(60);
+        // it read. A generation is only started for a session the database has confirmed live, and each
+        // cache write renews it, so it outlives the cached value and the next miss needs one read. The
+        // TTL only clears generations of idle sessions; a write that outlasts it is skipped.
+        private static readonly TimeSpan GenerationTtl = TimeSpan.FromMinutes(10);
 
-        internal const string GenerationScript = @"
+        internal const string StartGenerationScript = @"
 local generation = redis.call('GET', KEYS[1])
 if not generation then
     generation = ARGV[1]
@@ -57,6 +59,7 @@ if tonumber(ARGV[2]) > 0 then
 else
     redis.call('SET', KEYS[1], ARGV[1])
 end
+redis.call('PEXPIRE', KEYS[5], ARGV[6])
 if ARGV[4] == '1' then
     local oldIndexTtl = redis.call('PTTL', KEYS[4])
     redis.call('SADD', KEYS[4], ARGV[3])
@@ -133,7 +136,7 @@ return 1";
             }
         }
 
-        public async Task<string> GetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid)
+        public async Task<string> TryGetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid)
         {
             string key = ConstructUserSessionKey(customerGuid, userSessionGuid);
             if (key == null || CircuitOpen)
@@ -143,7 +146,28 @@ return 1";
 
             try
             {
-                RedisResult generation = await Database.ScriptEvaluateAsync(GenerationScript,
+                RedisValue generation = await Database.StringGetAsync(GenerationKey(key));
+                CircuitReset();
+                return generation.IsNullOrEmpty ? null : generation.ToString();
+            }
+            catch (Exception)
+            {
+                CircuitTrip();
+                return null;
+            }
+        }
+
+        public async Task<string> StartUserSessionGeneration(Guid customerGuid, Guid userSessionGuid)
+        {
+            string key = ConstructUserSessionKey(customerGuid, userSessionGuid);
+            if (key == null || CircuitOpen)
+            {
+                return null;
+            }
+
+            try
+            {
+                RedisResult generation = await Database.ScriptEvaluateAsync(StartGenerationScript,
                     new RedisKey[] { GenerationKey(key) },
                     new RedisValue[] { Guid.NewGuid().ToString("N"), (long)GenerationTtl.TotalMilliseconds });
                 CircuitReset();
@@ -176,6 +200,8 @@ return 1";
                 long ttlMilliseconds = timeToLive > TimeSpan.Zero
                     ? (long)Math.Max(1, Math.Ceiling(timeToLive.TotalMilliseconds))
                     : 0;
+                // The generation outlives the cached value, so the miss after it expires reads once.
+                long generationTtlMilliseconds = Math.Max((long)GenerationTtl.TotalMilliseconds, ttlMilliseconds);
                 // Generation and tombstone checks, the cache write, and the user-index update
                 // are one operation: a logout or role change can run between separate calls.
                 // The index lets a user-level change find this session (RemoveUserSessionsForUser).
@@ -187,7 +213,7 @@ return 1";
                         userIndexKey == null ? key : TombstoneKey(userIndexKey),
                         userIndexKey ?? key, GenerationKey(key) },
                     new RedisValue[] { userSessionJson, ttlMilliseconds, userSessionGuid.ToString(),
-                        userIndexKey == null ? 0 : 1, generation });
+                        userIndexKey == null ? 0 : 1, generation, generationTtlMilliseconds });
                 CircuitReset();
             }
             catch (Exception)
