@@ -914,7 +914,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                 return PlayerTradeFail("bad_request");
             if (input.First.CharacterID <= 0 || input.Second.CharacterID <= 0
                 || input.First.CharacterID == input.Second.CharacterID
-                || input.First.JuriGiven < 0 || input.Second.JuriGiven < 0)
+                || input.First.JuriGiven < 0 || input.Second.JuriGiven < 0
+                || input.First.CurrentGold is < 0 or > int.MaxValue || input.Second.CurrentGold is < 0 or > int.MaxValue)
                 return PlayerTradeFail("bad_request");
 
             using DbConnection conn = CreateConnection();
@@ -945,11 +946,13 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 CharLockRow firstRow = locked[input.First.CharacterID];
                 CharLockRow secondRow = locked[input.Second.CharacterID];
-                long firstGold = checked((long)firstRow.Gold - input.First.JuriGiven + input.Second.JuriGiven);
-                long secondGold = checked((long)secondRow.Gold - input.Second.JuriGiven + input.First.JuriGiven);
+                int firstBase = (int)(input.First.CurrentGold ?? firstRow.Gold);
+                int secondBase = (int)(input.Second.CurrentGold ?? secondRow.Gold);
+                long firstGold = checked((long)firstBase - input.First.JuriGiven + input.Second.JuriGiven);
+                long secondGold = checked((long)secondBase - input.Second.JuriGiven + input.First.JuriGiven);
                 if (firstGold < 0 || secondGold < 0)
                     { await tx.RollbackAsync(); return PlayerTradeFail("insufficient_funds"); }
-                if (ExceedsGoldCap(firstGold, firstRow.Gold, input.GoldCap) || ExceedsGoldCap(secondGold, secondRow.Gold, input.GoldCap))
+                if (ExceedsGoldCap(firstGold, firstBase, input.GoldCap) || ExceedsGoldCap(secondGold, secondBase, input.GoldCap))
                     { await tx.RollbackAsync(); return PlayerTradeFail("gold_cap"); }
 
                 await ReplaceInventory(conn, tx, customerGUID, input.First.CharacterID, input.First.PostTradeInventory);
