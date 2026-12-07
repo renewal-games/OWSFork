@@ -12,6 +12,7 @@ namespace OWSChat.Service
     {
         private static readonly Registry<Guid> Users = new();
         private static readonly Registry<string> Addresses = new();
+        private static readonly Dictionary<string, int> PendingLookupsByAddress = new();
         private static int _pendingSessionLookups;
 
         internal static int Setting(string name, int fallback) =>
@@ -21,17 +22,33 @@ namespace OWSChat.Service
         internal static TimeSpan HandshakeTimeout => TimeSpan.FromSeconds(Setting("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", 10));
 
         /// <summary>
-        /// Reserves a slot for one session lookup, or returns null when too many are running. Lookups are
-        /// counted apart from admitted streams, so lookups that stall cannot take the global stream slots.
+        /// Reserves a slot for one session lookup from <paramref name="peer"/>, or returns null when too many
+        /// are running, overall or from that address. Lookups are counted apart from admitted streams, so
+        /// lookups that stall cannot take the global stream slots. The caller holds the slot until the query
+        /// itself finishes, not just until its call ends: an address that drops its calls while their queries
+        /// are still running keeps those slots, so it cannot take the whole lookup pool from other addresses.
         /// </summary>
-        internal static IDisposable TryBeginSessionLookup()
+        internal static IDisposable TryBeginSessionLookup(string peer)
         {
-            if (Interlocked.Increment(ref _pendingSessionLookups) > Setting("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS", 128))
+            string key = AddressKey(peer);
+            lock (PendingLookupsByAddress)
             {
-                Interlocked.Decrement(ref _pendingSessionLookups);
-                return null;
+                int fromAddress = PendingLookupsByAddress.GetValueOrDefault(key);
+                if (fromAddress >=Setting("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS_PER_IP", 8) ||
+                    _pendingSessionLookups >= Setting("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS", 128))
+                    return null;
+                PendingLookupsByAddress[key] = fromAddress + 1;
+                _pendingSessionLookups++;
             }
-            return new Lease(() => Interlocked.Decrement(ref _pendingSessionLookups), null);
+            return new Lease(() =>
+            {
+                lock (PendingLookupsByAddress)
+                {
+                    _pendingSessionLookups--;
+                    if (--PendingLookupsByAddress[key] == 0)
+                        PendingLookupsByAddress.Remove(key);
+                }
+            }, null);
         }
 
         /// <summary>
@@ -43,14 +60,16 @@ namespace OWSChat.Service
         internal static Lease TryAdmitUser(Guid user, Action evict) => Users.Acquire(user,
             Math.Min(2, Setting("OWS_CHAT_MAX_STREAMS_PER_USER", 2)), retainBudget: true, evict, GrpcStreamGuard.TryAcquireConnection);
 
-        internal static Lease TryAcquireAddress(string peer)
+        internal static Lease TryAcquireAddress(string peer) =>
+            Addresses.Acquire(AddressKey(peer), Setting("OWS_CHAT_MAX_STREAMS_PER_IP", 32), retainBudget: false);
+
+        private static string AddressKey(string peer)
         {
             // gRPC peers are ipv4:address:port or ipv6:[address]:port. Never key by port.
             int start = peer?.IndexOf(':') ?? -1;
             int end = peer?.LastIndexOf(':') ?? -1;
             string host = start >= 0 && end > start ? peer.Substring(start + 1, end - start - 1).Trim('[', ']') : "unknown";
-            string key = IPAddress.TryParse(host, out var address) ? address.MapToIPv6().ToString() : "unknown";
-            return Addresses.Acquire(key, Setting("OWS_CHAT_MAX_STREAMS_PER_IP", 32), retainBudget: false);
+            return IPAddress.TryParse(host, out var address) ? address.MapToIPv6().ToString() : "unknown";
         }
 
         internal sealed class Lease : IDisposable

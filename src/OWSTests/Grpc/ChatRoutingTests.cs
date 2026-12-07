@@ -135,6 +135,48 @@ namespace OWSTests.Grpc
             }
         }
 
+        [Fact]
+        public async Task DroppedCallsKeepTheirLookupSlotsUntilTheQueryEnds_SoOneAddressCannotTakeThePool()
+        {
+            using var settings = new Settings(("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS", "3"),
+                ("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS_PER_IP", "2"));
+            await using var chat = new ChatHarness();
+            const string flooder = "ipv4:10.0.0.1:4000";
+            // A database that ignores the cancel: each query runs on after its call is dropped.
+            var stall = new TaskCompletionSource<GetUserSession>();
+            try
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    using var drop = new CancellationTokenSource();
+                    var dropped = chat.Start("X" + i, lookup: stall.Task, peer: $"ipv4:10.0.0.1:{4001 + i}", call: drop.Token);
+                    dropped.ExpectedFailure = true;
+                    drop.Cancel();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dropped.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+                }
+
+                // Dropping the call asked the repository to stop each query.
+                Assert.Equal(2, chat.Sessions.LookupTokens.Count);
+                Assert.All(chat.Sessions.LookupTokens, token => Assert.True(token.IsCancellationRequested));
+
+                // The calls and their address slots are gone, but the queries still hold the address's lookup slots.
+                Assert.Contains("session checks",
+                    (await AssertRefused(chat.Start("X2", peer: flooder), StatusCode.ResourceExhausted)).Status.Detail);
+
+                // Another address still authenticates, as does another stream on it while that one is open.
+                await chat.Connect("Y", peer: "ipv4:10.0.0.2:4000");
+                await chat.Connect("Z", peer: "ipv4:10.0.0.2:4001");
+
+                // Once the queries finish, the first address gets its slots back.
+                stall.SetResult(null);
+                await chat.Connect("X3", peer: flooder);
+            }
+            finally
+            {
+                stall.TrySetResult(null);
+            }
+        }
+
         private static async Task<RpcException> AssertRefused(Connection connection, StatusCode status)
         {
             connection.ExpectedFailure = true;
@@ -469,19 +511,20 @@ namespace OWSTests.Grpc
             public MembershipRepository Membership { get; } = new();
             private readonly List<Connection> _connections = new();
             private readonly IUsersRepository _users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
+            public SessionRepository Sessions => (SessionRepository)(object)_users;
 
-            public async Task<Connection> Connect(string name, Guid? customer = null, Guid? user = null)
+            public async Task<Connection> Connect(string name, Guid? customer = null, Guid? user = null, string peer = null)
             {
-                var connection = Start(name, customer, user);
+                var connection = Start(name, customer, user, peer: peer);
                 await connection.Identified.WaitAsync(TimeSpan.FromSeconds(5));
                 return connection;
             }
 
             public Connection Start(string name, Guid? customer = null, Guid? user = null, bool firstFrame = true,
-                Task<GetUserSession> lookup = null)
+                Task<GetUserSession> lookup = null, string peer = null, CancellationToken call = default)
             {
                 Guid session = Guid.NewGuid();
-                var sessions = (SessionRepository)(object)_users;
+                var sessions = Sessions;
                 sessions.Sessions[session] = new GetUserSession { SelectedCharacterName = name, UserGuid = user ?? Guid.NewGuid() };
                 if (lookup != null) sessions.Pending[session] = lookup;
                 var connection = new Connection();
@@ -494,7 +537,7 @@ namespace OWSTests.Grpc
                     });
                 }
                 connection.Running = new ChatService(_users, null, new ChatLogWriter(null), Membership)
-                    .Chat(connection, connection, new CallContext(customer ?? Customer, session));
+                    .Chat(connection, connection, new CallContext(customer ?? Customer, session, peer ?? "ipv4:127.0.0.1:1", call));
                 return connection;
             }
 
@@ -528,9 +571,19 @@ namespace OWSTests.Grpc
             public ConcurrentDictionary<Guid, GetUserSession> Sessions { get; } = new();
             /// <summary>Sessions whose lookup answers only when the test completes the task.</summary>
             public ConcurrentDictionary<Guid, Task<GetUserSession>> Pending { get; } = new();
-            protected override object Invoke(MethodInfo method, object[] args) => method.Name == nameof(IUsersRepository.GetUserSession)
-                ? Pending.GetValueOrDefault((Guid)args[1]) ?? Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1]))
-                : throw new NotSupportedException(method.Name);
+            /// <summary>The cancellation token handed to each stalled lookup.</summary>
+            public ConcurrentQueue<CancellationToken> LookupTokens { get; } = new();
+            protected override object Invoke(MethodInfo method, object[] args)
+            {
+                if (method.Name != nameof(IUsersRepository.GetUserSession))
+                    throw new NotSupportedException(method.Name);
+                if (Pending.TryGetValue((Guid)args[1], out var pending))
+                {
+                    LookupTokens.Enqueue((CancellationToken)args[2]);
+                    return pending;
+                }
+                return Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1]));
+            }
         }
 
         // Acknowledge each frame on the next MoveNext, after Chat has processed it. Completing all
@@ -584,9 +637,11 @@ namespace OWSTests.Grpc
         {
             private readonly Metadata _headers = new();
             private readonly string _peer;
-            public CallContext(Guid customer, Guid session, string peer = "ipv4:127.0.0.1:1")
+            private readonly CancellationToken _cancellation;
+            public CallContext(Guid customer, Guid session, string peer = "ipv4:127.0.0.1:1", CancellationToken cancellation = default)
             {
                 _peer = peer;
+                _cancellation = cancellation;
                 _headers.Add(GrpcSessionAuth.CustomerGuidHeader, customer.ToString());
                 _headers.Add(GrpcSessionAuth.UserSessionGuidHeader, session.ToString());
             }
@@ -595,7 +650,7 @@ namespace OWSTests.Grpc
             protected override string PeerCore => _peer;
             protected override DateTime DeadlineCore => DateTime.MaxValue;
             protected override Metadata RequestHeadersCore => _headers;
-            protected override CancellationToken CancellationTokenCore => CancellationToken.None;
+            protected override CancellationToken CancellationTokenCore => _cancellation;
             protected override Metadata ResponseTrailersCore { get; } = new();
             protected override Status StatusCore { get; set; }
             protected override WriteOptions WriteOptionsCore { get; set; }

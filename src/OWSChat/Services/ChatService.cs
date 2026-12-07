@@ -95,7 +95,7 @@ namespace OWSChat.Service
             {
                 if (GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
                 {
-                    var session = await LookUpSession(customerGuid, userSessionGuid, context.CancellationToken);
+                    var session = await LookUpSession(customerGuid, userSessionGuid, context.Peer, context.CancellationToken);
                     me.Name = session?.SelectedCharacterName?.Trim();
                     me.UserGuid = session?.UserGuid;
                     me.CustomerGuid = customerGuid;
@@ -219,35 +219,44 @@ namespace OWSChat.Service
         /// <summary>
         /// Reads the stream's session under a pending-lookup slot rather than a global stream slot, and gives
         /// up after the handshake timeout. The slot is freed when the query itself finishes, not when the
-        /// stream gives up, so the cap also bounds how many lookups can be running against the database.
+        /// stream gives up, so the cap also bounds how many lookups can be running against the database, in
+        /// total and from one address. The query is cancelled when the call ends or the timeout passes, so a
+        /// dropped call normally hands its slot back as soon as the database stops the command.
         /// </summary>
-        private async Task<GetUserSession> LookUpSession(Guid customerGuid, Guid userSessionGuid, CancellationToken callCancellation)
+        private async Task<GetUserSession> LookUpSession(Guid customerGuid, Guid userSessionGuid, string peer,
+            CancellationToken callCancellation)
         {
-            IDisposable pending = ChatAdmissionGuard.TryBeginSessionLookup();
+            IDisposable pending = ChatAdmissionGuard.TryBeginSessionLookup(peer);
             if (pending == null)
                 throw new RpcException(new Status(StatusCode.ResourceExhausted, "Too many chat session checks in progress."));
 
+            var queryCancellation = CancellationTokenSource.CreateLinkedTokenSource(callCancellation);
             Task<GetUserSession> lookup;
             try
             {
-                lookup = _usersRepository.GetUserSession(customerGuid, userSessionGuid);
+                queryCancellation.CancelAfter(ChatAdmissionGuard.HandshakeTimeout);
+                lookup = _usersRepository.GetUserSession(customerGuid, userSessionGuid, queryCancellation.Token);
             }
             catch
             {
+                queryCancellation.Dispose();
                 pending.Dispose();
                 throw;
             }
             _ = lookup.ContinueWith(finished =>
             {
                 _ = finished.Exception; // Observed here in case the stream stopped waiting.
+                queryCancellation.Dispose();
                 pending.Dispose();
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
             try
             {
+                // Also bounded here, in case the repository finishes late despite the cancellation.
                 return await lookup.WaitAsync(ChatAdmissionGuard.HandshakeTimeout, callCancellation);
             }
-            catch (TimeoutException)
+            catch (Exception ex) when (ex is TimeoutException ||
+                (ex is OperationCanceledException && !callCancellation.IsCancellationRequested))
             {
                 throw new RpcException(new Status(StatusCode.DeadlineExceeded, "Chat session check timed out."));
             }
@@ -265,8 +274,8 @@ namespace OWSChat.Service
                     GetUserSession session;
                     try
                     {
-                        session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value)
-                            .WaitAsync(cancellationToken);
+                        session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value,
+                            cancellationToken).WaitAsync(cancellationToken);
                     }
                     catch (Exception)
                     {
