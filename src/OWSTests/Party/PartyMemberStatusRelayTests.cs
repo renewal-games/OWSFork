@@ -41,7 +41,7 @@ namespace OWSTests.Party
 
             try
             {
-                await service.SendPartyMsg(StatusRequest(partyGuid, senderName.ToUpperInvariant()), new TestServerCallContext());
+                await service.SendPartyMsg(StatusRequest(partyGuid, senderName.ToUpperInvariant()), StatusContext(sender));
 
                 PartyToSend relayed = Assert.Single(mateStream.Messages);
                 Assert.Equal(PartyAction.MessageTypeMemberStatus, relayed.PartyAction);
@@ -78,7 +78,7 @@ namespace OWSTests.Party
 
             try
             {
-                await service.SendPartyMsg(StatusRequest(Guid.NewGuid().ToString(), senderName), new TestServerCallContext());
+                await service.SendPartyMsg(StatusRequest(Guid.NewGuid().ToString(), senderName), StatusContext(sender));
                 Assert.Empty(mateStream.Messages);
             }
             finally
@@ -86,6 +86,47 @@ namespace OWSTests.Party
                 Unregister(senderName, sender);
                 Unregister(mateName, mate);
             }
+        }
+
+        [Fact]
+        public async Task StatusFromReplacedRegistration_IsDropped()
+        {
+            using PartySessionAuthTests.SessionAuthFlag flag = new PartySessionAuthTests.SessionAuthFlag(false);
+            string suffix = Guid.NewGuid().ToString("N");
+            string senderName = "Sender" + suffix;
+            string mateName = "Mate" + suffix;
+            string partyGuid = Guid.NewGuid().ToString();
+            PartyService service = CreateService();
+
+            RecordingStreamWriter mateStream = new RecordingStreamWriter();
+            ClientInfo oldZone = Register(senderName, new RecordingStreamWriter(), Roster(partyGuid, senderName, mateName));
+            ClientInfo mate = Register(mateName, mateStream, Roster(partyGuid, senderName, mateName));
+            Unregister(senderName, oldZone);
+            ClientInfo newZone = Register(senderName, new RecordingStreamWriter(), Roster(partyGuid, senderName, mateName));
+
+            try
+            {
+                await service.SendPartyMsg(StatusRequest(partyGuid, senderName), StatusContext(oldZone));
+                Assert.Empty(mateStream.Messages);
+
+                await service.SendPartyMsg(StatusRequest(partyGuid, senderName), StatusContext(newZone));
+                Assert.Single(mateStream.Messages);
+            }
+            finally
+            {
+                Unregister(senderName, newZone);
+                Unregister(mateName, mate);
+            }
+        }
+
+        [Fact]
+        public async Task StatusWithoutRegistration_IsInvalidArgument()
+        {
+            using PartySessionAuthTests.SessionAuthFlag flag = new PartySessionAuthTests.SessionAuthFlag(false);
+            PartyToSend request = StatusRequest(Guid.NewGuid().ToString(), "Sender" + Guid.NewGuid().ToString("N"));
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() => CreateService().SendPartyMsg(request, new TestServerCallContext()));
+            Assert.Equal(StatusCode.InvalidArgument, ex.StatusCode);
         }
 
         [Fact]
@@ -157,12 +198,19 @@ namespace OWSTests.Party
 
         private static ClientInfo Register(string name, IServerStreamWriter<PartyToSend> stream, PartyToSend roster)
         {
-            ClientInfo client = new ClientInfo { Id = name, UserName = name, ServerStreamWriter = stream };
+            ClientInfo client = new ClientInfo { Id = name, UserName = name, ServerStreamWriter = stream, Registration = Guid.NewGuid() };
             client.SetRoster(roster);
             Assert.True(client.TryFinishSnapshot());
             client.ReleaseSnapshotWriter();
             Assert.True(PartyService._partyClients.TryAdd(name, client));
             return client;
+        }
+
+        private static TestServerCallContext StatusContext(ClientInfo sender)
+        {
+            TestServerCallContext context = new TestServerCallContext();
+            context.Headers.Add("party-mutation-registration", sender.Registration.Value.ToString());
+            return context;
         }
 
         private static void Unregister(string name, ClientInfo client)

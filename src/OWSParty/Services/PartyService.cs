@@ -101,6 +101,7 @@ namespace OWSParty.Service
             var clientInfo = new ClientInfo
             {
                 RegistrationOrder = registrationOrder,
+                Registration = registration,
                 Id = id,
                 UserName = userName,
                 ServerStreamWriter = responseStream,
@@ -222,7 +223,9 @@ namespace OWSParty.Service
             Guid? mutationId = ReadGuidHeader(context, MutationIdHeader);
             Guid? actorRegistration = ReadGuidHeader(context, RegistrationHeader);
             Guid? inviteeRegistration = ReadGuidHeader(context, InviteeRegistrationHeader);
-            if ((!mutationId.HasValue && actorRegistration.HasValue) || (!actorRegistration.HasValue && inviteeRegistration.HasValue))
+            bool isMemberStatus = request.PartyAction == PartyAction.MessageTypeMemberStatus;
+            if ((!mutationId.HasValue && actorRegistration.HasValue && !isMemberStatus)
+                || (!actorRegistration.HasValue && inviteeRegistration.HasValue))
             {
                 ThrowInvalidArgument("Party registration requires a mutation ID and an acting participant.");
             }
@@ -302,7 +305,7 @@ namespace OWSParty.Service
                     break;
 
                 case PartyAction.MessageTypeMemberStatus:
-                    await ExecutePartyAction(request.PartyAction, () => HandleMemberStatus(request));
+                    await ExecutePartyAction(request.PartyAction, () => HandleMemberStatus(request, actorRegistration));
                     break;
 
                 case PartyAction.MessageTypeRaid:
@@ -442,14 +445,20 @@ namespace OWSParty.Service
         }
 
         // Relayed from the sender's last delivered roster, with no database read: a sender whose stream does not
-        // hold this party is dropped, and a member without a stream simply misses the update.
-        private async Task HandleMemberStatus(PartyToSend request)
+        // hold this party is dropped, and a member without a stream simply misses the update. A report from a
+        // registration the sender has replaced (the zone it left) is dropped, so it cannot follow the new zone's.
+        private async Task HandleMemberStatus(PartyToSend request, Guid? senderRegistration)
         {
             ValidateMemberStatus(request);
+            if (!senderRegistration.HasValue)
+            {
+                ThrowInvalidArgument($"Member status requires the sender's {RegistrationHeader}.");
+            }
             PartyMemberInfo sender = request.PartyMembers[0];
             Guid partyGuid = Guid.Parse(request.PartyInfo.PartyGuid);
 
-            if (!_partyClients.TryGetValue(sender.CharName, out ClientInfo senderClient) || senderClient == null)
+            if (!_partyClients.TryGetValue(sender.CharName, out ClientInfo senderClient) || senderClient == null
+                || senderClient.Registration != senderRegistration)
             {
                 return;
             }
@@ -851,6 +860,7 @@ namespace OWSParty.Service
     public class ClientInfo
     {
         public long RegistrationOrder { get; init; }
+        public Guid? Registration { get; init; }
         public string Id { get; set; }
         public string UserName { get; set; }
         public IServerStreamWriter<PartyToSend> ServerStreamWriter { get; set; }
