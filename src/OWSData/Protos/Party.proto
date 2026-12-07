@@ -23,6 +23,7 @@ enum PartyAction
   MESSAGE_TYPE_FORM_PREPARE = 13;
   MESSAGE_TYPE_FORM_CANCELED = 14;
   MESSAGE_TYPE_FORM_ACKNOWLEDGE = 15;
+  MESSAGE_TYPE_MEMBER_STATUS = 16;
 }
 
 message PartyRegister
@@ -42,11 +43,29 @@ message PartyInfo
 	int32 loot_distribution_mode = 6;
 }
 
+// A member's live state, sent by the zone server that hosts the member and relayed to the other members.
+message PartyMemberStatus
+{
+	bool dead = 1;
+	string class_name = 2;
+	int32 base_level = 3;
+	int32 job_level = 4;
+	int32 health = 5;
+	int32 max_health = 6;
+	int32 sp = 7;
+	int32 max_sp = 8;
+	string map_name = 9;
+	float x = 10;
+	float y = 11;
+	float z = 12;
+}
+
 message PartyMemberInfo
 {
 	string char_guid = 1;
 	string char_name = 2;
 	bool party_leader = 3;
+	PartyMemberStatus status = 4;
 }
 
 
