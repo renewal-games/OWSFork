@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Options;
 using OWSData.Models;
@@ -34,11 +35,11 @@ namespace OWSData.Repositories.Implementations
             _options = options?.Value ?? new UserSessionCacheOptions();
         }
 
-        public async Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID)
+        public async Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID, CancellationToken cancellationToken = default)
         {
             if (!_options.Enabled)
             {
-                return await _inner.GetUserSession(customerGUID, userSessionGUID);
+                return await _inner.GetUserSession(customerGUID, userSessionGUID, cancellationToken);
             }
 
             // A cached session is served only until its ExpiresAt; one without a deadline (cached
@@ -49,7 +50,7 @@ namespace OWSData.Repositories.Implementations
                 return cached;
             }
 
-            GetUserSession fromDb = await _inner.GetUserSession(customerGUID, userSessionGUID);
+            GetUserSession fromDb = await _inner.GetUserSession(customerGUID, userSessionGUID, cancellationToken);
 
             // Only cache valid sessions, so a not-yet-created or just-invalidated session is
             // never poisoned by a negative result. The TTL never outlives the session itself.

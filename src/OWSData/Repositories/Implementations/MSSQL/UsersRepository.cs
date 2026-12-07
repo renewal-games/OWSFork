@@ -5,6 +5,7 @@ using System.Data;
 using System.Data.SqlClient;
 using Npgsql;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Options;
 using OWSData.Models;
@@ -245,7 +246,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
             return outputObject;
         }
 
-        public async Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID)
+        public async Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID, CancellationToken cancellationToken = default)
         {
             GetUserSession outputObject = new GetUserSession();
 
@@ -255,9 +256,10 @@ namespace OWSData.Repositories.Implementations.MSSQL
                 p.Add("@CustomerGUID", customerGUID);
                 p.Add("@UserSessionGUID", userSessionGUID);
 
-                outputObject = await Connection.QuerySingleOrDefaultAsync<GetUserSession>("GetUserSession",
+                outputObject = await Connection.QuerySingleOrDefaultAsync<GetUserSession>(new CommandDefinition("GetUserSession",
                     p,
-                    commandType: CommandType.StoredProcedure);
+                    commandType: CommandType.StoredProcedure,
+                    cancellationToken: cancellationToken));
             }
 
             return outputObject;

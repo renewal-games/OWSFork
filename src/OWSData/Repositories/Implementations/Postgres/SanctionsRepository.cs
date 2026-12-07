@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Data.Common;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Dapper;
 using Microsoft.Extensions.Options;
@@ -32,12 +33,14 @@ namespace OWSData.Repositories.Implementations.Postgres
             return new NpgsqlConnection(PostgresConnectionString.WithPoolDefaults(_storageOptions.Value.OWSDBConnectionString));
         }
 
-        public async Task<ActiveSanctions> GetActive(Guid customerGUID, Guid userGUID)
+        public async Task<ActiveSanctions> GetActive(Guid customerGUID, Guid userGUID, CancellationToken cancellationToken = default)
         {
             await using DbConnection connection = CreateConnection();
-            List<Sanction> open = (await connection.QueryAsync<Sanction>($@"SELECT {Columns} FROM AccountSanctions S
+            // Dapper opens the connection and runs the query under the token.
+            List<Sanction> open = (await connection.QueryAsync<Sanction>(new CommandDefinition($@"SELECT {Columns} FROM AccountSanctions S
                 WHERE S.CustomerGUID = @CustomerGUID AND S.UserGUID = @UserGUID AND S.Kind IN ('ban', 'mute') AND {OpenFilter}
-                ORDER BY S.CreateDate DESC", new { CustomerGUID = customerGUID, UserGUID = userGUID })).ToList();
+                ORDER BY S.CreateDate DESC", new { CustomerGUID = customerGUID, UserGUID = userGUID },
+                cancellationToken: cancellationToken))).ToList();
 
             return new ActiveSanctions
             {

@@ -20,6 +20,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OWSChat.Service;
 using OWSData.Models.StoredProcs;
+using OWSData.Models.Composites;
 using OWSData.Repositories.Interfaces;
 using OWSShared.Grpc;
 using Xunit;
@@ -163,12 +164,147 @@ namespace OWSTests.Grpc
         }
 
         [Theory]
-        [InlineData(null)]
-        [InlineData("Different character")]
-        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string newCharacterName)
+        [InlineData("deleted")]
+        [InlineData("ban")]
+        [InlineData("character")]
+        [InlineData("user")]
+        [InlineData("expired")]
+        public async Task Stream_RevalidatesIdleClients_AndStopsSendingAndReceiving(string change)
+        {
+            await using var chat = new ChatHarness(TimeSpan.FromMilliseconds(50));
+            var a = await chat.Connect("A");
+            var b = await chat.Connect("B");
+            await a.Send(ChatType.MessageTypeGeneral, "before");
+            await a.FirstWritten.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await b.FirstWritten.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var session = chat.Sessions.Sessions[a.SessionGuid];
+            a.ExpectedStatus = StatusCode.Unauthenticated;
+            switch (change)
+            {
+                case "deleted": chat.Sessions.Sessions.TryRemove(a.SessionGuid, out _); break;
+                case "ban": chat.Sanctions.BannedUser = session.UserGuid; break;
+                case "character": chat.Sessions.Sessions[a.SessionGuid] = new GetUserSession { UserGuid = session.UserGuid, SelectedCharacterName = "Other" }; break;
+                case "user": chat.Sessions.Sessions[a.SessionGuid] = new GetUserSession { UserGuid = Guid.NewGuid(), SelectedCharacterName = "A" }; break;
+                case "expired": chat.Sessions.Sessions[a.SessionGuid] = new GetUserSession { UserGuid = session.UserGuid, SelectedCharacterName = "A", ExpiresAt = DateTime.UtcNow.AddSeconds(-1) }; break;
+            }
+            var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Unauthenticated, error.StatusCode);
+            // A queued frame after revocation cannot reach B; B's later broadcast cannot reach A.
+            _ = a.Queue(new ClientMessage { Chat = new ClientMessageChat { Text = "after" } });
+            await b.Send(ChatType.MessageTypeGeneral, "from B");
+            await chat.Finish();
+            Assert.Equal("before", Assert.Single(a.Written).Chat.Text);
+            Assert.Equal(new[] { "before", "from B" }, b.Written.Select(m => m.Chat.Text));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Stream_ClosesRetryablyAfterRepeatedLookupFailures(bool sanctionsFail)
+        {
+            await using var chat = new ChatHarness(TimeSpan.FromMilliseconds(20));
+            var a = await chat.Connect("A");
+            // The session may still be valid, so the client must be told to reconnect rather than to log in again.
+            a.ExpectedStatus = StatusCode.Unavailable;
+            if (sanctionsFail) chat.Sanctions.Failure = true;
+            else chat.Sessions.Failure = true;
+            var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Unavailable, error.StatusCode);
+            Assert.Equal(3, sanctionsFail ? chat.Sanctions.FailedLookups : chat.Sessions.FailedLookups);
+        }
+
+        [Fact]
+        public async Task Stream_ClosesAtKnownExpiry_EvenWhenLookupsFail()
+        {
+            await using var chat = new ChatHarness();
+            var a = await chat.Connect("A", expiresAt: DateTime.UtcNow.AddMilliseconds(200));
+            a.ExpectedStatus = StatusCode.Unauthenticated;
+            chat.Sessions.Failure = true;
+            var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Unauthenticated, error.StatusCode);
+            Assert.Equal(0, chat.Sessions.FailedLookups);
+        }
+
+        [Fact]
+        public async Task Stream_ClosesAtKnownExpiry_WhileARevalidationLookupIsStillPending()
+        {
+            await using var chat = new ChatHarness(TimeSpan.FromMilliseconds(50));
+            DateTime expiresAt = DateTime.UtcNow.AddMilliseconds(600);
+            var a = await chat.Connect("A", expiresAt: expiresAt);
+            var b = await chat.Connect("B");
+            a.ExpectedStatus = StatusCode.Unauthenticated;
+            // From now on A's session lookups hang, so the recheck that starts ~50 ms in is still pending at expiry.
+            var held = new TaskCompletionSource<GetUserSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            chat.Sessions.HoldFor = a.SessionGuid;
+            chat.Sessions.Hold = held;
+            await chat.Sessions.LookupHeld.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(DateTime.UtcNow < expiresAt);
+
+            // Well inside the 5 s lookup timeout: the deadline, not the lookup, ends the stream.
+            var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(StatusCode.Unauthenticated, error.StatusCode);
+            Assert.True(DateTime.UtcNow >= expiresAt);
+            Assert.False(held.Task.IsCompleted);
+            // The deadline was passed down to the repository, so the database work is cancelled too.
+            await Settle(() => Volatile.Read(ref chat.Sessions.CancelledLookups) == 1);
+            Assert.Equal(1, chat.Sessions.HeldLookups);
+            Assert.Equal(1, chat.Sessions.CancelledLookups);
+
+            _ = a.Queue(new ClientMessage { Chat = new ClientMessageChat { Text = "after" } });
+            await b.Send(ChatType.MessageTypeGeneral, "from B");
+            held.SetResult(null);
+            await chat.Finish();
+            Assert.Empty(a.Written);
+            Assert.Equal("from B", Assert.Single(b.Written).Chat.Text);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Stream_CancelsTimedOutLookups_AndNeverStacksThem(bool lookupHonorsCancellation)
+        {
+            // As in production (30 s / 5 s), a lookup times out well before the next one is due.
+            await using var chat = new ChatHarness(TimeSpan.FromMilliseconds(100), lookupTimeout: TimeSpan.FromMilliseconds(30));
+            var a = await chat.Connect("A");
+            a.ExpectedStatus = StatusCode.Unavailable;
+            // From now on A's session lookups hang until cancelled (or, for a database slow to act on cancellation,
+            // past it), standing in for a pool that has no free connection.
+            var held = new TaskCompletionSource<GetUserSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+            chat.Sessions.HoldHonorsCancellation = lookupHonorsCancellation;
+            chat.Sessions.HoldFor = a.SessionGuid;
+            chat.Sessions.Hold = held;
+
+            var error = await Assert.ThrowsAsync<RpcException>(() => a.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Unavailable, error.StatusCode);
+
+            // Every lookup the stream started was cancelled through the repository's token. Cancellation callbacks
+            // can still be running on the timer thread when the call ends, so let the counts settle first.
+            int expectedOutstanding = lookupHonorsCancellation ? 0 : 1;
+            await Settle(() => Volatile.Read(ref chat.Sessions.CancelledLookups) == Volatile.Read(ref chat.Sessions.HeldLookups) &&
+                Volatile.Read(ref chat.Sessions.OutstandingLookups) == expectedOutstanding);
+            Assert.Equal(chat.Sessions.HeldLookups, chat.Sessions.CancelledLookups);
+            // Honoring cancellation, each timed-out lookup unwound before the next began and none outlives the
+            // stream. Ignoring it, the one lookup that would not unwind blocked any further lookup for this stream.
+            Assert.Equal(lookupHonorsCancellation ? 3 : 1, chat.Sessions.HeldLookups);
+            Assert.Equal(expectedOutstanding, Volatile.Read(ref chat.Sessions.OutstandingLookups));
+            held.SetResult(null);
+        }
+
+        private static async Task Settle(Func<bool> condition)
+        {
+            for (int i = 0; i < 200 && !condition(); i++)
+                await Task.Delay(10);
+        }
+
+        [Theory]
+        [InlineData("deleted")]
+        [InlineData("character")]
+        [InlineData("ban")]
+        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string change)
         {
             var users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
             var sessions = ((SessionRepository)(object)users).Sessions;
+            var sanctions = DispatchProxy.Create<ISanctionsRepository, SanctionsRepository>();
             Guid customer = Guid.NewGuid();
             Guid sessionA = Guid.NewGuid();
             Guid sessionB = Guid.NewGuid();
@@ -184,7 +320,8 @@ namespace OWSTests.Grpc
                     {
                         services.AddRouting();
                         services.AddGrpc().AddServiceOptions<ChatService>(ChatService.ConfigureGrpc);
-                        services.AddSingleton<ChatService>(new FastRecheckChatService(users));
+                        services.AddSingleton(new ChatService(users, sanctions, new ChatLogWriter(null), null,
+                            Microsoft.Extensions.Options.Options.Create(new ChatSessionOptions { RecheckInterval = TimeSpan.FromMilliseconds(25) })));
                     })
                     .Configure(app =>
                     {
@@ -209,10 +346,12 @@ namespace OWSTests.Grpc
             Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
             Assert.Equal("one", b.ResponseStream.Current.Chat.Text);
 
-            if (newCharacterName == null)
-                Assert.True(sessions.TryRemove(sessionA, out _));
-            else
-                sessions[sessionA] = new GetUserSession { SelectedCharacterName = newCharacterName, UserGuid = userA };
+            switch (change)
+            {
+                case "deleted": Assert.True(sessions.TryRemove(sessionA, out _)); break;
+                case "character": sessions[sessionA] = new GetUserSession { SelectedCharacterName = "Different character", UserGuid = userA }; break;
+                case "ban": ((SanctionsRepository)(object)sanctions).BannedUser = userA; break;
+            }
 
             // A leaves its request stream open and sends no frame to trigger revalidation.
             RpcException ex = await Assert.ThrowsAsync<RpcException>(() => a.ResponseStream.MoveNext().WaitAsync(timeout));
@@ -243,27 +382,32 @@ namespace OWSTests.Grpc
             };
         }
 
-        private sealed class FastRecheckChatService : ChatService
-        {
-            public FastRecheckChatService(IUsersRepository users) : base(users, null, new ChatLogWriter(null), null) { }
-            protected override TimeSpan SessionRecheckInterval => TimeSpan.FromMilliseconds(25);
-        }
-
         private sealed class ChatHarness : IAsyncDisposable
         {
+            private readonly TimeSpan _interval;
+            private readonly TimeSpan _lookupTimeout;
+            public ChatHarness(TimeSpan? interval = null, TimeSpan? lookupTimeout = null)
+            {
+                _interval = interval ?? TimeSpan.FromSeconds(30);
+                _lookupTimeout = lookupTimeout ?? TimeSpan.FromSeconds(5);
+            }
             public Guid Customer { get; } = Guid.NewGuid();
             public MembershipRepository Membership { get; } = new();
             private readonly List<Connection> _connections = new();
             private readonly IUsersRepository _users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
+            public SessionRepository Sessions => (SessionRepository)(object)_users;
+            private readonly ISanctionsRepository _sanctions = DispatchProxy.Create<ISanctionsRepository, SanctionsRepository>();
+            public SanctionsRepository Sanctions => (SanctionsRepository)(object)_sanctions;
 
-            public async Task<Connection> Connect(string name, Guid? customer = null)
+            public async Task<Connection> Connect(string name, Guid? customer = null, DateTime? expiresAt = null)
             {
                 Guid session = Guid.NewGuid();
-                ((SessionRepository)(object)_users).Sessions[session] = new GetUserSession { SelectedCharacterName = name, UserGuid = Guid.NewGuid() };
-                var connection = new Connection();
+                ((SessionRepository)(object)_users).Sessions[session] = new GetUserSession { SelectedCharacterName = name, UserGuid = Guid.NewGuid(), ExpiresAt = expiresAt };
+                var connection = new Connection { SessionGuid = session };
                 _connections.Add(connection);
                 Task identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
-                connection.Running = new ChatService(_users, null, new ChatLogWriter(null), Membership)
+                connection.Running = new ChatService(_users, _sanctions, new ChatLogWriter(null), Membership,
+                    Microsoft.Extensions.Options.Options.Create(new ChatSessionOptions { RecheckInterval = _interval, LookupTimeout = _lookupTimeout }))
                     .Chat(connection, connection, new CallContext(customer ?? Customer, session));
                 await identified.WaitAsync(TimeSpan.FromSeconds(5));
                 return connection;
@@ -273,7 +417,13 @@ namespace OWSTests.Grpc
             {
                 foreach (var connection in _connections)
                     connection.Complete();
-                await Task.WhenAll(_connections.Select(c => c.Running)).WaitAsync(TimeSpan.FromSeconds(10));
+                foreach (var connection in _connections)
+                {
+                    if (connection.ExpectedStatus is StatusCode expected)
+                        Assert.Equal(expected, (await Assert.ThrowsAsync<RpcException>(() => connection.Running.WaitAsync(TimeSpan.FromSeconds(10)))).StatusCode);
+                    else
+                        await connection.Running.WaitAsync(TimeSpan.FromSeconds(10));
+                }
             }
 
             public async ValueTask DisposeAsync() => await Finish();
@@ -296,8 +446,60 @@ namespace OWSTests.Grpc
         public class SessionRepository : DispatchProxy
         {
             public ConcurrentDictionary<Guid, GetUserSession> Sessions { get; } = new();
-            protected override object Invoke(MethodInfo method, object[] args) => method.Name == nameof(IUsersRepository.GetUserSession)
-                ? Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1])) : throw new NotSupportedException(method.Name);
+            public volatile bool Failure;
+            public int FailedLookups;
+            // Lookups for HoldFor return Hold's task, which the test completes (or not) itself.
+            public Guid HoldFor;
+            public volatile TaskCompletionSource<GetUserSession> Hold;
+            // Whether a held lookup ends when its token is cancelled, as Npgsql's does, or keeps running regardless.
+            public volatile bool HoldHonorsCancellation;
+            public int HeldLookups;
+            public int CancelledLookups;
+            public int OutstandingLookups;
+            public TaskCompletionSource LookupHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            protected override object Invoke(MethodInfo method, object[] args)
+            {
+                if (method.Name != nameof(IUsersRepository.GetUserSession)) throw new NotSupportedException(method.Name);
+                if (Hold is { } hold && (Guid)args[1] == HoldFor)
+                {
+                    var cancellationToken = (CancellationToken)args[2];
+                    Interlocked.Increment(ref HeldLookups);
+                    Interlocked.Increment(ref OutstandingLookups);
+                    cancellationToken.Register(() => Interlocked.Increment(ref CancelledLookups));
+                    Task<GetUserSession> lookup = HoldHonorsCancellation ? hold.Task.WaitAsync(cancellationToken) : hold.Task;
+                    // Counted down before the caller can observe the lookup's end.
+                    lookup = lookup.ContinueWith(t =>
+                    {
+                        Interlocked.Decrement(ref OutstandingLookups);
+                        return t;
+                    }, TaskContinuationOptions.ExecuteSynchronously).Unwrap();
+                    LookupHeld.TrySetResult();
+                    return lookup;
+                }
+                if (Failure)
+                {
+                    Interlocked.Increment(ref FailedLookups);
+                    throw new InvalidOperationException("database unavailable");
+                }
+                return Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1]));
+            }
+        }
+
+        public class SanctionsRepository : DispatchProxy
+        {
+            public Guid? BannedUser;
+            public volatile bool Failure;
+            public int FailedLookups;
+            protected override object Invoke(MethodInfo method, object[] args)
+            {
+                if (method.Name != nameof(ISanctionsRepository.GetActive)) throw new NotSupportedException(method.Name);
+                if (Failure)
+                {
+                    Interlocked.Increment(ref FailedLookups);
+                    throw new InvalidOperationException("database unavailable");
+                }
+                return Task.FromResult(new ActiveSanctions { Ban = BannedUser == (Guid)args[1] ? new Sanction() : null });
+            }
         }
 
         // Acknowledge each frame on the next MoveNext, after Chat has processed it. Completing all
@@ -307,7 +509,10 @@ namespace OWSTests.Grpc
             private readonly Channel<(ClientMessage Message, TaskCompletionSource Processed)> _input = Channel.CreateUnbounded<(ClientMessage, TaskCompletionSource)>();
             private TaskCompletionSource _processed;
             public List<ServerMessage> Written { get; } = new();
+            public TaskCompletionSource FirstWritten { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public Task Running { get; set; } = Task.CompletedTask;
+            public Guid SessionGuid { get; set; }
+            public StatusCode? ExpectedStatus { get; set; }
             public ClientMessage Current { get; private set; }
             public WriteOptions WriteOptions { get; set; }
             public Task Queue(ClientMessage message)
@@ -333,6 +538,7 @@ namespace OWSTests.Grpc
             public Task WriteAsync(ServerMessage message)
             {
                 Written.Add(message);
+                FirstWritten.TrySetResult();
                 return Task.CompletedTask;
             }
         }
