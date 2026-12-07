@@ -49,11 +49,32 @@ namespace OWSData.Repositories.Implementations
                 return cached;
             }
 
+            // Taken before the database read: an invalidation that commits after this read ends the
+            // generation, so the row read here is not cached however long this request stalls.
+            string generation = await _cache.TryGetUserSessionGeneration(customerGUID, userSessionGUID);
             GetUserSession fromDb = await _inner.GetUserSession(customerGUID, userSessionGUID);
 
             // Only cache valid sessions, so a not-yet-created or just-invalidated session is
             // never poisoned by a negative result. The TTL never outlives the session itself.
-            if (fromDb != null && fromDb.UserGuid.HasValue)
+            if (!IsLive(fromDb))
+            {
+                return fromDb;
+            }
+
+            // No generation yet: start one only now that the database has a live session, so a
+            // request for a made-up GUID writes nothing to the cache. The row above was read
+            // without a generation, so it is read again under the new one before it is cached.
+            if (generation == null)
+            {
+                generation = await _cache.StartUserSessionGeneration(customerGUID, userSessionGUID);
+                if (generation == null)
+                {
+                    return fromDb;
+                }
+                fromDb = await _inner.GetUserSession(customerGUID, userSessionGUID);
+            }
+
+            if (IsLive(fromDb))
             {
                 TimeSpan ttl = TimeSpan.FromSeconds(_options.SessionTtlSeconds);
                 TimeSpan remaining = RemainingLifetime(fromDb);
@@ -63,12 +84,14 @@ namespace OWSData.Repositories.Implementations
                 }
                 if (ttl > TimeSpan.Zero)
                 {
-                    await _cache.SetUserSession(customerGUID, userSessionGUID, fromDb, ttl);
+                    await _cache.SetUserSession(customerGUID, userSessionGUID, fromDb, ttl, generation);
                 }
             }
 
             return fromDb;
         }
+
+        private static bool IsLive(GetUserSession session) => session != null && session.UserGuid.HasValue;
 
         private static TimeSpan RemainingLifetime(GetUserSession session)
             => session.ExpiresAt.HasValue ? session.ExpiresAt.Value.ToUniversalTime() - DateTime.UtcNow : TimeSpan.Zero;
