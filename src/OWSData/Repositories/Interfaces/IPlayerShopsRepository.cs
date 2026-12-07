@@ -19,6 +19,7 @@ namespace OWSData.Repositories.Interfaces
         Task<IEnumerable<PendingClaimView>> GetPendingClaims(Guid customerGUID, int ownerCharacterID);
         Task<ClaimEscrowResult> ClaimEscrow(Guid customerGUID, ClaimEscrowInput input);
         Task<VendorTradeResult> VendorTrade(Guid customerGUID, VendorTradeInput input);
+        Task<PlayerTradeResult> PlayerTrade(Guid customerGUID, PlayerTradeInput input);
         Task<OperationResultView> GetOperationResult(Guid customerGUID, Guid operationId);
         Task<OperationResultView> AbandonOperation(Guid customerGUID, Guid operationId);
     }

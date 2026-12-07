@@ -427,6 +427,9 @@ namespace OWSChat.Service
 
                 if (messageType == ChatType.MessageTypeWhisper)
                 {
+                    if (client.CustomerGuid != sender.CustomerGuid)
+                        continue;
+
                     bool toSender = string.Equals(client.Name, sender.Name, StringComparison.Ordinal);
                     bool toTarget = string.Equals(client.Name, recipientName, StringComparison.Ordinal);
 

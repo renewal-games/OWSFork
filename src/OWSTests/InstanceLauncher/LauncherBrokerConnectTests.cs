@@ -17,13 +17,78 @@ using FakeModel = OWSTests.InstanceLauncher.LauncherCommandDeliveryTests.FakeMod
 namespace OWSTests.InstanceLauncher
 {
     /// <summary>
-    /// A launcher that starts while RabbitMQ is unreachable keeps heartbeating, so Instance Management keeps routing spin-ups
-    /// to it. It must keep trying to connect until it is consuming both of its command queues, without needing a restart.
+    /// Startup retries Instance Management and RabbitMQ until the launcher is consuming both command queues.
     /// TimedHostedService calls DoWork again every 10 seconds until a call returns without throwing.
     /// </summary>
     public class LauncherBrokerConnectTests
     {
         private const int WorldServerId = 7;
+
+        [Fact]
+        public void DoWork_RecoversFromInstanceManagementAndBrokerFailures_BeforeHealthMonitoringChecksIn()
+        {
+            var broker = new FakeBroker { UnreachableAttempts = 2 };
+            var launcherData = new OWSInstanceLauncherDataRepository();
+            var instanceManagement = new InstanceManagementHttpClientFactory
+            {
+                RegisterResponses = new Queue<string>(new[] { null, "{\"success\":false}" }),
+                StartResponses = new Queue<string>(new[] { null, "-1" })
+            };
+            ServerLauncherMQListener listener = Listener(broker, launcherData, instanceManagement);
+            var healthMonitor = new ServerLauncherHealthMonitoring(
+                Microsoft.Extensions.Options.Options.Create(new OWSInstanceLauncherOptions()), instanceManagement,
+                new ZoneServerProcessesRepository(), launcherData);
+
+            Assert.Empty(instanceManagement.Calls);
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                Assert.ThrowsAny<Exception>(listener.DoWork);
+                healthMonitor.DoWork();
+                Assert.Equal(0, broker.ConnectAttempts);
+            }
+            Assert.Equal(new[] { "RegisterLauncher", "RegisterLauncher", "RegisterLauncher", "StartInstanceLauncher", "StartInstanceLauncher" },
+                instanceManagement.Calls);
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                Assert.Throws<BrokerUnreachableException>(listener.DoWork);
+                healthMonitor.DoWork();
+                Assert.Equal(0, launcherData.GetWorldServerID());
+            }
+            Assert.Empty(broker.Models);
+            Assert.Equal(3, instanceManagement.Calls.Count(path => path == "StartInstanceLauncher"));
+            Assert.Equal(6, instanceManagement.Calls.Count);
+
+            listener.DoWork();
+            listener.DoWork();
+            healthMonitor.DoWork();
+
+            Assert.Equal(3, broker.ConnectAttempts);
+            string[] queues = { "ows.servershutdown.7.launcher", "ows.serverspinup.7.launcher" };
+            Assert.Equal(queues, broker.Models.SelectMany(model => model.Queues).Select(queue => queue.Name).OrderBy(queue => queue));
+            Assert.Equal(queues, broker.Models.SelectMany(model => model.Consumers).Select(consumer => consumer.Queue).OrderBy(queue => queue));
+            Assert.Equal(WorldServerId, launcherData.GetWorldServerID());
+            Assert.Equal(new[] { "GetZoneInstancesForWorldServer", "CleanUpInstances" }, instanceManagement.Calls.Skip(6));
+
+            listener.Dispose();
+            Assert.Equal("ShutDownInstanceLauncher", instanceManagement.Calls.Last());
+        }
+
+        [Fact]
+        public void DoWork_ActivatesEvenWithACachedWorldServerId()
+        {
+            var broker = new FakeBroker();
+            var launcherData = new OWSInstanceLauncherDataRepository();
+            launcherData.SetWorldServerID(42);
+            var instanceManagement = new InstanceManagementHttpClientFactory();
+            ServerLauncherMQListener listener = Listener(broker, launcherData, instanceManagement);
+
+            Assert.Equal(0, launcherData.GetWorldServerID());
+            listener.DoWork();
+
+            Assert.Equal(new[] { "RegisterLauncher", "StartInstanceLauncher" }, instanceManagement.Calls);
+            Assert.Equal(WorldServerId, launcherData.GetWorldServerID());
+        }
 
         [Fact]
         public void DoWork_RetriesUntilRabbitMQIsReachable_ThenConsumesBothQueues()
@@ -74,7 +139,8 @@ namespace OWSTests.InstanceLauncher
             Assert.Empty(broker.Models[0].Consumers);
         }
 
-        private static ServerLauncherMQListener Listener(FakeBroker broker)
+        private static ServerLauncherMQListener Listener(FakeBroker broker, OWSInstanceLauncherDataRepository launcherData = null,
+            InstanceManagementHttpClientFactory instanceManagement = null)
         {
             var options = new OWSInstanceLauncherOptions
             {
@@ -83,15 +149,13 @@ namespace OWSTests.InstanceLauncher
                 MaxNumberOfInstances = 10
             };
 
-            var launcherData = new OWSInstanceLauncherDataRepository();
-            launcherData.SetWorldServerID(WorldServerId);
-
             return new ServerLauncherMQListener(new FixedWritableOptions(options), Microsoft.Extensions.Options.Options.Create(new APIPathOptions()),
-                new OkHttpClientFactory(), new ZoneServerProcessesRepository(), launcherData, broker.Factory);
+                instanceManagement ?? new InstanceManagementHttpClientFactory(), new ZoneServerProcessesRepository(),
+                launcherData ?? new OWSInstanceLauncherDataRepository(), broker.Factory);
         }
 
         /// <summary>An IConnectionFactory whose connections hand out FakeModels; it can refuse connections or fail a channel.</summary>
-        private sealed class FakeBroker
+        internal sealed class FakeBroker
         {
             public int UnreachableAttempts { get; set; }
             public int FailCreateModelNumber { get; set; }
@@ -118,7 +182,8 @@ namespace OWSTests.InstanceLauncher
                 {
                     [nameof(IConnection.CreateModel)] = _ => CreateModel(),
                     ["add_" + nameof(IConnection.ConnectionShutdown)] = _ => null,
-                    [nameof(IConnection.Abort)] = _ => { Aborts++; return null; }
+                    [nameof(IConnection.Abort)] = _ => { Aborts++; return null; },
+                    [nameof(IConnection.Close)] = _ => null
                 });
             }
 
@@ -147,17 +212,33 @@ namespace OWSTests.InstanceLauncher
             public void Update(Action<OWSInstanceLauncherOptions> applyChanges) => applyChanges(Value);
         }
 
-        //Instance Management accepts the launcher registration.
-        private sealed class OkHttpClientFactory : IHttpClientFactory
+        private sealed class InstanceManagementHttpClientFactory : HttpMessageHandler, IHttpClientFactory
         {
-            public HttpClient CreateClient(string name) => new HttpClient(new OkHandler()) { BaseAddress = new Uri("http://localhost/") };
+            public List<string> Calls { get; } = new();
+            public Queue<string> RegisterResponses { get; init; } = new();
+            public Queue<string> StartResponses { get; init; } = new();
 
-            private sealed class OkHandler : HttpMessageHandler
+            public HttpClient CreateClient(string name) =>
+                new HttpClient(this, disposeHandler: false) { BaseAddress = new Uri("http://localhost/") };
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
-                protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+                string endpoint = request.RequestUri.Segments.Last();
+                Calls.Add(endpoint);
+                string body = endpoint switch
                 {
-                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
+                    "RegisterLauncher" when RegisterResponses.TryDequeue(out string response) => response,
+                    "StartInstanceLauncher" when StartResponses.TryDequeue(out string response) => response,
+                    "StartInstanceLauncher" => WorldServerId.ToString(),
+                    "GetZoneInstancesForWorldServer" => "[]",
+                    _ => "{\"success\":true}"
+                };
+                if (body == null)
+                {
+                    throw new HttpRequestException("Instance Management response was lost.");
                 }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
             }
         }
     }

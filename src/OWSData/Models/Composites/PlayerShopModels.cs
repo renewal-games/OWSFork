@@ -84,6 +84,36 @@ namespace OWSData.Models.Composites
         public int NewGold { get; set; }
     }
 
+    // Player-to-player trade: both characters' bags and gold change in one transaction, or neither does.
+    public class PlayerTradeSide
+    {
+        public int CharacterID { get; set; }
+        public long ExpectedRevision { get; set; }
+        public Guid? OwnerToken { get; set; }
+        // Juri this side hands to the other; the backend computes both new balances from the locked rows.
+        public int JuriGiven { get; set; }
+        public List<UpdateCharacterInventory> PostTradeInventory { get; set; } = new List<UpdateCharacterInventory>();
+    }
+
+    public class PlayerTradeInput
+    {
+        public Guid OperationId { get; set; }
+        // 0 = uncapped. Applies only to a side whose gold increases, like VendorTrade.
+        public int GoldCap { get; set; }
+        public PlayerTradeSide First { get; set; }
+        public PlayerTradeSide Second { get; set; }
+    }
+
+    public class PlayerTradeResult
+    {
+        public bool Success { get; set; }
+        public string ReasonCode { get; set; } = "";
+        public long FirstNewRevision { get; set; }
+        public int FirstNewGold { get; set; }
+        public long SecondNewRevision { get; set; }
+        public int SecondNewGold { get; set; }
+    }
+
     public class ClaimItemInput
     {
         public long PlayerShopItemID { get; set; }

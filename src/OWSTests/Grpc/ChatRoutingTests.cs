@@ -316,6 +316,42 @@ namespace OWSTests.Grpc
             Assert.Equal(type == ChatType.MessageTypeWhisper ? 0 : 1, c.Written.Count);
         }
 
+        [Fact]
+        public async Task Whisper_DeliversAndEchoesOnlyWithinSendersCustomer()
+        {
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            var recipient = await chat.Connect("B");
+            var otherCustomer = Guid.NewGuid();
+            var otherSender = await chat.Connect("A", otherCustomer);
+            var otherRecipient = await chat.Connect("B", otherCustomer);
+
+            await sender.Send(ChatType.MessageTypeWhisper, "private", "B");
+            await chat.Finish();
+
+            Assert.Equal("private", Assert.Single(sender.Written).Chat.Text);
+            Assert.Equal("private", Assert.Single(recipient.Written).Chat.Text);
+            Assert.Empty(otherSender.Written);
+            Assert.Empty(otherRecipient.Written);
+        }
+
+        [Fact]
+        public async Task Whisper_DeliversAndEchoesWhenSessionAuthIsDisabled()
+        {
+            Environment.SetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable, "false");
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            var recipient = await chat.Connect("B");
+            var bystander = await chat.Connect("C");
+
+            await sender.Send(ChatType.MessageTypeWhisper, "private", "B");
+            await chat.Finish();
+
+            Assert.Equal("private", Assert.Single(sender.Written).Chat.Text);
+            Assert.Equal("private", Assert.Single(recipient.Written).Chat.Text);
+            Assert.Empty(bystander.Written);
+        }
+
         [Theory]
         [InlineData(ChatType.MessageTypeGeneral)]
         [InlineData(ChatType.MessageTypeTrade)]
@@ -450,7 +486,13 @@ namespace OWSTests.Grpc
                 if (lookup != null) sessions.Pending[session] = lookup;
                 var connection = new Connection();
                 _connections.Add(connection);
-                if (firstFrame) connection.Identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
+                if (firstFrame)
+                {
+                    connection.Identified = connection.Queue(new ClientMessage
+                    {
+                        PlayerName = GrpcSessionAuth.IsRequired ? "Spoofed" : name
+                    });
+                }
                 connection.Running = new ChatService(_users, null, new ChatLogWriter(null), Membership)
                     .Chat(connection, connection, new CallContext(customer ?? Customer, session));
                 return connection;
