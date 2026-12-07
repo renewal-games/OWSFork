@@ -131,6 +131,7 @@ namespace OWSParty.Service
                 }
                 while (!clientInfo.TryFinishSnapshot());
 
+                clientInfo.SetRoster(party);
                 if (usesSnapshots)
                 {
                     party ??= new PartyToSend { CustomerGuid = parsedCustomerGuid.ToString() };
@@ -300,6 +301,10 @@ namespace OWSParty.Service
                     await ExecutePartyAction(request.PartyAction, () => HandleUpdateInfo(request));
                     break;
 
+                case PartyAction.MessageTypeMemberStatus:
+                    await ExecutePartyAction(request.PartyAction, () => HandleMemberStatus(request));
+                    break;
+
                 case PartyAction.MessageTypeRaid:
                 case PartyAction.MessageTypeLoot:
                     _logger.LogWarning("Party action {PartyAction} is not implemented.", request.PartyAction);
@@ -434,6 +439,62 @@ namespace OWSParty.Service
 
             PartyToSend partyLeaderChanged = await changePartyLeaderRequest.Handle();
             await BroadcastToMembers(partyLeaderChanged.PartyMembers, partyLeaderChanged);
+        }
+
+        // Relayed from the sender's last delivered roster, with no database read: a sender whose stream does not
+        // hold this party is dropped, and a member without a stream simply misses the update.
+        private async Task HandleMemberStatus(PartyToSend request)
+        {
+            ValidateMemberStatus(request);
+            PartyMemberInfo sender = request.PartyMembers[0];
+            Guid partyGuid = Guid.Parse(request.PartyInfo.PartyGuid);
+
+            if (!_partyClients.TryGetValue(sender.CharName, out ClientInfo senderClient) || senderClient == null)
+            {
+                return;
+            }
+
+            PartyToSend roster = senderClient.Roster;
+            if (roster?.PartyInfo == null || !Guid.TryParse(roster.PartyInfo.PartyGuid, out Guid rosterGuid) || rosterGuid != partyGuid
+                || !roster.PartyMembers.Any(member => string.Equals(member.CharName, sender.CharName, StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+
+            PartyToSend relay = new PartyToSend
+            {
+                CustomerGuid = request.CustomerGuid,
+                PartyAction = PartyAction.MessageTypeMemberStatus,
+                PartyInfo = new PartyInfo { PartyGuid = roster.PartyInfo.PartyGuid }
+            };
+            relay.PartyMembers.Add(new PartyMemberInfo { CharName = senderClient.UserName, Status = sender.Status });
+
+            List<Task> writes = new List<Task>();
+            foreach (PartyMemberInfo member in roster.PartyMembers)
+            {
+                if (string.Equals(member.CharName, sender.CharName, StringComparison.OrdinalIgnoreCase)
+                    || string.IsNullOrWhiteSpace(member.CharName)
+                    || !_partyClients.TryGetValue(member.CharName, out ClientInfo client) || client == null)
+                {
+                    continue;
+                }
+
+                writes.Add(WriteMemberStatus(client, relay));
+            }
+
+            await Task.WhenAll(writes);
+        }
+
+        private async Task WriteMemberStatus(ClientInfo client, PartyToSend relay)
+        {
+            try
+            {
+                await client.WriteAsync(relay);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Party member status not delivered to {CharName}.", client.UserName);
+            }
         }
 
         private async Task ExecutePartyAction(PartyAction partyAction, Func<Task> action)
@@ -688,13 +749,27 @@ namespace OWSParty.Service
             }
         }
 
-        // The character performing the action: the requester for Ask, the leaving member for Leave,
-        // and the leader for every leader action (matching who the handlers and repository act as).
+        private static void ValidateMemberStatus(PartyToSend request)
+        {
+            ValidateCustomerGuid(request);
+            ValidatePartyGuid(request);
+
+            if (request.PartyMembers.Count != 1 || request.PartyMembers[0].Status == null)
+            {
+                ThrowInvalidArgument("Member status requires exactly the sending member and its status.");
+            }
+
+            RequireMemberName(request.PartyMembers[0], "member");
+        }
+
+        // The character performing the action: the requester for Ask, the leaving member for Leave, the
+        // reporting member for a status, and the leader for every leader action (matching who the handlers
+        // and repository act as).
         private static PartyMemberInfo GetActingCharacter(PartyToSend request)
         {
             return request.PartyAction switch
             {
-                PartyAction.MessageTypeAsk or PartyAction.MessageTypeLeave => request.PartyMembers.FirstOrDefault(),
+                PartyAction.MessageTypeAsk or PartyAction.MessageTypeLeave or PartyAction.MessageTypeMemberStatus => request.PartyMembers.FirstOrDefault(),
                 _ => GetLeader(request)
             };
         }
@@ -781,6 +856,10 @@ namespace OWSParty.Service
         public IServerStreamWriter<PartyToSend> ServerStreamWriter { get; set; }
         public Func<Task<PartyToSend>> ReadCurrentRoster { get; init; }
 
+        // The roster this stream last received; member status relays go to these members only.
+        public PartyToSend Roster => _roster;
+
+        private volatile PartyToSend _roster;
         private readonly SemaphoreSlim _writer = new SemaphoreSlim(0, 1);
         private readonly object _snapshotLock = new object();
         private bool _snapshotDirty;
@@ -799,6 +878,11 @@ namespace OWSParty.Service
                 _snapshotFinished = true;
                 return true;
             }
+        }
+
+        public void SetRoster(PartyToSend roster)
+        {
+            _roster = roster?.PartyInfo != null && roster.PartyMembers.Count > 0 ? roster : null;
         }
 
         public void ReleaseSnapshotWriter()
@@ -846,6 +930,10 @@ namespace OWSParty.Service
                 }
 
                 await ServerStreamWriter.WriteAsync(message);
+                if (rosterUpdate && ReadCurrentRoster != null)
+                {
+                    SetRoster(message.PartyAction == PartyAction.MessageTypeLeave ? null : message);
+                }
             }
             finally
             {
