@@ -95,10 +95,11 @@ namespace OWSData.Repositories.Interfaces
         Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false);
         Task<long> RegisterPartyMutationParticipant(Guid customerGUID, string characterName, Guid registrationId, CancellationToken cancellationToken);
         Task PreparePartyFormCreate(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId);
-        Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId);
+        Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId,
+            CancellationToken cancellationToken = default);
         Task AcknowledgePartyFormCancellation(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId);
-        Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName);
-        Task<PartyToSend> GetInitialPartySettings(Guid customerGUID, string charName);
+        Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName, CancellationToken cancellationToken = default);
+        Task<PartyToSend> GetInitialPartySettings(Guid customerGUID, string charName, CancellationToken cancellationToken = default);
 
         Task<PartyToSend> LeaveParty(Guid customerGUID, PartyToSend partyRequest);
 

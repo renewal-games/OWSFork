@@ -108,7 +108,9 @@ namespace OWSParty.Service
                 UserName = userName,
                 ServerStreamWriter = responseStream,
                 StreamClosed = lifetime.Token,
-                ReadCurrentRoster = usesSnapshots ? () => _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName) : null
+                ReadCurrentRoster = usesSnapshots
+                    ? () => _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName, lifetime.Token)
+                    : null
             };
             context.CancellationToken.ThrowIfCancellationRequested();
             ClientInfo active = _partyClients.AddOrUpdate(userName, clientInfo, (_, current) =>
@@ -124,14 +126,15 @@ namespace OWSParty.Service
             GrpcSessionAuth.RejectCause? invalidSession;
             try
             {
-                // Startup reads and writes stop at the stream lifetime too, so a session invalidated while a
-                // read is pending ends the call without waiting for the read or writing what it returned.
+                // Startup reads stop at the stream lifetime too: a session invalidated while one is pending cancels
+                // its database command, and nothing it returns is written. The reads are awaited to the end rather
+                // than abandoned, so the database work stays under this call's connection lease until it exits.
                 CancellationToken streamOpen = lifetime.Token;
                 PartyAction snapshotAction = PartyAction.MessageTypeInitialRestore;
                 if (mutationId.HasValue)
                 {
-                    bool committed = await _charactersRepository.ResolvePartyMutation(parsedCustomerGuid, mutationId.Value, userName)
-                        .WaitAsync(streamOpen);
+                    bool committed = await _charactersRepository.ResolvePartyMutation(
+                        parsedCustomerGuid, mutationId.Value, userName, streamOpen);
                     snapshotAction = committed ? PartyAction.MessageTypeMutationCommitted : PartyAction.MessageTypeMutationCanceled;
                 }
 
@@ -139,7 +142,7 @@ namespace OWSParty.Service
                 do
                 {
                     streamOpen.ThrowIfCancellationRequested();
-                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName).WaitAsync(streamOpen);
+                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName, streamOpen);
                 }
                 while (!clientInfo.TryFinishSnapshot());
 
@@ -157,8 +160,9 @@ namespace OWSParty.Service
 
                 if (recoversForms)
                 {
+                    streamOpen.ThrowIfCancellationRequested();
                     foreach (Guid canceled in await _charactersRepository.GetCanceledPartyFormCreates(
-                        parsedCustomerGuid, userName, registration.Value).WaitAsync(streamOpen))
+                        parsedCustomerGuid, userName, registration.Value, streamOpen))
                     {
                         await WriteStartup(new PartyToSend
                         {
@@ -178,9 +182,10 @@ namespace OWSParty.Service
                 clientInfo.ReleaseSnapshotWriter();
                 await Task.Delay(Timeout.Infinite, lifetime.Token);
             }
-            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            catch (Exception) when (lifetime.IsCancellationRequested)
             {
-                // The call ended or its session was invalidated.
+                // The call ended or its session was invalidated; a startup read cut short by that cancellation
+                // can fail with its own error, which no longer matters.
             }
             finally
             {
@@ -982,9 +987,13 @@ namespace OWSParty.Service
                 }
             }
 
-            await _writer.WaitAsync();
+            // Writes queued behind another stop waiting once the stream closes. The write holding the turn may
+            // be re-reading the roster; that read is cancelled by the same close (see ReadCurrentRoster).
+            bool hasTurn = false;
             try
             {
+                await _writer.WaitAsync(StreamClosed);
+                hasTurn = true;
                 if (StreamClosed.IsCancellationRequested)
                 {
                     return;
@@ -1024,12 +1033,16 @@ namespace OWSParty.Service
                     SetRoster(message.PartyAction == PartyAction.MessageTypeLeave ? null : message);
                 }
             }
-            catch (OperationCanceledException) when (StreamClosed.IsCancellationRequested)
+            catch (Exception) when (StreamClosed.IsCancellationRequested)
             {
+                // The stream closed while this write waited, re-read the roster or wrote; it is dropped.
             }
             finally
             {
-                _writer.Release();
+                if (hasTurn)
+                {
+                    _writer.Release();
+                }
             }
         }
     }

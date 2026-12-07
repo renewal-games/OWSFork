@@ -304,8 +304,9 @@ namespace OWSTests.Party
             Assert.False(PartyService._partyClients.ContainsKey(name));
         }
 
-        // A session invalidated while the startup snapshot read is still pending must end the call without
-        // waiting for the read, and the snapshot it later returns must never reach the stream.
+        // A session invalidated while the startup snapshot read is still pending cancels that read's database work.
+        // The call stays open, holding its connection lease, until the read exits, and then ends Unauthenticated.
+        // The snapshot the read returned never reaches the stream.
         [Theory]
         [InlineData(null, "session_missing_or_expired")]
         [InlineData("Different character", "character_mismatch")]
@@ -321,6 +322,7 @@ namespace OWSTests.Party
             sessions[session] = new GetUserSession { UserGuid = user, SelectedCharacterName = name };
 
             TaskCompletionSource readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource readCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             TaskCompletionSource<PartyToSend> snapshotRead = new TaskCompletionSource<PartyToSend>(TaskCreationOptions.RunContinuationsAsynchronously);
             IUsersRepository users = FakeRepository.Create<IUsersRepository>((method, args) =>
             {
@@ -333,6 +335,7 @@ namespace OWSTests.Party
                 {
                     throw new NotSupportedException(method.Name);
                 }
+                ((CancellationToken)args[2]).Register(() => readCancelled.TrySetResult());
                 readStarted.TrySetResult();
                 return snapshotRead.Task;
             });
@@ -353,16 +356,113 @@ namespace OWSTests.Party
                 sessions[session] = new GetUserSession { UserGuid = user, SelectedCharacterName = newCharacterName };
             }
 
+            // The read's database work is cancelled, and the call waits for it to exit instead of abandoning it.
+            await readCancelled.Task.WaitAsync(timeout);
+            await Task.Delay(100);
+            Assert.False(call.IsCompleted);
+
+            // A read that still returns rows after the cancellation (it finished first) is not written.
+            PartyToSend snapshot = new PartyToSend { CustomerGuid = CustomerGuid.ToString(), PartyInfo = new PartyInfo { PartyGuid = Guid.NewGuid().ToString() } };
+            snapshot.PartyMembers.Add(new PartyMemberInfo { CharName = name, PartyLeader = true });
+            snapshotRead.SetResult(snapshot);
+
             RpcException ex = await Assert.ThrowsAsync<RpcException>(() => call.WaitAsync(timeout));
             Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
             log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", expectedCause);
             Assert.False(PartyService._partyClients.ContainsKey(name));
-
-            PartyToSend snapshot = new PartyToSend { CustomerGuid = CustomerGuid.ToString(), PartyInfo = new PartyInfo { PartyGuid = Guid.NewGuid().ToString() } };
-            snapshot.PartyMembers.Add(new PartyMemberInfo { CharName = name, PartyLeader = true });
-            snapshotRead.SetResult(snapshot);
-            await Task.Delay(100);
             Assert.Empty(writer.Written);
+        }
+
+        // A broadcast re-reading the roster for a stream holds that stream's write turn while the read is pending;
+        // others queue behind it. Invalidating the session must cancel the read and release the queued
+        // broadcasts at once, so a stale recipient can't hold up replication to live members.
+        [Fact]
+        public async Task SessionAuthOn_SessionInvalidatedDuringRosterRefresh_ReleasesQueuedBroadcasts()
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            TimeSpan timeout = TimeSpan.FromSeconds(5);
+            string name = "Refresh-" + Guid.NewGuid().ToString("N");
+            Guid user = Guid.NewGuid();
+            Guid session = Guid.NewGuid();
+            ConcurrentDictionary<Guid, GetUserSession> sessions = new ConcurrentDictionary<Guid, GetUserSession>();
+            sessions[session] = new GetUserSession { UserGuid = user, SelectedCharacterName = name };
+
+            int reads = 0;
+            TaskCompletionSource refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource refreshCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource refreshExits = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            IUsersRepository users = FakeRepository.Create<IUsersRepository>((method, args) =>
+            {
+                Assert.Equal(nameof(IUsersRepository.GetUserSession), method.Name);
+                return Task.FromResult(sessions.GetValueOrDefault((Guid)args[1]));
+            });
+            ICharactersRepository characters = FakeRepository.Create<ICharactersRepository>((method, args) =>
+            {
+                if (method.Name != nameof(ICharactersRepository.GetInitialPartySettings))
+                {
+                    throw new NotSupportedException(method.Name);
+                }
+                if (Interlocked.Increment(ref reads) == 1)
+                {
+                    return Task.FromResult(new PartyToSend());
+                }
+
+                // Later reads are roster refreshes: they run until cancelled, then exit when the test lets them.
+                CancellationToken token = (CancellationToken)args[2];
+                token.Register(() => refreshCancelled.TrySetResult());
+                refreshStarted.TrySetResult();
+                return RefreshUntilCancelled(token);
+            });
+            async Task<PartyToSend> RefreshUntilCancelled(CancellationToken token)
+            {
+                await refreshCancelled.Task;
+                await refreshExits.Task;
+                throw new OperationCanceledException(token);
+            }
+            PartyService service = new FastRecheckPartyService(characters, users);
+
+            RecordingWriter writer = new RecordingWriter();
+            TestServerCallContext context = RegisterContext(session);
+            context.Headers.Add("party-snapshot-v1", "1");
+            Task call = service.RegisterParty(Register(name), writer, context);
+            ClientInfo client = await WaitForRegistration(name, writer, timeout);
+            DateTime deadline = DateTime.UtcNow + timeout;
+            while (writer.Written.Count == 0)
+            {
+                Assert.True(DateTime.UtcNow < deadline, "The startup snapshot was never written.");
+                await Task.Delay(10);
+            }
+
+            PartyToSend update = new PartyToSend
+            {
+                CustomerGuid = CustomerGuid.ToString(),
+                PartyAction = PartyAction.MessageTypeAdd,
+                PartyInfo = new PartyInfo { PartyGuid = Guid.NewGuid().ToString() }
+            };
+            update.PartyMembers.Add(new PartyMemberInfo { CharName = name });
+            Task refreshing = PartyService.BroadcastPartyUpdate(update.PartyMembers, update);
+            await refreshStarted.Task.WaitAsync(timeout);
+            Task queued = PartyService.BroadcastPartyUpdate(update.PartyMembers, update);
+            Task queuedAsk = client.WriteAsync(Ask("Asker", name));
+            await Task.Delay(100);
+            Assert.False(queued.IsCompleted);
+            Assert.False(queuedAsk.IsCompleted);
+
+            sessions.TryRemove(session, out _);
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() => call.WaitAsync(timeout));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", "session_missing_or_expired");
+            await refreshCancelled.Task.WaitAsync(timeout);
+
+            // The queued broadcasts finish while the cancelled roster read is still exiting.
+            await Task.WhenAll(queued, queuedAsk).WaitAsync(timeout);
+            Assert.False(refreshing.IsCompleted);
+
+            refreshExits.SetResult();
+            await refreshing.WaitAsync(timeout);
+            Assert.Single(writer.Written);
         }
 
         private static PartyRegister Register(string userName) =>
