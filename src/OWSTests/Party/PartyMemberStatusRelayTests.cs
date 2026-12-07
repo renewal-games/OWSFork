@@ -50,6 +50,7 @@ namespace OWSTests.Party
                 Assert.Equal(senderName, member.CharName);
                 Assert.Equal(42, member.Status.Health);
                 Assert.Equal("L_MVP_2", member.Status.MapName);
+                Assert.Equal(1765000000123L, member.Status.SentUnixMs);
                 Assert.Empty(senderStream.Messages);
                 Assert.Empty(strangerStream.Messages);
             }
@@ -149,7 +150,7 @@ namespace OWSTests.Party
             request.PartyMembers.Add(new PartyMemberInfo
             {
                 CharName = senderName,
-                Status = new PartyMemberStatus { Health = 42, MaxHealth = 100, MapName = "L_MVP_2", X = 1f, Y = 2f, Z = 3f }
+                Status = new PartyMemberStatus { Health = 42, MaxHealth = 100, MapName = "L_MVP_2", X = 1f, Y = 2f, Z = 3f, SentUnixMs = 1765000000123L }
             });
             return request;
         }

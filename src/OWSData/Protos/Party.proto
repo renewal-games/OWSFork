@@ -58,6 +58,8 @@ message PartyMemberStatus
 	float x = 10;
 	float y = 11;
 	float z = 12;
+	// Sender's UTC clock in milliseconds; receivers drop a report older than the last one, as after zone travel.
+	int64 sent_unix_ms = 13;
 }
 
 message PartyMemberInfo
