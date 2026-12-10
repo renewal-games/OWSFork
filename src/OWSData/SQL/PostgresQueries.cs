@@ -62,14 +62,27 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 
         // Only sessions older than the kept one, ordered by (LoginDate, UserSessionGUID): when two admitted logins
         // overlap, the newer session survives whichever request finishes last.
-        public static readonly string EndEarlierSessionsSQL = @"DELETE FROM UserSessions Earlier
-	            USING UserSessions Kept
-	            WHERE Kept.CustomerGUID=@CustomerGUID::UUID
-	            AND Kept.UserSessionGUID=@UserSessionGUID::UUID
-	            AND Earlier.CustomerGUID=Kept.CustomerGUID
-	            AND Earlier.UserGUID=Kept.UserGUID
-	            AND (Earlier.LoginDate, Earlier.UserSessionGUID) < (Kept.LoginDate, Kept.UserSessionGUID)
-	            RETURNING Earlier.UserSessionGUID";
+        // Checking the kept session and ending the earlier ones is one statement, so one transaction: a failure ends
+        // nothing, and nothing runs after the commit that could refuse a login whose replacement already happened.
+        // FOR UPDATE makes the check wait for a newer login that is deleting the kept row right now; once that commits,
+        // the row is skipped, Kept is empty, nothing is deleted and the kept session is reported not live.
+        public static readonly string EndEarlierSessionsSQL = @"WITH Kept AS (
+	                SELECT US.CustomerGUID, US.UserGUID, US.LoginDate, US.UserSessionGUID
+	                FROM UserSessions US
+	                WHERE US.CustomerGUID=@CustomerGUID::UUID
+	                AND US.UserSessionGUID=@UserSessionGUID::UUID
+	                AND " + LiveSessionPredicate + @"
+	                FOR UPDATE
+	            ), Ended AS (
+	                DELETE FROM UserSessions Earlier
+	                USING Kept
+	                WHERE Earlier.CustomerGUID=Kept.CustomerGUID
+	                AND Earlier.UserGUID=Kept.UserGUID
+	                AND (Earlier.LoginDate, Earlier.UserSessionGUID) < (Kept.LoginDate, Kept.UserSessionGUID)
+	                RETURNING Earlier.UserSessionGUID
+	            )
+	            SELECT EXISTS (SELECT 1 FROM Kept) AS KeptSessionLive,
+	                ARRAY(SELECT UserSessionGUID FROM Ended) AS Ended";
 
         public static readonly string GetAllCharacters = GenericQueries.GetAllCharacters + @"
             AND " + LiveSessionPredicate;
