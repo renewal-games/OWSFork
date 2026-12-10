@@ -104,6 +104,27 @@ namespace OWSTests.Database
             Assert.Empty(await env.Users.EndEarlierSessions(env.CustomerGUID, Guid.NewGuid()));
         }
 
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task OverlappingLogins_TheOlderAdmittedLast_IsRefusedAsReplaced(SchemaSource source)
+        {
+            var env = new Env(_databases.ConnectionString(source));
+            Assert.True((await env.Users.RegisterUser(env.CustomerGUID, "player@example.com", "pw", "P", "L")).Success);
+
+            // Two logins on one account; the newer one's request is admitted first and ends the older session.
+            Guid older = await env.RawLogin("player@example.com");
+            Guid newer = await env.RawLogin("player@example.com");
+            Guid userGUID = await env.UserOf(older);
+            Assert.Null((await env.Admit(newer)).Result);
+
+            // Without the check, this was admitted and its login answered with a session that no longer resolves.
+            Assert.Equal(("session_replaced", LoginGate.ReplacedMessage), await env.Admit(older));
+
+            Assert.Null(await env.Users.GetUserSession(env.CustomerGUID, older));
+            Assert.Equal(new[] { newer }, await env.SessionsOf(userGUID));
+        }
+
         private static Guid Admitted(PlayerLoginAndCreateSession login)
         {
             Assert.True(login.Authenticated, login.ErrorMessage);
@@ -167,6 +188,8 @@ namespace OWSTests.Database
 
             /// <summary>The login function alone, without LoginGate or EndEarlierSessions.</summary>
             public async Task<Guid> RawLogin(string email) => Admitted(await Users.LoginAndCreateSession(CustomerGUID, email, "pw"));
+
+            public Task<(string Result, string Message)> Admit(Guid userSessionGUID) => _gate.AdmitNewSession(CustomerGUID, userSessionGUID);
 
             public async Task<Guid> UserOf(Guid userSessionGUID)
             {
