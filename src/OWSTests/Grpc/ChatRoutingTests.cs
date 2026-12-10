@@ -199,10 +199,11 @@ namespace OWSTests.Grpc
         }
 
         [Theory]
-        [InlineData(null)]
-        [InlineData("Different character")]
-        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string newCharacterName)
+        [InlineData(null, "session_missing_or_expired")]
+        [InlineData("Different character", "character_mismatch")]
+        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string newCharacterName, string expectedCause)
         {
+            using var log = new RejectionLog();
             var users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
             var sessions = ((SessionRepository)(object)users).Sessions;
             Guid customer = Guid.NewGuid();
@@ -253,6 +254,7 @@ namespace OWSTests.Grpc
             // A leaves its request stream open and sends no frame to trigger revalidation.
             RpcException ex = await Assert.ThrowsAsync<RpcException>(() => a.ResponseStream.MoveNext().WaitAsync(timeout));
             Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            log.AssertSingle("chat", "invalid_session", "/Chat.ChatApp/Chat", expectedCause);
             var sendError = await Record.ExceptionAsync(() => a.RequestStream.WriteAsync(General("two")).WaitAsync(timeout));
             Assert.True(sendError is InvalidOperationException or RpcException, $"Unexpected write result: {sendError}");
 

@@ -526,20 +526,46 @@ stop arriving (the box or Alloy is down), and posts to Discord `#dev-observation
 ### Refused logins and API box host alerts
 
 Health checks stay green while chat or party refuses every stream, as in the 2026-10-18 chat outage. With
-session auth on (the default), each refused stream logs `grpc_session_rejected {Service} {Reason} {Method} {Cause}` at
-Warning: `no_credentials` means the client sent no session (a client bug); `invalid_session` means the session is
-unknown, expired, or bound to another character. The alert groups by Service and Reason only. `Method` is the gRPC
-method (for example `/party.PartyApp/SendPartyMsg`). Party sets `Cause` to the check that refused the call:
-`no_credentials`, `customer_mismatch` (the body's customer GUID is not the session's), `session_missing_or_expired`,
-`character_mismatch` (the session has another character selected), or `no_actor` (the body names no acting character,
-such as a leader action with no `party_leader`). Chat and guild log `unclassified`. The log line has no session GUID
-and no IP.
+session auth on (the default), each refused stream logs
+`grpc_session_rejected {Service} {Reason} {Method} {Cause} {Session}` at Warning: `no_credentials` means the client
+sent no session (a client bug); `invalid_session` means the session is unknown, expired, or bound to another
+character. `Method` is the gRPC method (for example `/party.PartyApp/SendPartyMsg`). `Cause` is the check that refused
+the call: `no_credentials`, `customer_mismatch` (party: the body's customer GUID is not the session's),
+`session_missing_or_expired`, `character_mismatch` (the session has another character selected; for chat, also a
+character switch while the stream is open), `no_actor` (party: the body names no acting character, such as a leader
+action with no `party_leader`), or `no_selected_character` (chat: the session is live but has no character selected).
+Guild logs `unclassified`. `Session` is the first 8 hex characters of the SHA-256 of the `usersessionguid` metadata,
+or `none` when the call carried no usable one: the same session always gets the same tag, and the GUID itself (a
+bearer credential) and the IP are not logged.
+
+One zone holding a replaced, logged-out or expired session retries party registration every few seconds with the
+same GUID, so a single stale client can pass 10 refusals in a minute. To see how many sessions drove a firing, group
+the lines by tag in Explore:
+
+```logql
+sum by (Service, Reason, Cause, Session) (
+  count_over_time({service=~"owschat|owsparty"} |= "grpc_session_rejected"
+    | json Service="Service", Reason="Reason", Cause="Cause", Session="Session" [10m])
+)
+```
+
+To alert on players rather than retries, count distinct tags for `invalid_session` (and keep the raw count for
+`no_credentials`, whose tag is usually `none`):
+
+```logql
+count by (Service, Reason) (
+  sum by (Service, Reason, Session) (
+    count_over_time({service=~"owschat|owsparty"} |= "grpc_session_rejected"
+      | json Service="Service", Reason="Reason", Session="Session" | Reason="invalid_session" [10m])
+  )
+)
+```
 
 More alerts in folder `OWS API box`, same contact point. They live only in Grafana:
 
 | Alert | Fires when | Source |
 | --- | --- | --- |
-| Chat or party refusing logins | more than 10 refusals for one service and reason in 10 minutes (group `ows-health`) | `grpc_session_rejected` in `owschat` / `owsparty` |
+| Chat or party refusing logins | more than 10 refusals for one service and reason in 10 minutes (group `ows-health`); see above to count distinct sessions instead | `grpc_session_rejected` in `owschat` / `owsparty` |
 | API box CPU high | CPU stays above 85 % for 10 minutes (group `api-box-host`) | `node_cpu_seconds_total` |
 | API box memory low | memory stays above 90 % used for 5 minutes | `node_memory_MemAvailable_bytes` |
 | API box disk filling | the root disk stays above 85 % full for 10 minutes | `node_filesystem_avail_bytes` |
