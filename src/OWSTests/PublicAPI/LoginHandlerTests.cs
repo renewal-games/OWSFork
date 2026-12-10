@@ -76,6 +76,38 @@ namespace OWSTests.PublicAPI
         }
 
         [Fact]
+        public async Task SessionAlreadyEndedByANewerLogin_RefusesAsReplaced_DoesNotReportTheDeadSession()
+        {
+            // A newer login on the account was admitted first and its EndEarlierSessions deleted this session.
+            var env = new Env(banned: false, liveSessionReads: 0);
+
+            PlayerLoginAndCreateSession password = await env.Password();
+            PlayerLoginAndCreateSession steam = await env.Steam();
+
+            foreach (PlayerLoginAndCreateSession result in new[] { password, steam })
+            {
+                Assert.False(result.Authenticated);
+                Assert.Equal(Guid.Empty, result.UserSessionGuid);
+                Assert.Equal(LoginGate.ReplacedMessage, result.ErrorMessage);
+            }
+            Assert.Empty(env.EndedEarlierThan());
+        }
+
+        [Fact]
+        public async Task SessionEndedByANewerLoginWhileAdmitting_RefusesAsReplaced()
+        {
+            // The session resolves when the gate reads it, then a newer login ends it before this one's EndEarlierSessions.
+            var env = new Env(banned: false, liveSessionReads: 1);
+
+            PlayerLoginAndCreateSession result = await env.Password();
+
+            Assert.False(result.Authenticated);
+            Assert.Equal(Guid.Empty, result.UserSessionGuid);
+            Assert.Equal(LoginGate.ReplacedMessage, result.ErrorMessage);
+            Assert.Equal(new[] { SessionGUID }, env.EndedEarlierThan());
+        }
+
+        [Fact]
         public async Task EndingEarlierSessionsFails_RefusesAsUnavailable_LogsOutTheNewSession()
         {
             var env = new Env(banned: false, endEarlierThrows: true);
@@ -126,15 +158,19 @@ namespace OWSTests.PublicAPI
             private readonly ISteamAuthService _steam;
             private readonly IHeaderCustomerGUID _customer = new CustomerHeader { CustomerGUID = Guid.NewGuid() };
 
-            public Env(bool banned, bool loginsOpen = true, bool loginThrows = false, bool endEarlierThrows = false)
+            /// <param name="liveSessionReads">How many GetUserSession reads find the new session before it is gone.</param>
+            public Env(bool banned, bool loginsOpen = true, bool loginThrows = false, bool endEarlierThrows = false, int liveSessionReads = int.MaxValue)
             {
+                int sessionReads = 0;
                 (_usersProxy, _users) = Fake<IUsersRepository>.Create();
                 Func<object[], object> login = loginThrows
                     ? _ => Task.FromException<PlayerLoginAndCreateSession>(new InvalidOperationException("23505: duplicate key value violates unique constraint"))
                     : _ => Task.FromResult(new PlayerLoginAndCreateSession { Authenticated = true, UserSessionGuid = SessionGUID, ErrorMessage = "" });
                 _users.Handlers["LoginAndCreateSession"] = login;
                 _users.Handlers["SteamLoginAndCreateSession"] = login;
-                _users.Handlers["GetUserSession"] = _ => Task.FromResult(new GetUserSession { UserGuid = UserGUID, UserSessionGUID = SessionGUID, Role = "Player" });
+                _users.Handlers["GetUserSession"] = _ => Task.FromResult(sessionReads++ < liveSessionReads
+                    ? new GetUserSession { UserGuid = UserGUID, UserSessionGUID = SessionGUID, Role = "Player" }
+                    : null);
                 _users.Handlers["Logout"] = _ => Task.FromResult(new SuccessAndErrorMessage { Success = true });
                 _users.Handlers["EndEarlierSessions"] = endEarlierThrows
                     ? _ => Task.FromException<IReadOnlyList<Guid>>(new InvalidOperationException("connection refused"))
