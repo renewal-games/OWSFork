@@ -168,7 +168,7 @@ namespace OWSTests.PublicAPI
                     : _ => Task.FromResult(new PlayerLoginAndCreateSession { Authenticated = true, UserSessionGuid = SessionGUID, ErrorMessage = "" });
                 _users.Handlers["LoginAndCreateSession"] = login;
                 _users.Handlers["SteamLoginAndCreateSession"] = login;
-                _users.Handlers["GetUserSession"] = _ => Task.FromResult(sessionReads++ < liveSessionReads
+                _users.Handlers["GetUserSessionORM"] = _ => Task.FromResult(sessionReads++ < liveSessionReads
                     ? new GetUserSession { UserGuid = UserGUID, UserSessionGUID = SessionGUID, Role = "Player" }
                     : null);
                 _users.Handlers["Logout"] = _ => Task.FromResult(new SuccessAndErrorMessage { Success = true });

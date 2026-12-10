@@ -47,7 +47,10 @@ namespace OWSPublicAPI.Services
             (string Result, string Message) refusal;
             try
             {
-                GetUserSession session = await _users.GetUserSession(customerGUID, userSessionGUID);
+                // Both reads go to the database (GetUserSessionORM is never cached). A cached copy can outlive the
+                // row: the newer login deletes it first and evicts the cache after, and a failed eviction is only
+                // logged. Reading through the cache would also cache this session before the gate has admitted it.
+                GetUserSession session = await _users.GetUserSessionORM(customerGUID, userSessionGUID);
                 refusal = IsLive(session)
                     ? await RefusalForUser(customerGUID, session.UserGuid.Value, session.Role, checkMaintenance: true)
                     : Replaced;
@@ -57,7 +60,7 @@ namespace OWSPublicAPI.Services
 
                     // A newer login can end this session between the read above and EndEarlierSessions, which then
                     // ends nothing. Read it again so that login does not leave this one reporting a dead GUID.
-                    if (IsLive(await _users.GetUserSession(customerGUID, userSessionGUID)))
+                    if (IsLive(await _users.GetUserSessionORM(customerGUID, userSessionGUID)))
                     {
                         return (null, null);
                     }
