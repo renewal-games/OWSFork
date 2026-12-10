@@ -873,6 +873,7 @@ namespace OWSTests.SessionCache
                 switch (targetMethod.Name)
                 {
                     case "GetUserSession":
+                    case "GetUserSessionORM":
                         GetUserSession read = Session;
                         Action afterRead = AfterNextRead;
                         AfterNextRead = null;

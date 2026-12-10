@@ -1,19 +1,24 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
 using Dapper;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
+using OWSData.Repositories.Implementations;
 using OWSData.Repositories.Implementations.Postgres;
+using OWSData.Repositories.Implementations.ValKey;
 using OWSData.Repositories.Interfaces;
 using OWSPublicAPI.Requests.Users;
 using OWSPublicAPI.Services;
 using OWSShared.Interfaces;
 using OWSShared.Options;
 using OWSTests.PublicAPI;
+using OWSTests.SessionCache;
+using StackExchange.Redis;
 using Xunit;
 
 namespace OWSTests.Database
@@ -125,6 +130,43 @@ namespace OWSTests.Database
             Assert.Equal(new[] { newer }, await env.SessionsOf(userGUID));
         }
 
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task OverlappingLogins_StaleCachedCopyOfTheEndedSession_IsStillRefusedAsReplaced(SchemaSource source)
+        {
+            var env = new Env(_databases.ConnectionString(source));
+            Assert.True((await env.Users.RegisterUser(env.CustomerGUID, "player@example.com", "pw", "P", "L")).Success);
+
+            // The session cache in front of the database, with an in-memory stand-in for Valkey.
+            UserSessionRepository.CircuitReset();
+            IDatabase valkeyInterface = DispatchProxy.Create<IDatabase, UserSessionInvalidationTests.CacheDatabaseProxy>();
+            var valkey = (UserSessionInvalidationTests.CacheDatabaseProxy)valkeyInterface;
+            var cacheOptions = Microsoft.Extensions.Options.Options.Create(new UserSessionCacheOptions { Enabled = true, SessionTtlSeconds = 60 });
+            var cachedUsers = new CachingUsersRepository(env.Users, new UserSessionRepository(cacheOptions, valkeyInterface), cacheOptions);
+
+            Guid older = await env.RawLogin("player@example.com");
+            Guid newer = await env.RawLogin("player@example.com");
+            Guid userGUID = await env.UserOf(older);
+
+            // The older session is read through the cache, which keeps a copy.
+            Assert.NotNull(await cachedUsers.GetUserSession(env.CustomerGUID, older));
+            Assert.Equal(1, valkey.SessionCount);
+
+            // The newer login's admission deletes the older row in PostgreSQL. Its eviction from the cache comes after
+            // the delete, and a failed one is only logged; here it has not happened, so the cached copy stays.
+            Assert.Equal(new[] { older }, await env.Users.EndEarlierSessions(env.CustomerGUID, newer));
+            Assert.Equal(1, valkey.SessionCount);
+
+            // The older login's request reaches the gate now.
+            PlayerLoginAndCreateSession login = await env.PasswordLoginOf(older, cachedUsers);
+
+            Assert.False(login.Authenticated);
+            Assert.Equal(Guid.Empty, login.UserSessionGuid);
+            Assert.Equal(LoginGate.ReplacedMessage, login.ErrorMessage);
+            Assert.Equal(new[] { newer }, await env.SessionsOf(userGUID));
+        }
+
         private static Guid Admitted(PlayerLoginAndCreateSession login)
         {
             Assert.True(login.Authenticated, login.ErrorMessage);
@@ -137,6 +179,8 @@ namespace OWSTests.Database
             private readonly string _connectionString;
             private readonly IAuditRepository _audit;
             private readonly LoginGate _gate;
+            private readonly ISanctionsRepository _sanctions;
+            private readonly IConsoleSettingsRepository _settings;
             private readonly IHeaderCustomerGUID _customer;
             private readonly Fake<ISteamAuthService> _steamFake;
             private readonly ISteamAuthService _steam;
@@ -148,14 +192,14 @@ namespace OWSTests.Database
                 Users = new UsersRepository(storage, Microsoft.Extensions.Logging.Abstractions.NullLogger<UsersRepository>.Instance);
                 _customer = new CustomerHeader { CustomerGUID = Guid.NewGuid() };
 
-                (ISanctionsRepository sanctions, Fake<ISanctionsRepository> sanctionsFake) = Fake<ISanctionsRepository>.Create();
+                (_sanctions, Fake<ISanctionsRepository> sanctionsFake) = Fake<ISanctionsRepository>.Create();
                 sanctionsFake.Handlers["GetActive"] = _ => Task.FromResult(new ActiveSanctions
                 {
                     Ban = Banned ? new Sanction { Kind = SanctionKinds.Ban, Active = true, Reason = "test" } : null
                 });
 
                 // ConsoleSettings is one table for the whole database behind a static cache, so maintenance stays a fake.
-                (IConsoleSettingsRepository settings, Fake<IConsoleSettingsRepository> settingsFake) = Fake<IConsoleSettingsRepository>.Create();
+                (_settings, Fake<IConsoleSettingsRepository> settingsFake) = Fake<IConsoleSettingsRepository>.Create();
                 settingsFake.Handlers["GetAll"] = _ => Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
 
                 (_audit, Fake<IAuditRepository> auditFake) = Fake<IAuditRepository>.Create();
@@ -164,7 +208,7 @@ namespace OWSTests.Database
                 (_steam, _steamFake) = Fake<ISteamAuthService>.Create();
                 _steamFake.Handlers["GetPersonaName"] = _ => Task.FromResult("Persona");
 
-                _gate = new LoginGate(sanctions, settings, Users);
+                _gate = new LoginGate(_sanctions, _settings, Users);
             }
 
             public UsersRepository Users { get; }
@@ -190,6 +234,20 @@ namespace OWSTests.Database
             public async Task<Guid> RawLogin(string email) => Admitted(await Users.LoginAndCreateSession(CustomerGUID, email, "pw"));
 
             public Task<(string Result, string Message)> Admit(Guid userSessionGUID) => _gate.AdmitNewSession(CustomerGUID, userSessionGUID);
+
+            /// <summary>
+            /// The password handler for a login whose login function created userSessionGUID, admitted by a LoginGate
+            /// over gateUsers.
+            /// </summary>
+            public async Task<PlayerLoginAndCreateSession> PasswordLoginOf(Guid userSessionGUID, IUsersRepository gateUsers)
+            {
+                (IUsersRepository login, Fake<IUsersRepository> loginFake) = Fake<IUsersRepository>.Create();
+                loginFake.Handlers["LoginAndCreateSession"] = _ => Task.FromResult(
+                    new PlayerLoginAndCreateSession { Authenticated = true, UserSessionGuid = userSessionGUID, ErrorMessage = "" });
+                var request = new LoginAndCreateSessionRequest { Email = "player@example.com", Password = "pw" };
+                request.SetData(login, _customer, _audit, new LoginGate(_sanctions, _settings, gateUsers));
+                return Body(await request.Handle());
+            }
 
             public async Task<Guid> UserOf(Guid userSessionGUID)
             {
