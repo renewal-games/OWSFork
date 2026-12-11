@@ -285,6 +285,13 @@ namespace OWSData.Repositories.Implementations.Postgres
                 parameter.Add("@WorldServerID", worldServerID);
                 parameter.Add("@ServerStatus", 0);
 
+                // Instances before memberships: a handoff share-locks its destination instance and then rewrites the
+                // character's CharOnMapInstance rows, so deleting the memberships first would deadlock with it.
+                await conn.ExecuteAsync(PostgresQueries.LockMapInstancesForWorldServer,
+                    parameter,
+                    transaction: transaction,
+                    commandType: CommandType.Text);
+
                 await conn.ExecuteAsync(GenericQueries.RemoveAllCharactersFromAllInstancesByWorldID,
                     parameter,
                     transaction: transaction,
