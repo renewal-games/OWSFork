@@ -14,7 +14,11 @@ namespace OWSInstanceLauncher.Services
         private readonly Settings settings;
         //private readonly ILogger logger;
         private readonly Timer timer;
-        //1 while a callback is running the action; overlapping ticks see it and skip.
+        //Idle while no callback is running the action; Running while one is, so overlapping ticks skip; Done once a
+        //run-once job has finished, so every later tick skips for good.
+        private const int Idle = 0;
+        private const int Running = 1;
+        private const int Done = 2;
         private int running;
 
         public TimedHostedService(SimpleInjector.Container container, Settings settings/*, ILogger logger*/)
@@ -34,17 +38,24 @@ namespace OWSInstanceLauncher.Services
             return Task.CompletedTask;
         }
 
-        private void DoWork()
+        //Internal so tests can deliver a tick directly, such as the one a timer queued before it was stopped.
+        internal void DoWork()
         {
             //The timer starts a new callback every period even while the last one is still running, and the jobs are
             //singletons with unsynchronized state (e.g. the health monitor's orphan miss counts). A tick that arrives
             //while a run is in progress is skipped; the next tick after the run finishes runs normally.
-            if (Interlocked.CompareExchange(ref this.running, 1, 0) != 0)
+            int state = Interlocked.CompareExchange(ref this.running, Running, Idle);
+            if (state == Done)
+            {
+                return;
+            }
+            if (state != Idle)
             {
                 Log.Warning("{Job} is still running from an earlier tick; skipping this tick.", typeof(TService).Name);
                 return;
             }
 
+            int after = Idle;
             try
             {
                 using (AsyncScopedLifestyle.BeginScope(this.container))
@@ -53,6 +64,9 @@ namespace OWSInstanceLauncher.Services
                     this.settings.Action(service);
                     if (settings.RunOnce)
                     {
+                        //Stopping the timer does not recall a tick it has already queued to the thread pool, and that tick
+                        //can start after this run releases the guard. Done keeps it from running the job a second time.
+                        after = Done;
                         this.timer.Change(Timeout.Infinite, 0);
                     }
                 }
@@ -63,7 +77,7 @@ namespace OWSInstanceLauncher.Services
             }
             finally
             {
-                Volatile.Write(ref this.running, 0);
+                Volatile.Write(ref this.running, after);
             }
         }
 

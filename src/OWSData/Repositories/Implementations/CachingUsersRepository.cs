@@ -148,14 +148,15 @@ namespace OWSData.Repositories.Implementations
         }
 
         // The ended sessions are evicted like a logout, so a cached copy cannot outlive its row.
-        public async Task<IReadOnlyList<Guid>> EndEarlierSessions(Guid customerGUID, Guid userSessionGUID)
+        // Nothing here throws once the database has committed, so an admitted login is never answered as unavailable.
+        public async Task<EarlierSessionsEnded> EndEarlierSessions(Guid customerGUID, Guid userSessionGUID)
         {
-            IReadOnlyList<Guid> ended = await _inner.EndEarlierSessions(customerGUID, userSessionGUID);
-            if (_options.Enabled && ended.Count > 0)
+            EarlierSessionsEnded result = await _inner.EndEarlierSessions(customerGUID, userSessionGUID);
+            if (_options.Enabled && result.Ended.Count > 0)
             {
                 // Every ended session logged in before the kept one, so none outlives it.
                 TimeSpan remaining = await RemainingLifetimeInDatabase(customerGUID, userSessionGUID);
-                foreach (Guid session in ended)
+                foreach (Guid session in result.Ended)
                 {
                     try
                     {
@@ -169,7 +170,7 @@ namespace OWSData.Repositories.Implementations
                     }
                 }
             }
-            return ended;
+            return result;
         }
 
         public async Task<SuccessAndErrorMessage> UserSessionSetSelectedCharacter(Guid customerGUID, Guid userSessionGUID, string selectedCharacterName)

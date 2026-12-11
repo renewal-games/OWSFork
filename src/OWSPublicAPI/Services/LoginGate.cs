@@ -18,6 +18,9 @@ namespace OWSPublicAPI.Services
     {
         public const string MaintenanceMessage = "The servers are closed for maintenance. Try again later.";
         public const string UnavailableMessage = "Login service unavailable";
+        public const string ReplacedMessage = "A newer login on this account replaced this one.";
+
+        private static readonly (string Result, string Message) Replaced = ("session_replaced", ReplacedMessage);
 
         private readonly ISanctionsRepository _sanctions;
         private readonly IConsoleSettingsRepository _settings;
@@ -35,6 +38,8 @@ namespace OWSPublicAPI.Services
         /// touching the account's earlier ones. A refused session is logged out and the earlier sessions stay, so a
         /// banned or maintenance-blocked login does not kick the account's live session. An admitted session ends
         /// the earlier ones, so the account keeps one session. A database error refuses the login as unavailable.
+        /// A session that no longer resolves was ended by a newer login on the same account, which admitted first
+        /// and deleted it; it is refused as replaced rather than reported as a login with a dead GUID.
         /// </summary>
         /// <returns>The refusal as (result, player message), or (null, null) when admitted.</returns>
         public async Task<(string Result, string Message)> AdmitNewSession(Guid customerGUID, Guid userSessionGUID)
@@ -42,11 +47,24 @@ namespace OWSPublicAPI.Services
             (string Result, string Message) refusal;
             try
             {
-                refusal = await RefusalForSession(customerGUID, userSessionGUID, checkMaintenance: true);
+                // This read goes to the database (GetUserSessionORM is never cached). A cached copy can outlive the
+                // row: the newer login deletes it first and evicts the cache after, and a failed eviction is only
+                // logged. Reading through the cache would also cache this session before the gate has admitted it.
+                GetUserSession session = await _users.GetUserSessionORM(customerGUID, userSessionGUID);
+                refusal = IsLive(session)
+                    ? await RefusalForUser(customerGUID, session.UserGuid.Value, session.Role, checkMaintenance: true)
+                    : Replaced;
                 if (refusal.Result == null)
                 {
-                    await _users.EndEarlierSessions(customerGUID, userSessionGUID);
-                    return (null, null);
+                    // A newer login can end this session after the read above. EndEarlierSessions checks the session
+                    // again in the statement that ends the earlier ones, and ends nothing if it is gone. Nothing after
+                    // it may throw: once it commits the earlier sessions are gone, and refusing as unavailable would
+                    // log out the only session the account has left.
+                    if ((await _users.EndEarlierSessions(customerGUID, userSessionGUID)).KeptSessionLive)
+                    {
+                        return (null, null);
+                    }
+                    refusal = Replaced;
                 }
             }
             catch (Exception ex)
@@ -61,16 +79,7 @@ namespace OWSPublicAPI.Services
             return refusal;
         }
 
-        /// <summary>The refusal for this session's account, or null. A session that does not resolve is left to the caller's own checks.</summary>
-        public async Task<(string Result, string Message)> RefusalForSession(Guid customerGUID, Guid userSessionGUID, bool checkMaintenance)
-        {
-            GetUserSession session = await _users.GetUserSession(customerGUID, userSessionGUID);
-            if (session == null || !session.UserGuid.HasValue)
-            {
-                return (null, null);
-            }
-            return await RefusalForUser(customerGUID, session.UserGuid.Value, session.Role, checkMaintenance);
-        }
+        private static bool IsLive(GetUserSession session) => session != null && session.UserGuid.HasValue;
 
         public async Task<(string Result, string Message)> RefusalForUser(Guid customerGUID, Guid userGUID, string role, bool checkMaintenance)
         {

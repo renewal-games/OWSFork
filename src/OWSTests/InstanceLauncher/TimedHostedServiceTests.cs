@@ -145,6 +145,58 @@ namespace OWSTests.InstanceLauncher
             }
         }
 
+        //Stopping the timer does not recall a tick it already queued to the thread pool, so a run-once job can see one
+        //more tick after its run has finished and released the guard. That tick is delivered directly here.
+        [Fact]
+        public void RunOnce_ATickQueuedBeforeTheTimerStopped_DoesNotRunTheJobAgain()
+        {
+            int entries = 0;
+            using var container = NewContainer();
+            var service = new TimedHostedService<TestJob>(container, new TimedHostedService<TestJob>.Settings(
+                Timeout.InfiniteTimeSpan, true, _ => Interlocked.Increment(ref entries), _ => { }));
+            try
+            {
+                service.DoWork();
+                service.DoWork();
+
+                Assert.Equal(1, Volatile.Read(ref entries));
+            }
+            finally
+            {
+                service.Dispose();
+            }
+        }
+
+        //A run-once job that throws has not run; the launcher's startup job relies on the next tick to retry it.
+        [Fact]
+        public void RunOnce_AFailedRun_IsRetriedOnTheNextTick()
+        {
+            int entries = 0;
+            void Action(TestJob job)
+            {
+                if (Interlocked.Increment(ref entries) == 1)
+                {
+                    throw new InvalidOperationException("Simulated startup failure.");
+                }
+            }
+
+            using var container = NewContainer();
+            var service = new TimedHostedService<TestJob>(container, new TimedHostedService<TestJob>.Settings(
+                Timeout.InfiniteTimeSpan, true, Action, _ => { }));
+            try
+            {
+                service.DoWork();
+                service.DoWork();
+                service.DoWork();
+
+                Assert.Equal(2, Volatile.Read(ref entries));
+            }
+            finally
+            {
+                service.Dispose();
+            }
+        }
+
         private static Container NewContainer()
         {
             var container = new Container();
