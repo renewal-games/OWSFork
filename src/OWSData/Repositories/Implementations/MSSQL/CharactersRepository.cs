@@ -819,13 +819,15 @@ namespace OWSData.Repositories.Implementations.MSSQL
         public Task PreparePartyFormCreate(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
             => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
 
-        public Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId)
+        public Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId,
+            CancellationToken cancellationToken = default)
             => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
 
         public Task AcknowledgePartyFormCancellation(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
             => throw new NotSupportedException("Party form recovery requires PostgreSQL.");
 
-        public Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName)
+        public Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName,
+            CancellationToken cancellationToken = default)
             => throw new NotSupportedException("Party mutation receipts require PostgreSQL.");
 
         public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false)
@@ -882,7 +884,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
             }
             return partyRequest;
         }
-        public async Task<PartyToSend> GetInitialPartySettings(Guid customerGUID, string charName)
+        public async Task<PartyToSend> GetInitialPartySettings(Guid customerGUID, string charName, CancellationToken cancellationToken = default)
         {
             PartyToSend partyRequest = new PartyToSend();
             partyRequest.PartyAction = PartyAction.MessageTypeCreate;

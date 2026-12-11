@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Dapper;
 using Npgsql;
@@ -114,6 +115,38 @@ namespace OWSTests.Database
             Assert.Equal("Party mutation was canceled.", error.Message);
             Assert.False(await characters.ResolvePartyMutation(customer, mutation, "Leader"));
             Assert.Equal(1, await MemberCount(customer, partyGuid));
+        }
+
+        // A party stream that closes while its registration resolves a mutation cancels the database work itself:
+        // the waiting command stops at once, no receipt is recorded, and the next registration resolves it afresh.
+        [PostgresFact]
+        public async Task MutationRecovery_CancelledWhileWaiting_ExitsAndRecordsNoReceipt()
+        {
+            Guid customer = Guid.NewGuid();
+            Guid mutation = Guid.NewGuid();
+            await SeedCharacters(customer, null, "Leader", "Target");
+            CharactersRepository characters = Characters();
+            object keys = new { Customer = customer, Mutation = mutation };
+            const string receipts = "SELECT COUNT(*)::INT FROM PartyMutationReceipt WHERE CustomerGUID = @Customer AND MutationId = @Mutation";
+
+            await using var gate = new NpgsqlConnection(Db);
+            await gate.OpenAsync();
+            await using NpgsqlTransaction gateTx = await gate.BeginTransactionAsync();
+            await gate.ExecuteAsync("SELECT pg_advisory_xact_lock(hashtextextended(@LockKey, 0))",
+                new { LockKey = $"party-mutation:{customer:D}:{mutation:D}" }, gateTx);
+
+            using var streamClosed = new CancellationTokenSource();
+            Task<bool> resolve = characters.ResolvePartyMutation(customer, mutation, "Target", streamClosed.Token);
+            await WaitForLockWaiters(1, resolve);
+            streamClosed.Cancel();
+
+            // Ends while the gate still holds the lock, so the command was cancelled rather than left running.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => resolve.WaitAsync(TimeSpan.FromSeconds(10)));
+            await gateTx.CommitAsync();
+
+            Assert.Equal(0, await Scalar<int>(receipts, keys));
+            Assert.False(await characters.ResolvePartyMutation(customer, mutation, "Target"));
+            Assert.Equal(1, await Scalar<int>(receipts, keys));
         }
 
         [PostgresFact]

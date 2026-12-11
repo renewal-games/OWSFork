@@ -77,7 +77,8 @@ namespace OWSParty.Service
                 ThrowInvalidArgument("Party mutation recovery requires snapshot support.");
             }
 
-            if (GrpcSessionAuth.IsRequired || mutationId.HasValue || registration.HasValue)
+            bool sessionAuthorized = GrpcSessionAuth.IsRequired || mutationId.HasValue || registration.HasValue;
+            if (sessionAuthorized)
             {
                 (userName, GrpcSessionAuth.RejectCause? cause) = await GetAuthorizedCharacter(context, parsedCustomerGuid, userName);
                 if (userName == null)
@@ -98,6 +99,8 @@ namespace OWSParty.Service
                 }
             }
 
+            // Ends when the call does, or when a recheck finds the session no longer selects this character.
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
             var clientInfo = new ClientInfo
             {
                 RegistrationOrder = registrationOrder,
@@ -105,7 +108,10 @@ namespace OWSParty.Service
                 Id = id,
                 UserName = userName,
                 ServerStreamWriter = responseStream,
-                ReadCurrentRoster = usesSnapshots ? () => _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName) : null
+                StreamClosed = lifetime.Token,
+                ReadCurrentRoster = usesSnapshots
+                    ? () => _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName, lifetime.Token)
+                    : null
             };
             context.CancellationToken.ThrowIfCancellationRequested();
             ClientInfo active = _partyClients.AddOrUpdate(userName, clientInfo, (_, current) =>
@@ -115,20 +121,29 @@ namespace OWSParty.Service
                 throw new RpcException(new Status(StatusCode.FailedPrecondition, "A newer party registration is active."));
             }
 
+            Task<GrpcSessionAuth.RejectCause?> sessionCheck = sessionAuthorized
+                ? CheckSessionLifetime(context, parsedCustomerGuid, userName, lifetime)
+                : Task.FromResult<GrpcSessionAuth.RejectCause?>(null);
+            GrpcSessionAuth.RejectCause? invalidSession;
             try
             {
+                // Startup reads stop at the stream lifetime too: a session invalidated while one is pending cancels
+                // its database command, and nothing it returns is written. The reads are awaited to the end rather
+                // than abandoned, so the database work stays under this call's connection lease until it exits.
+                CancellationToken streamOpen = lifetime.Token;
                 PartyAction snapshotAction = PartyAction.MessageTypeInitialRestore;
                 if (mutationId.HasValue)
                 {
-                    bool committed = await _charactersRepository.ResolvePartyMutation(parsedCustomerGuid, mutationId.Value, userName);
+                    bool committed = await _charactersRepository.ResolvePartyMutation(
+                        parsedCustomerGuid, mutationId.Value, userName, streamOpen);
                     snapshotAction = committed ? PartyAction.MessageTypeMutationCommitted : PartyAction.MessageTypeMutationCanceled;
                 }
 
                 PartyToSend party;
                 do
                 {
-                    context.CancellationToken.ThrowIfCancellationRequested();
-                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName);
+                    streamOpen.ThrowIfCancellationRequested();
+                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName, streamOpen);
                 }
                 while (!clientInfo.TryFinishSnapshot());
 
@@ -137,19 +152,20 @@ namespace OWSParty.Service
                 {
                     party ??= new PartyToSend { CustomerGuid = parsedCustomerGuid.ToString() };
                     party.PartyAction = snapshotAction;
-                    await responseStream.WriteAsync(party);
+                    await WriteStartup(party);
                 }
                 else if (party != null && party.PartyMembers.Count != 0)
                 {
-                    await responseStream.WriteAsync(party);
+                    await WriteStartup(party);
                 }
 
                 if (recoversForms)
                 {
+                    streamOpen.ThrowIfCancellationRequested();
                     foreach (Guid canceled in await _charactersRepository.GetCanceledPartyFormCreates(
-                        parsedCustomerGuid, userName, registration.Value))
+                        parsedCustomerGuid, userName, registration.Value, streamOpen))
                     {
-                        await responseStream.WriteAsync(new PartyToSend
+                        await WriteStartup(new PartyToSend
                         {
                             CustomerGuid = parsedCustomerGuid.ToString(),
                             PartyAction = PartyAction.MessageTypeFormCanceled,
@@ -158,16 +174,80 @@ namespace OWSParty.Service
                     }
                 }
 
+                Task WriteStartup(PartyToSend message)
+                {
+                    streamOpen.ThrowIfCancellationRequested();
+                    return responseStream.WriteAsync(message).WaitAsync(streamOpen);
+                }
+
                 clientInfo.ReleaseSnapshotWriter();
-                await Task.Delay(Timeout.Infinite, context.CancellationToken);
+                await Task.Delay(Timeout.Infinite, lifetime.Token);
             }
-            catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested)
+            catch (Exception) when (lifetime.IsCancellationRequested)
             {
+                // The call ended or its session was invalidated; a startup read cut short by that cancellation
+                // can fail with its own error, which no longer matters.
             }
             finally
             {
+                // Close the stream to queued and in-flight writes, then drop only this registration so a
+                // replacement registered under the same name stays.
+                lifetime.Cancel();
                 ((ICollection<KeyValuePair<string, ClientInfo>>)_partyClients).Remove(new(userName, clientInfo));
                 clientInfo.ReleaseSnapshotWriter();
+                invalidSession = await sessionCheck;
+            }
+
+            if (invalidSession.HasValue)
+            {
+                GrpcSessionAuth.LogRejected(context, "party", invalidSession);
+                throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party registration."));
+            }
+        }
+
+        /// <summary>How often an open party stream re-reads its session. Tests shorten it.</summary>
+        protected virtual TimeSpan SessionRecheckInterval => TimeSpan.FromSeconds(30);
+
+        // Re-runs the registration check until the stream ends. Returns the refusing check, after cancelling
+        // the stream, once the session is gone or selects another character; null when the stream ended first.
+        private async Task<GrpcSessionAuth.RejectCause?> CheckSessionLifetime(ServerCallContext context, Guid customerGuid,
+            string userName, CancellationTokenSource lifetime)
+        {
+            CancellationToken cancellationToken = lifetime.Token;
+            try
+            {
+                while (true)
+                {
+                    await Task.Delay(SessionRecheckInterval, cancellationToken);
+
+                    string authorizedName;
+                    GrpcSessionAuth.RejectCause? cause;
+                    try
+                    {
+                        (authorizedName, cause) = await GetAuthorizedCharacter(context, customerGuid, userName)
+                            .WaitAsync(cancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        // Keep the stream open during a database failure and retry on the next check.
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _logger.LogDebug(ex, "Party session recheck for {CharName} failed; keeping the stream open.", userName);
+                        continue;
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (authorizedName != null)
+                    {
+                        continue;
+                    }
+
+                    lifetime.Cancel();
+                    return cause ?? GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return null;
             }
         }
 
@@ -866,6 +946,9 @@ namespace OWSParty.Service
         public IServerStreamWriter<PartyToSend> ServerStreamWriter { get; set; }
         public Func<Task<PartyToSend>> ReadCurrentRoster { get; init; }
 
+        /// <summary>Cancelled when the RegisterParty call ends; later writes to this client are dropped.</summary>
+        public CancellationToken StreamClosed { get; init; }
+
         // The roster this stream last received; member status relays go to these members only.
         public PartyToSend Roster => _roster;
 
@@ -914,9 +997,18 @@ namespace OWSParty.Service
                 }
             }
 
-            await _writer.WaitAsync();
+            // Writes queued behind another stop waiting once the stream closes. The write holding the turn may
+            // be re-reading the roster; that read is cancelled by the same close (see ReadCurrentRoster).
+            bool hasTurn = false;
             try
             {
+                await _writer.WaitAsync(StreamClosed);
+                hasTurn = true;
+                if (StreamClosed.IsCancellationRequested)
+                {
+                    return;
+                }
+
                 // Party writes commit in database order, but their broadcasts can arrive out of order.
                 if (rosterUpdate && ReadCurrentRoster != null)
                 {
@@ -939,15 +1031,28 @@ namespace OWSParty.Service
                     }
                 }
 
-                await ServerStreamWriter.WriteAsync(message);
+                if (StreamClosed.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                // Stop waiting once the stream closes so the RPC can finish and later writes drain.
+                await ServerStreamWriter.WriteAsync(message).WaitAsync(StreamClosed);
                 if (rosterUpdate && ReadCurrentRoster != null)
                 {
                     SetRoster(message.PartyAction == PartyAction.MessageTypeLeave ? null : message);
                 }
             }
+            catch (Exception) when (StreamClosed.IsCancellationRequested)
+            {
+                // The stream closed while this write waited, re-read the roster or wrote; it is dropped.
+            }
             finally
             {
-                _writer.Release();
+                if (hasTurn)
+                {
+                    _writer.Release();
+                }
             }
         }
     }
