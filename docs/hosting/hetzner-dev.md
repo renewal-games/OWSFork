@@ -87,7 +87,10 @@ Additional env vars for production hardening (set in `.env.hetzner-dev`):
 - `OWS_MIGRATIONS_BASELINE` — see Database Migrations below.
 - `OWS_DB_MAX_POOL_SIZE` / `OWS_DB_MIN_POOL_SIZE` — per-service Npgsql pool bounds. Six
   services share one Postgres (`max_connections=40`), so the default cap is 5 (6×5=30).
-  Raise once Postgres has more connections or PgBouncer is in front.
+  Raise once Postgres has more connections or PgBouncer is in front. Chat sizes its
+  stream-authentication lookups from this pool: at most the pool less two run at once (3 at
+  the default 5), and one address gets at most all but one of those, so a slow or flooding
+  address can't take every connection.
 - `UserSessionCacheValkeyPassword` / `OWS_SESSION_CACHE_ENABLED` — the Valkey session cache
   (loopback-bound `usersessioncache` service). OWSPublicAPI reads sessions through it with a
   short TTL and DB fallback; a Valkey outage degrades to Postgres via a circuit breaker, so

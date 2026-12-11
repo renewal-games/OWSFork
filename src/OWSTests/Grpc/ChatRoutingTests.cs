@@ -107,11 +107,13 @@ namespace OWSTests.Grpc
                 var stalled = chat.Start("A", lookup: stall.Task);
                 stalled.ExpectedFailure = true;
 
-                // A lookup in progress holds no stream slot: B still gets the only one.
-                var b = await chat.Connect("B");
+                // A lookup in progress holds no stream slot: B still gets the only one. (B comes from another
+                // address: with two lookups in all, one address may hold only one.)
+                var b = await chat.Connect("B", peer: "ipv4:127.0.0.3:1");
 
                 // Lookups have their own bound: with two stalled, the next stream is refused before its lookup.
-                var stalledToo = chat.Start("C", lookup: stall.Task);
+                // (One address may hold all but one of them, so the second comes from another address.)
+                var stalledToo = chat.Start("C", lookup: stall.Task, peer: "ipv4:127.0.0.2:1");
                 stalledToo.ExpectedFailure = true;
                 Assert.Contains("session checks", (await AssertRefused(chat.Start("D"), StatusCode.ResourceExhausted)).Status.Detail);
 
@@ -229,15 +231,110 @@ namespace OWSTests.Grpc
         }
 
         [Fact]
-        public async Task AddressCap_IsAppliedBeforeSessionLookup_AndIgnoresSourcePort()
+        public async Task AddressCap_IgnoresSourcePort_AndAStreamStillAuthenticatingHoldsNoAddressSlot()
         {
             using var settings = new Settings(("OWS_CHAT_MAX_STREAMS_PER_IP", "1"));
             await using var chat = new ChatHarness();
-            await chat.Connect("A");
-            var rejected = new Connection();
-            var error = await Assert.ThrowsAsync<RpcException>(() => new ChatService(null, null, null, null)
-                .Chat(rejected, rejected, new CallContext(Guid.NewGuid(), Guid.NewGuid(), "ipv4:127.0.0.1:999")));
-            Assert.Equal(StatusCode.ResourceExhausted, error.StatusCode);
+            var stall = new TaskCompletionSource<GetUserSession>();
+            try
+            {
+                // A stream whose session lookup is still running holds only a lookup slot...
+                var authenticating = chat.Start("P", lookup: stall.Task, peer: "ipv4:10.2.0.1:1");
+                authenticating.ExpectedFailure = true;
+                // ...so the address's only stream slot is still free.
+                await chat.Connect("A", peer: "ipv4:10.2.0.1:2");
+
+                // Now the address is full for another account, whatever its source port; other addresses are not.
+                await AssertRefused(chat.Start("B", peer: "ipv4:10.2.0.1:3"), StatusCode.ResourceExhausted);
+                await chat.Connect("C", peer: "ipv4:10.2.0.2:1");
+            }
+            finally
+            {
+                stall.TrySetResult(null);
+            }
+        }
+
+        [Fact]
+        public async Task AccountReplacement_InheritsTheAddressSlot_WhileTheAddressAndGlobalCapsAreFull()
+        {
+            using var settings = new Settings(("OWS_GRPC_MAX_CONNECTIONS", "2"), ("OWS_CHAT_MAX_STREAMS_PER_IP", "2"));
+            await using var chat = new ChatHarness();
+            var user = Guid.NewGuid();
+            var oldest = await chat.Connect("A", user: user, peer: "ipv4:10.1.0.1:5000");
+            oldest.ExpectedFailure = true;
+            var second = await chat.Connect("A", user: user, peer: "ipv4:10.1.0.1:5001");
+
+            // Both caps are full: another account is refused from A's address and from any other.
+            await AssertRefused(chat.Start("B", peer: "ipv4:10.1.0.1:5002"), StatusCode.ResourceExhausted);
+            await AssertRefused(chat.Start("C", peer: "ipv4:10.1.0.2:5000"), StatusCode.ResourceExhausted);
+
+            // A's reconnect from the same address replaces its oldest stream and takes over both its slots.
+            var newest = await chat.Connect("A", user: user, peer: "ipv4:10.1.0.1:5003");
+            var error = await Assert.ThrowsAsync<RpcException>(() => oldest.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Aborted, error.StatusCode);
+            Assert.False(second.Running.IsCompleted);
+            Assert.False(newest.Running.IsCompleted);
+
+            // The slots moved rather than being copied: both caps are still full for everyone else.
+            await AssertRefused(chat.Start("B", peer: "ipv4:10.1.0.1:5004"), StatusCode.ResourceExhausted);
+            await AssertRefused(chat.Start("C", peer: "ipv4:10.1.0.2:5001"), StatusCode.ResourceExhausted);
+
+            // Once A's streams end, the address takes exactly two streams again.
+            second.Complete();
+            newest.Complete();
+            await Task.WhenAll(second.Running, newest.Running).WaitAsync(TimeSpan.FromSeconds(5));
+            await chat.Connect("B", peer: "ipv4:10.1.0.1:5005");
+            await chat.Connect("D", peer: "ipv4:10.1.0.1:5006");
+            await AssertRefused(chat.Start("E", peer: "ipv4:10.1.0.1:5007"), StatusCode.ResourceExhausted);
+        }
+
+        [Fact]
+        public async Task AccountReplacement_FromAnotherFullAddress_IsRefusedAndReplacesNothing()
+        {
+            using var settings = new Settings(("OWS_GRPC_MAX_CONNECTIONS", "10"), ("OWS_CHAT_MAX_STREAMS_PER_IP", "1"));
+            await using var chat = new ChatHarness();
+            var user = Guid.NewGuid();
+            var oldest = await chat.Connect("A", user: user, peer: "ipv4:10.4.0.1:1");
+            oldest.ExpectedFailure = true;
+            var second = await chat.Connect("A", user: user, peer: "ipv4:10.4.0.2:1");
+            await chat.Connect("C", peer: "ipv4:10.4.0.3:1");
+
+            // The oldest stream is on another address, so the reconnect needs a fresh slot on its own, which is full.
+            // Refusing it leaves both of A's streams running.
+            await AssertRefused(chat.Start("A", user: user, peer: "ipv4:10.4.0.3:2"), StatusCode.ResourceExhausted);
+            Assert.False(oldest.Running.IsCompleted);
+            Assert.False(second.Running.IsCompleted);
+
+            // From the oldest stream's address it inherits that slot and gets in.
+            var newest = await chat.Connect("A", user: user, peer: "ipv4:10.4.0.1:2");
+            var error = await Assert.ThrowsAsync<RpcException>(() => oldest.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(StatusCode.Aborted, error.StatusCode);
+            Assert.False(newest.Running.IsCompleted);
+        }
+
+        [Fact]
+        public async Task SessionLookups_FitInsideTheDatabasePool_AndOneAddressNeverTakesThemAll()
+        {
+            await using var chat = new ChatHarness();
+            var stall = new TaskCompletionSource<GetUserSession>();
+            // The Hetzner profile's pool: OWS_DB_MAX_POOL_SIZE=5.
+            ChatService.UseDatabasePool("Host=localhost;Username=ows;Maximum Pool Size=5");
+            try
+            {
+                // Five connections, two kept for established streams: three lookups at once, at most two per address.
+                foreach (string peer in new[] { "ipv4:10.3.0.1:1", "ipv4:10.3.0.1:2", "ipv4:10.3.0.2:1" })
+                    chat.Start("X", lookup: stall.Task, peer: peer).ExpectedFailure = true;
+
+                Assert.Contains("session checks",
+                    (await AssertRefused(chat.Start("Y", peer: "ipv4:10.3.0.1:3"), StatusCode.ResourceExhausted)).Status.Detail);
+                Assert.Contains("session checks",
+                    (await AssertRefused(chat.Start("Z", peer: "ipv4:10.3.0.3:1"), StatusCode.ResourceExhausted)).Status.Detail);
+            }
+            finally
+            {
+                ChatService.UseDatabasePool(null);
+                stall.TrySetResult(null);
+            }
         }
 
         private sealed class Settings : IDisposable
@@ -609,7 +706,7 @@ namespace OWSTests.Grpc
 
         // Acknowledge each frame on the next MoveNext, after Chat has processed it. Completing all
         // streams then drains every outbox, so absence assertions need no sleeps or timing guesses.
-        private sealed class Connection : IAsyncStreamReader<ClientMessage>, IServerStreamWriter<ServerMessage>
+        internal sealed class Connection : IAsyncStreamReader<ClientMessage>, IServerStreamWriter<ServerMessage>
         {
             private readonly Channel<(ClientMessage Message, TaskCompletionSource Processed)> _input = Channel.CreateUnbounded<(ClientMessage, TaskCompletionSource)>();
             private TaskCompletionSource _processed;
@@ -654,7 +751,7 @@ namespace OWSTests.Grpc
             }
         }
 
-        private sealed class CallContext : ServerCallContext
+        internal sealed class CallContext : ServerCallContext
         {
             private readonly Metadata _headers = new();
             private readonly string _peer;

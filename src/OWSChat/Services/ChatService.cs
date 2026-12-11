@@ -46,6 +46,13 @@ namespace OWSChat.Service
             options.MaxSendMessageSize = MaxSendMessageSize;
         }
 
+        /// <summary>
+        /// Sizes the session-lookup caps to the chat process's Postgres pool, named by its connection string, so
+        /// stalled lookups can't take every pooled connection. Program.cs and the tests both apply this; null
+        /// clears it, leaving only the OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS settings.
+        /// </summary>
+        public static void UseDatabasePool(string connectionString) => ChatAdmissionGuard.UseDatabasePool(connectionString);
+
         private sealed class Client
         {
             public string Name;
@@ -84,12 +91,8 @@ namespace OWSChat.Service
             IServerStreamWriter<ServerMessage> responseStream,
             ServerCallContext context)
         {
-            // Checked before the session lookup, so one address can't fill the lookup or stream slots
-            // with streams that never authenticate.
-            using var addressLease = ChatAdmissionGuard.TryAcquireAddress(context.Peer);
-            if (addressLease == null)
-                throw new RpcException(new Status(StatusCode.ResourceExhausted, "Chat address connection limit reached."));
-
+            // Before it authenticates a stream holds only a session-lookup slot (LookUpSession), which has its own
+            // caps, total and per address, and is bounded by the handshake timeout. Stream slots are taken after.
             var me = new Client();
             if (GrpcSessionAuth.IsRequired)
             {
@@ -118,22 +121,24 @@ namespace OWSChat.Service
 
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
 
-            // Bound the number of concurrent chat streams so a flood of connections can't
-            // exhaust memory (each stream holds a bounded outbox channel and a writer task).
-            // An authenticated stream takes its global slot through its account: at most two streams
-            // per account, and a third replaces the oldest and inherits its global slot, so it gets in
-            // even when the pool is full. The replaced stream ends at once and gives back its address
-            // slot, even if its transport has a pending write.
+            // Bound the number of concurrent chat streams, globally and per address, so a flood of connections
+            // can't exhaust memory (each stream holds a bounded outbox channel and a writer task).
+            // An authenticated stream takes its slots through its account: at most two streams per account,
+            // and a third replaces the oldest and inherits its global slot, and its address slot when both
+            // share an address, so it gets in even when the pool or its address is full. The replaced stream
+            // ends at once, and an address slot it did not pass on is freed even if its transport has a
+            // pending write.
             bool replaced = false;
             using var userLease = me.UserGuid is Guid userGuid
-                ? ChatAdmissionGuard.TryAdmitUser(userGuid, () =>
+                ? ChatAdmissionGuard.TryAdmitUser(userGuid, context.Peer, () =>
                 {
                     replaced = true;
-                    addressLease.Dispose();
                     try { lifetime.Cancel(); }
                     catch (ObjectDisposedException) { /* The old call already finished. */ }
                 }) : null;
-            using GrpcStreamGuard.ConnectionLease lease = me.UserGuid.HasValue ? null : GrpcStreamGuard.TryAcquireConnection();
+            // Session auth disabled: no account, so an address slot and a global slot of its own.
+            using var addressLease = me.UserGuid.HasValue ? null : ChatAdmissionGuard.TryAcquireAddress(context.Peer);
+            using GrpcStreamGuard.ConnectionLease lease = addressLease == null ? null : GrpcStreamGuard.TryAcquireConnection();
             if (userLease == null && lease == null)
                 throw new RpcException(new Status(StatusCode.ResourceExhausted, "Chat connection limit reached."));
 
