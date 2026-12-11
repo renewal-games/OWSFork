@@ -40,6 +40,19 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 		// Sessions expire UserSessionMaxAge() after login, so the lookups by UserSessionGUID below filter on it.
 		public const string LiveSessionPredicate = "US.LoginDate > LOCALTIMESTAMP - UserSessionMaxAge()";
 
+		// The party fence on one character, a transaction-scoped advisory lock. CharactersRepository.CreatePartyOrAddMember
+		// takes it shared for every character it puts into a party; PurgeStressBots and UsersRepository.RemoveCharacter take
+		// it exclusive before they read or change that character's memberships. Always before any Party row lock, in
+		// ascending CharacterID. It is not the Characters row lock: the shop writers (Purchase, ClaimEscrow,
+		// ResolveUndelivered, ConfirmDelivery) lock a shop or purchase row before the owner's or buyer's Characters row, so a
+		// purge holding the bots' Characters rows from its start deadlocks with a claim on a bot's shop.
+		// Two-int key: class 'PCHR' (0x50434852) and the CharacterID. CharacterID comes from one SERIAL across every
+		// customer, so the key names one character of one customer, and the two-int space cannot collide with the bigint
+		// hash keys other locks use. PurgeStressBots (StressBotPurgePartyLocks_2026-11-19.sql) hard-codes the same class.
+		public const int PartyCharacterLockClass = 1346586706;
+		public static readonly string LockPartyCharacterShared = "SELECT pg_advisory_xact_lock_shared(" + PartyCharacterLockClass + ", @CharacterID)";
+		public static readonly string LockPartyCharacterExclusive = "SELECT pg_advisory_xact_lock(" + PartyCharacterLockClass + ", @CharacterID)";
+
 		public static readonly string GetUserSessionSQL = @"SELECT US.CustomerGUID, US.UserGUID, US.UserSessionGUID, US.LoginDate,
 	            (US.LoginDate + UserSessionMaxAge())::TIMESTAMPTZ as ExpiresAt, US.SelectedCharacterName,
 	            U.Email, U.FirstName, U.LastName, U.CreateDate, U.LastAccess, U.Role,
