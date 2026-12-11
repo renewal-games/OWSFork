@@ -93,22 +93,34 @@ namespace OWSChat.Service
             var me = new Client();
             if (GrpcSessionAuth.IsRequired)
             {
-                if (GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
+                GrpcSessionAuth.RejectCause? cause = null;
+                if (!GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
+                {
+                    cause = GrpcSessionAuth.RejectCause.NoCredentials;
+                }
+                else
                 {
                     var session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
                     me.Name = session?.SelectedCharacterName?.Trim();
                     me.UserGuid = session?.UserGuid;
                     me.CustomerGuid = customerGuid;
                     me.UserSessionGuid = userSessionGuid;
+
+                    if (!me.UserGuid.HasValue)
+                        cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
+                    else if (string.IsNullOrEmpty(me.Name))
+                        cause = GrpcSessionAuth.RejectCause.NoSelectedCharacter;
                 }
 
-                if (!me.UserGuid.HasValue || string.IsNullOrEmpty(me.Name))
-                    throw RejectSession(context);
+                if (cause.HasValue)
+                    throw RejectSession(context, cause.Value);
             }
 
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
-            Task<bool> sessionCheck = me.UserSessionGuid.HasValue ? CheckSessionLifetime(me, lifetime) : Task.FromResult(false);
-            bool invalidSession;
+            Task<GrpcSessionAuth.RejectCause?> sessionCheck = me.UserSessionGuid.HasValue
+                ? CheckSessionLifetime(me, lifetime)
+                : Task.FromResult<GrpcSessionAuth.RejectCause?>(null);
+            GrpcSessionAuth.RejectCause? invalidSession;
             try
             {
                 await RouteChat(requestStream, responseStream, me, context.CancellationToken, lifetime.Token);
@@ -123,8 +135,8 @@ namespace OWSChat.Service
                 invalidSession = await sessionCheck;
             }
 
-            if (invalidSession)
-                throw RejectSession(context);
+            if (invalidSession.HasValue)
+                throw RejectSession(context, invalidSession.Value);
         }
 
         private async Task RouteChat(IAsyncStreamReader<ClientMessage> requestStream,
@@ -182,7 +194,11 @@ namespace OWSChat.Service
             }
         }
 
-        private async Task<bool> CheckSessionLifetime(Client client, CancellationTokenSource lifetime)
+        /// <summary>
+        /// Re-reads the stream's session every SessionRecheckInterval. Returns why the session stopped matching the
+        /// stream after cancelling it, or null when the stream ended first.
+        /// </summary>
+        private async Task<GrpcSessionAuth.RejectCause?> CheckSessionLifetime(Client client, CancellationTokenSource lifetime)
         {
             CancellationToken cancellationToken = lifetime.Token;
             try
@@ -205,23 +221,27 @@ namespace OWSChat.Service
                     }
 
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (session != null && session.UserGuid == client.UserGuid &&
-                        string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+                    GrpcSessionAuth.RejectCause cause;
+                    if (session == null || session.UserGuid != client.UserGuid)
+                        cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
+                    else if (!string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+                        cause = GrpcSessionAuth.RejectCause.CharacterMismatch;
+                    else
                         continue;
 
                     lifetime.Cancel();
-                    return true;
+                    return cause;
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                return false;
+                return null;
             }
         }
 
-        private static RpcException RejectSession(ServerCallContext context)
+        private static RpcException RejectSession(ServerCallContext context, GrpcSessionAuth.RejectCause cause)
         {
-            GrpcSessionAuth.LogRejected(context, "chat");
+            GrpcSessionAuth.LogRejected(context, "chat", cause);
             return new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
         }
 

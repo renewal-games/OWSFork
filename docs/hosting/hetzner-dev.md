@@ -526,20 +526,103 @@ stop arriving (the box or Alloy is down), and posts to Discord `#dev-observation
 ### Refused logins and API box host alerts
 
 Health checks stay green while chat or party refuses every stream, as in the 2026-10-18 chat outage. With
-session auth on (the default), each refused stream logs `grpc_session_rejected {Service} {Reason} {Method} {Cause}` at
-Warning: `no_credentials` means the client sent no session (a client bug); `invalid_session` means the session is
-unknown, expired, or bound to another character. The alert groups by Service and Reason only. `Method` is the gRPC
-method (for example `/party.PartyApp/SendPartyMsg`). Party sets `Cause` to the check that refused the call:
-`no_credentials`, `customer_mismatch` (the body's customer GUID is not the session's), `session_missing_or_expired`,
-`character_mismatch` (the session has another character selected), or `no_actor` (the body names no acting character,
-such as a leader action with no `party_leader`). Chat and guild log `unclassified`. The log line has no session GUID
-and no IP.
+session auth on (the default), each refused stream logs
+`grpc_session_rejected {Service} {Reason} {Method} {Cause} {Session}` at Warning: `no_credentials` means the client
+sent no session (a client bug); `invalid_session` means the session is unknown, expired, or bound to another
+character. `Method` is the gRPC method (for example `/party.PartyApp/SendPartyMsg`). `Cause` is the check that refused
+the call: `no_credentials`, `customer_mismatch` (party: the body's customer GUID is not the session's),
+`session_missing_or_expired`, `character_mismatch` (the session has another character selected; for chat, also a
+character switch while the stream is open), `no_actor` (party: the body names no acting character, such as a leader
+action with no `party_leader`), or `no_selected_character` (chat: the session is live but has no character selected).
+Guild logs `unclassified`. `Session` is the first 8 hex characters of the SHA-256 of the `usersessionguid` metadata,
+or `none` when the call carried no usable one: the same session always gets the same tag, and the GUID itself (a
+bearer credential) and the IP are not logged.
+
+One zone holding a replaced, logged-out or expired session retries party registration every few seconds with the
+same GUID, so a single stale client can pass 10 refusals in a minute. To see how many sessions drove a firing, group
+the lines by tag in Explore:
+
+```logql
+sum by (Service, Reason, Cause, Session) (
+  count_over_time({service=~"owschat|owsparty"} |= "grpc_session_rejected"
+    | json Service="Service", Reason="Reason", Cause="Cause", Session="Session" [10m])
+)
+```
+
+#### Rule: Chat or party refusing logins
+
+The rule counts sessions for `invalid_session` and refusals for `no_credentials`. A stale session refused 30 times is
+one session, but a client with no session has no tag (`none`), so the raw count is the only signal there. Edit the
+existing rule in Grafana (folder `OWS API box`, group `ows-health`, contact point `discord-dev-observation`); it is not
+provisioned from this repo.
+
+**Rollout order is required.** Change the rule only after `owschat` and `owsparty` both run a build that logs
+`{Session}`. On older lines `Session` extracts as empty, so every `invalid_session` refusal collapses into one tag and
+that branch can never fire. Until the rule is changed, the old raw count still fires on one zone retrying one stale
+session.
+
+1. Query A, Loki, type **Instant**:
+
+   ```logql
+   (
+     count by (Service, Reason) (
+       sum by (Service, Reason, Session) (
+         count_over_time({service=~"owschat|owsparty"} |= "grpc_session_rejected"
+           | json Service="Service", Reason="Reason", Session="Session" | Reason="invalid_session" [10m])
+       )
+     ) > 3
+   )
+   or
+   (
+     sum by (Service, Reason) (
+       count_over_time({service=~"owschat|owsparty"} |= "grpc_session_rejected"
+         | json Service="Service", Reason="Reason" | Reason="no_credentials" [10m])
+     ) > 10
+   )
+   ```
+
+   The thresholds are inside the query because the two branches differ: more than 3 distinct sessions, or more than
+   10 refusals with no session, for one service in 10 minutes. A series below its threshold is dropped, so the value
+   in the notification is the session count (`invalid_session`) or the refusal count (`no_credentials`).
+2. Expression B: Reduce, Last, input A. Expression C (the alert condition): Threshold, B is above 0.
+3. Keep the group's 30 s evaluation and the rule's current pending period and labels, so routing to Discord is
+   unchanged.
+4. **No data and error handling:** set *Alert state if no data* to **Normal** (shown as OK in newer Grafana).
+   A quiet window, or one below both thresholds, returns no series; with the default (No Data) the rule would sit in
+   a NoData state, notify, and never resolve to Normal. Leave *Alert state if execution error* on **Error**, so a Loki
+   outage still shows up.
+
+Verify on the box after both the deploy and the rule change, from `/opt/owsfork/src/OWSData/Protos`. You need
+[grpcurl](https://github.com/fullstorydev/grpcurl/releases) (not installed by these docs). Each call should print
+`Code: Unauthenticated`. Each step posts to `#dev-observation`, so warn the channel first. Watch the rule's state in
+Grafana, Alerting, Alert rules.
+
+```bash
+party() { grpcurl -plaintext -import-path . -proto Party.proto "$@" 127.0.0.1:44364 Party.PartyApp/SendPartyMsg; }
+C=$(cat /proc/sys/kernel/random/uuid)
+BODY="{\"customer_guid\":\"$C\",\"party_action\":\"MESSAGE_TYPE_LEAVE\",\"party_members\":[{\"char_name\":\"AlertTest\"}]}"
+
+# 1. One stale session, 30 refusals: one tag. The rule must stay Normal (the old rule fired on this).
+S=$(cat /proc/sys/kernel/random/uuid)
+for i in $(seq 30); do party -H "customerguid: $C" -H "usersessionguid: $S" -d "$BODY"; sleep 1; done
+
+# 2. Five more sessions (six tags with step 1): the rule must fire for Service=party, Reason=invalid_session.
+for i in $(seq 5); do party -H "customerguid: $C" -H "usersessionguid: $(cat /proc/sys/kernel/random/uuid)" -d "$BODY"; done
+
+# 3. Eleven calls with no session: the rule must fire for Service=party, Reason=no_credentials.
+for i in $(seq 11); do party -d "$BODY"; done
+
+# 4. Send nothing for 10 minutes: both instances must resolve and post a resolved message.
+```
+
+In Explore, the by-tag query above should show one tag with 30 refusals (step 1), five tags with one each (step 2),
+and `none` with 11 (step 3), all with `Cause=session_missing_or_expired` or `no_credentials`.
 
 More alerts in folder `OWS API box`, same contact point. They live only in Grafana:
 
 | Alert | Fires when | Source |
 | --- | --- | --- |
-| Chat or party refusing logins | more than 10 refusals for one service and reason in 10 minutes (group `ows-health`) | `grpc_session_rejected` in `owschat` / `owsparty` |
+| Chat or party refusing logins | more than 3 distinct sessions refused as `invalid_session`, or more than 10 refusals with `no_credentials`, for one service in 10 minutes (group `ows-health`; see the rule above) | `grpc_session_rejected` in `owschat` / `owsparty` |
 | API box CPU high | CPU stays above 85 % for 10 minutes (group `api-box-host`) | `node_cpu_seconds_total` |
 | API box memory low | memory stays above 90 % used for 5 minutes | `node_memory_MemAvailable_bytes` |
 | API box disk filling | the root disk stays above 85 % full for 10 minutes | `node_filesystem_avail_bytes` |
