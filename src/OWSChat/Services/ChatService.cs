@@ -46,6 +46,13 @@ namespace OWSChat.Service
             options.MaxSendMessageSize = MaxSendMessageSize;
         }
 
+        /// <summary>
+        /// Sizes the session-lookup caps to the chat process's Postgres pool, named by its connection string, so
+        /// stalled lookups can't take every pooled connection. Program.cs and the tests both apply this; null
+        /// clears it, leaving only the OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS settings.
+        /// </summary>
+        public static void UseDatabasePool(string connectionString) => ChatAdmissionGuard.UseDatabasePool(connectionString);
+
         private sealed class Client
         {
             public string Name;
@@ -84,12 +91,8 @@ namespace OWSChat.Service
             IServerStreamWriter<ServerMessage> responseStream,
             ServerCallContext context)
         {
-            // Bound the number of concurrent chat streams so a flood of connections can't
-            // exhaust memory (each stream holds a bounded outbox channel and a writer task).
-            using GrpcStreamGuard.ConnectionLease lease = GrpcStreamGuard.TryAcquireConnection();
-            if (lease == null)
-                throw new RpcException(new Status(StatusCode.ResourceExhausted, "Chat connection limit reached."));
-
+            // Before it authenticates a stream holds only a session-lookup slot (LookUpSession), which has its own
+            // caps, total and per address, and is bounded by the handshake timeout. Stream slots are taken after.
             var me = new Client();
             if (GrpcSessionAuth.IsRequired)
             {
@@ -100,7 +103,7 @@ namespace OWSChat.Service
                 }
                 else
                 {
-                    var session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
+                    var session = await LookUpSession(customerGuid, userSessionGuid, context.Peer, context.CancellationToken);
                     me.Name = session?.SelectedCharacterName?.Trim();
                     me.UserGuid = session?.UserGuid;
                     me.CustomerGuid = customerGuid;
@@ -117,17 +120,42 @@ namespace OWSChat.Service
             }
 
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
+
+            // Bound the number of concurrent chat streams, globally and per address, so a flood of connections
+            // can't exhaust memory (each stream holds a bounded outbox channel and a writer task).
+            // An authenticated stream takes its slots through its account: at most two streams per account,
+            // and a third replaces the oldest and inherits its global slot, and its address slot when both
+            // share an address, so it gets in even when the pool or its address is full. The replaced stream
+            // ends at once, and an address slot it did not pass on is freed even if its transport has a
+            // pending write.
+            bool replaced = false;
+            using var userLease = me.UserGuid is Guid userGuid
+                ? ChatAdmissionGuard.TryAdmitUser(userGuid, context.Peer, () =>
+                {
+                    replaced = true;
+                    try { lifetime.Cancel(); }
+                    catch (ObjectDisposedException) { /* The old call already finished. */ }
+                }) : null;
+            // Session auth disabled: no account, so an address slot and a global slot of its own.
+            using var addressLease = me.UserGuid.HasValue ? null : ChatAdmissionGuard.TryAcquireAddress(context.Peer);
+            using GrpcStreamGuard.ConnectionLease lease = addressLease == null ? null : GrpcStreamGuard.TryAcquireConnection();
+            if (userLease == null && lease == null)
+                throw new RpcException(new Status(StatusCode.ResourceExhausted, "Chat connection limit reached."));
+
+            // Authenticated streams share the account's budget, including across reconnects.
+            var rateLimiter = userLease?.RateLimiter ?? GrpcStreamGuard.CreateMessageRateLimiter();
+
             Task<GrpcSessionAuth.RejectCause?> sessionCheck = me.UserSessionGuid.HasValue
                 ? CheckSessionLifetime(me, lifetime)
                 : Task.FromResult<GrpcSessionAuth.RejectCause?>(null);
             GrpcSessionAuth.RejectCause? invalidSession;
             try
             {
-                await RouteChat(requestStream, responseStream, me, context.CancellationToken, lifetime.Token);
+                await RouteChat(requestStream, responseStream, me, rateLimiter, context.CancellationToken, lifetime.Token);
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
             {
-                // The call ended or its session was invalidated.
+                // The call ended, its session was invalidated, or a newer stream replaced it.
             }
             finally
             {
@@ -137,16 +165,30 @@ namespace OWSChat.Service
 
             if (invalidSession.HasValue)
                 throw RejectSession(context, invalidSession.Value);
+            if (replaced)
+                throw new RpcException(new Status(StatusCode.Aborted, "Chat stream replaced by a newer connection for this account."));
         }
 
         private async Task RouteChat(IAsyncStreamReader<ClientMessage> requestStream,
-            IServerStreamWriter<ServerMessage> responseStream, Client me, CancellationToken callCancellation,
-            CancellationToken streamCancellation)
+            IServerStreamWriter<ServerMessage> responseStream, Client me, GrpcStreamGuard.MessageRateLimiter rateLimiter,
+            CancellationToken callCancellation, CancellationToken streamCancellation)
         {
-            // The first frame identifies the client and is not broadcast as chat.
+            // The first frame identifies the client and is not broadcast as chat. A client that never sends
+            // it would hold its admission slots until the transport drops, so the wait is bounded.
             // Cancel our wait independently of the transport so gRPC can send the final status.
-            if (!await requestStream.MoveNext(callCancellation).WaitAsync(streamCancellation))
-                return;
+            using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(streamCancellation))
+            {
+                handshake.CancelAfter(ChatAdmissionGuard.HandshakeTimeout);
+                try
+                {
+                    if (!await requestStream.MoveNext(callCancellation).WaitAsync(handshake.Token))
+                        return;
+                }
+                catch (OperationCanceledException) when (!streamCancellation.IsCancellationRequested)
+                {
+                    throw new RpcException(new Status(StatusCode.DeadlineExceeded, "Chat first frame timed out."));
+                }
+            }
 
             streamCancellation.ThrowIfCancellationRequested();
             var first = requestStream.Current;
@@ -155,9 +197,6 @@ namespace OWSChat.Service
 
             me.Name ??= first.PlayerName.Trim();
             _clients.TryAdd(responseStream, me);
-
-            // Per-connection message rate limit; over-limit messages are dropped, not broadcast.
-            GrpcStreamGuard.MessageRateLimiter rateLimiter = GrpcStreamGuard.CreateMessageRateLimiter();
 
             var writerLoop = Task.Run(async () =>
             {
@@ -195,6 +234,52 @@ namespace OWSChat.Service
         }
 
         /// <summary>
+        /// Reads the stream's session under a pending-lookup slot rather than a global stream slot, and gives
+        /// up after the handshake timeout. The slot is freed when the query itself finishes, not when the
+        /// stream gives up, so the cap also bounds how many lookups can be running against the database, in
+        /// total and from one address. The query is cancelled when the call ends or the timeout passes, so a
+        /// dropped call normally hands its slot back as soon as the database stops the command.
+        /// </summary>
+        private async Task<GetUserSession> LookUpSession(Guid customerGuid, Guid userSessionGuid, string peer,
+            CancellationToken callCancellation)
+        {
+            IDisposable pending = ChatAdmissionGuard.TryBeginSessionLookup(peer);
+            if (pending == null)
+                throw new RpcException(new Status(StatusCode.ResourceExhausted, "Too many chat session checks in progress."));
+
+            var queryCancellation = CancellationTokenSource.CreateLinkedTokenSource(callCancellation);
+            Task<GetUserSession> lookup;
+            try
+            {
+                queryCancellation.CancelAfter(ChatAdmissionGuard.HandshakeTimeout);
+                lookup = _usersRepository.GetUserSession(customerGuid, userSessionGuid, queryCancellation.Token);
+            }
+            catch
+            {
+                queryCancellation.Dispose();
+                pending.Dispose();
+                throw;
+            }
+            _ = lookup.ContinueWith(finished =>
+            {
+                _ = finished.Exception; // Observed here in case the stream stopped waiting.
+                queryCancellation.Dispose();
+                pending.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+            try
+            {
+                // Also bounded here, in case the repository finishes late despite the cancellation.
+                return await lookup.WaitAsync(ChatAdmissionGuard.HandshakeTimeout, callCancellation);
+            }
+            catch (Exception ex) when (ex is TimeoutException ||
+                (ex is OperationCanceledException && !callCancellation.IsCancellationRequested))
+            {
+                throw new RpcException(new Status(StatusCode.DeadlineExceeded, "Chat session check timed out."));
+            }
+        }
+
+        /// <summary>
         /// Re-reads the stream's session every SessionRecheckInterval. Returns why the session stopped matching the
         /// stream after cancelling it, or null when the stream ended first.
         /// </summary>
@@ -210,8 +295,8 @@ namespace OWSChat.Service
                     GetUserSession session;
                     try
                     {
-                        session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value)
-                            .WaitAsync(cancellationToken);
+                        session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value,
+                            cancellationToken).WaitAsync(cancellationToken);
                     }
                     catch (Exception)
                     {
