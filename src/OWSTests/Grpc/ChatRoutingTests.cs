@@ -419,10 +419,11 @@ namespace OWSTests.Grpc
         }
 
         [Theory]
-        [InlineData(null)]
-        [InlineData("Different character")]
-        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string newCharacterName)
+        [InlineData(null, "session_missing_or_expired")]
+        [InlineData("Different character", "character_mismatch")]
+        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string newCharacterName, string expectedCause)
         {
+            using var log = new RejectionLog();
             var users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
             var sessions = ((SessionRepository)(object)users).Sessions;
             Guid customer = Guid.NewGuid();
@@ -473,6 +474,7 @@ namespace OWSTests.Grpc
             // A leaves its request stream open and sends no frame to trigger revalidation.
             RpcException ex = await Assert.ThrowsAsync<RpcException>(() => a.ResponseStream.MoveNext().WaitAsync(timeout));
             Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            log.AssertSingle("chat", "invalid_session", "/Chat.ChatApp/Chat", expectedCause);
             var sendError = await Record.ExceptionAsync(() => a.RequestStream.WriteAsync(General("two")).WaitAsync(timeout));
             Assert.True(sendError is InvalidOperationException or RpcException, $"Unexpected write result: {sendError}");
 
@@ -503,6 +505,25 @@ namespace OWSTests.Grpc
         {
             public FastRecheckChatService(IUsersRepository users) : base(users, null, new ChatLogWriter(null), null) { }
             protected override TimeSpan SessionRecheckInterval => TimeSpan.FromMilliseconds(25);
+        }
+
+        [Theory]
+        [InlineData(260)] // Unreal narrows message_type to uint8: 260 would show as 4, Whisper
+        [InlineData(-1)]
+        [InlineData(5)]
+        public async Task UndeclaredChatType_IsDroppedWithANoticeToTheSender(int rawType)
+        {
+            await using var chat = new ChatHarness();
+            var a = await chat.Connect("A");
+            var b = await chat.Connect("B");
+            await a.Send((ChatType)rawType, "spoofed channel", "B");
+            await chat.Finish();
+
+            Assert.Empty(b.Written);
+            var notice = Assert.Single(a.Written);
+            Assert.Equal("[Server]", notice.PlayerName);
+            Assert.Equal(ChatType.MessageTypeGeneral, notice.MessageType);
+            Assert.Contains("Unknown chat channel", notice.Chat.Text);
         }
 
         private sealed class ChatHarness : IAsyncDisposable
