@@ -38,6 +38,13 @@ namespace OWSInstanceManagement.Requests.Instance
 
         public async Task<IActionResult> Handle()
         {
+            //One shutdown request at a time per instance, from the status read below through any rollback, on every replica.
+            //The rollback restores the status this request read. Unserialized, a second request could read the 3 this one
+            //wrote and get its own command queued; this request's rollback would then make the row ready again while that
+            //command is on its way, and the launcher, having read status 3 for it, would kill a server that takes joins.
+            //Under the lock a request that reads 3 never rolls back, so retries of a shutdown already under way still publish.
+            await using IAsyncDisposable shutdownLock = await _instanceMangementRepository.AcquireZoneInstanceShutdownLock(CustomerGUID, ZoneInstanceID);
+
             //The launcher to notify is the one that owns the row. WorldServerID in the body is only a caller's hint and
             //is not trusted: publishing to the wrong launcher leaves the row at status 3 with nobody to complete it.
             GetServerInstanceFromPort zoneInstance = await _instanceMangementRepository.GetZoneInstance(CustomerGUID, ZoneInstanceID);
