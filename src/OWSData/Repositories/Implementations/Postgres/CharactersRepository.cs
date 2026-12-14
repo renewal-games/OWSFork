@@ -168,9 +168,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                 transaction);
         }
 
-        private static async Task<int?> GetCharacterId(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid? charGuid, string charName)
+        private static async Task<int?> GetCharacterId(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid? charGuid, string charName,
+            CancellationToken cancellationToken = default)
         {
-            return await connection.QuerySingleOrDefaultAsync<int?>(
+            return await connection.QuerySingleOrDefaultAsync<int?>(new CommandDefinition(
                 @"SELECT CharacterID
                 FROM Characters
                 WHERE CustomerGUID = @CustomerGUID
@@ -180,7 +181,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     )
                 LIMIT 1",
                 new { CustomerGUID = customerGUID, CharGuid = charGuid, CharName = charName },
-                transaction);
+                transaction, cancellationToken: cancellationToken));
         }
 
         // Lock before reading party state so the checks see the previous writer's commit at READ COMMITTED.
@@ -2128,10 +2129,11 @@ namespace OWSData.Repositories.Implementations.Postgres
             transaction.Commit();
         }
 
-        public async Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId)
+        public async Task<IEnumerable<Guid>> GetCanceledPartyFormCreates(Guid customerGUID, string characterName, Guid registrationId,
+            CancellationToken cancellationToken = default)
         {
             using DbConnection connection = CreateConnection();
-            return await connection.QueryAsync<Guid>(
+            return await connection.QueryAsync<Guid>(new CommandDefinition(
                 @"SELECT intent.MutationId
                   FROM PartyFormCreateIntent intent
                   INNER JOIN Characters c ON c.CustomerGUID = intent.CustomerGUID AND c.CharacterID = intent.CharacterID
@@ -2146,7 +2148,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                         WHERE receipt.CustomerGUID = intent.CustomerGUID AND receipt.CharacterID = intent.CharacterID
                           AND receipt.MutationId = intent.MutationId AND NOT receipt.Committed
                     ))",
-                new { CustomerGUID = customerGUID, CharacterName = characterName, RegistrationId = registrationId });
+                new { CustomerGUID = customerGUID, CharacterName = characterName, RegistrationId = registrationId },
+                cancellationToken: cancellationToken));
         }
 
         public async Task AcknowledgePartyFormCancellation(Guid customerGUID, string characterName, Guid registrationId, Guid mutationId)
@@ -2178,45 +2181,53 @@ namespace OWSData.Repositories.Implementations.Postgres
             transaction.Commit();
         }
 
-        public async Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName)
+        public async Task<bool> ResolvePartyMutation(Guid customerGUID, Guid mutationId, string characterName,
+            CancellationToken cancellationToken = default)
         {
             using DbConnection connection = CreateConnection();
-            await connection.OpenAsync();
+            await connection.OpenAsync(cancellationToken);
             using IDbTransaction transaction = connection.BeginTransaction();
-            int? characterId = await GetCharacterId(connection, transaction, customerGUID, null, characterName);
+            int? characterId = await GetCharacterId(connection, transaction, customerGUID, null, characterName, cancellationToken);
             if (!characterId.HasValue)
             {
                 throw new InvalidOperationException("Party character was not found.");
             }
 
-            await LockPartyMutation(connection, transaction, customerGUID, mutationId);
-            bool? committed = await GetPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId.Value);
+            await LockPartyMutation(connection, transaction, customerGUID, mutationId, cancellationToken);
+            bool? committed = await GetPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId.Value,
+                cancellationToken);
             if (!committed.HasValue)
             {
-                await RecordPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId.Value, false);
+                await RecordPartyMutationReceipt(connection, transaction, customerGUID, mutationId, characterId.Value, false,
+                    cancellationToken);
             }
 
+            // A caller that has gone away leaves the receipt unrecorded; its replacement resolves the mutation again.
+            cancellationToken.ThrowIfCancellationRequested();
             transaction.Commit();
             return committed == true;
         }
 
-        private static Task LockPartyMutation(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid mutationId)
-            => connection.ExecuteAsync("SELECT pg_advisory_xact_lock(hashtextextended(@LockKey, 0))",
-                new { LockKey = $"party-mutation:{customerGUID:D}:{mutationId:D}" }, transaction);
+        private static Task LockPartyMutation(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid mutationId,
+            CancellationToken cancellationToken = default)
+            => connection.ExecuteAsync(new CommandDefinition("SELECT pg_advisory_xact_lock(hashtextextended(@LockKey, 0))",
+                new { LockKey = $"party-mutation:{customerGUID:D}:{mutationId:D}" }, transaction, cancellationToken: cancellationToken));
 
         private static Task<bool?> GetPartyMutationReceipt(DbConnection connection, IDbTransaction transaction,
-            Guid customerGUID, Guid mutationId, int characterId)
-            => connection.QuerySingleOrDefaultAsync<bool?>(
+            Guid customerGUID, Guid mutationId, int characterId, CancellationToken cancellationToken = default)
+            => connection.QuerySingleOrDefaultAsync<bool?>(new CommandDefinition(
                 @"SELECT Committed FROM PartyMutationReceipt
                   WHERE CustomerGUID = @CustomerGUID AND MutationId = @MutationId AND CharacterID = @CharacterID",
-                new { CustomerGUID = customerGUID, MutationId = mutationId, CharacterID = characterId }, transaction);
+                new { CustomerGUID = customerGUID, MutationId = mutationId, CharacterID = characterId }, transaction,
+                cancellationToken: cancellationToken));
 
         private static Task RecordPartyMutationReceipt(DbConnection connection, IDbTransaction transaction,
-            Guid customerGUID, Guid mutationId, int characterId, bool committed)
-            => connection.ExecuteAsync(
+            Guid customerGUID, Guid mutationId, int characterId, bool committed, CancellationToken cancellationToken = default)
+            => connection.ExecuteAsync(new CommandDefinition(
                 @"INSERT INTO PartyMutationReceipt (CustomerGUID, MutationId, CharacterID, Committed)
                   VALUES (@CustomerGUID, @MutationId, @CharacterID, @Committed)",
-                new { CustomerGUID = customerGUID, MutationId = mutationId, CharacterID = characterId, Committed = committed }, transaction);
+                new { CustomerGUID = customerGUID, MutationId = mutationId, CharacterID = characterId, Committed = committed }, transaction,
+                cancellationToken: cancellationToken));
 
         private static async Task RecordPartyMutationCommit(DbConnection connection, IDbTransaction transaction,
             Guid customerGUID, Guid? mutationId, IEnumerable<int> memberIds)
@@ -2230,11 +2241,11 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
-        public async Task<PartyToSend> GetInitialPartySettings(Guid customerGUID, string charName)
+        public async Task<PartyToSend> GetInitialPartySettings(Guid customerGUID, string charName, CancellationToken cancellationToken = default)
         {
             using DbConnection connection = CreateConnection();
 
-            IEnumerable<PartyStateRow> rows = await connection.QueryAsync<PartyStateRow>(
+            IEnumerable<PartyStateRow> rows = await connection.QueryAsync<PartyStateRow>(new CommandDefinition(
                 @"SELECT
                     p.PartyGuid::TEXT AS PartyGuid,
                     p.RaidingParty AS RaidingParty,
@@ -2257,7 +2268,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     CustomerGUID = customerGUID,
                     CharName = charName
                 },
-                commandType: CommandType.Text);
+                commandType: CommandType.Text, cancellationToken: cancellationToken));
 
             return BuildPartyToSend(customerGUID, PartyAction.MessageTypeCreate, rows);
         }
