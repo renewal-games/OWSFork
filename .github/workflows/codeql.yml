@@ -15,27 +15,70 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
 jobs:
   analyze:
-    name: Analyze (C#)
+    name: Analyze (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       security-events: write
 
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        # C# is compiled under CodeQL's tracer: a real build gives more accurate data flow than build-mode none.
+        - language: csharp
+          name: C#
+          build-mode: manual
+        # Workflow files: catches script injection and untrusted checkouts in a public repo that takes pull requests.
+        - language: actions
+          name: Actions
+          build-mode: none
+
     steps:
     - uses: actions/checkout@v7
 
-    # build-mode none extracts the C# sources without compiling them, so this workflow
-    # doesn't depend on the build setup in ci.yml.
+    # Same SDK, package cache and build commands as ci.yml. The cache key matches ci.yml's, so both share its entries.
+    - name: Setup .NET
+      if: matrix.language == 'csharp'
+      uses: actions/setup-dotnet@v6
+      with:
+        global-json-file: global.json
+
+    - name: Cache NuGet packages
+      if: matrix.language == 'csharp'
+      uses: actions/cache@v6
+      with:
+        path: ${{ env.NUGET_PACKAGES }}
+        key: nuget-${{ runner.os }}-${{ hashFiles('global.json', 'src/**/*.csproj', 'src/**/Directory.*.props', 'src/**/Directory.*.targets') }}
+        restore-keys: nuget-${{ runner.os }}-
+
     - name: Initialize CodeQL
       uses: github/codeql-action/init@v4
       with:
-        languages: csharp
-        build-mode: none
+        languages: ${{ matrix.language }}
+        build-mode: ${{ matrix.build-mode }}
+        queries: security-extended
+
+    - name: Restore
+      if: matrix.build-mode == 'manual'
+      working-directory: ./src
+      run: dotnet restore OWS.sln
+
+    - name: Build
+      if: matrix.build-mode == 'manual'
+      working-directory: ./src
+      run: dotnet build OWS.sln --configuration Release --no-restore
 
     - name: Analyze
       uses: github/codeql-action/analyze@v4
       with:
-        category: /language:csharp
+        category: /language:${{ matrix.language }}
