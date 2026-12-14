@@ -563,6 +563,11 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
                         AND Own.MapInstanceID = @CallerZoneInstanceID)
             );";
 
+        public static readonly string GetCharGuidByCharName = @"SELECT C.CharGuid::TEXT AS CharGuid
+                FROM Characters C
+                WHERE C.CharName = @CharName
+                  AND C.CustomerGUID = @CustomerGUID";
+
         // InstanceId goes back to UE in its own 32-digit form (FGuid Digits).
         public static readonly string GetCharInventoryByCharName = @"SELECT CII.ItemIDTag, CII.Quantity, CII.InSlotNumber, CII.CustomData,
                 UPPER(REPLACE(CII.InstanceId::TEXT, '-', '')) AS InstanceId

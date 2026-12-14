@@ -3,16 +3,12 @@ using System.Threading.Tasks;
 using Dapper;
 using Npgsql;
 using OWSData.Models.Composites;
-using OWSData.SQL;
+using OWSData.Repositories.Implementations.Postgres;
+using OWSShared.Options;
 using Xunit;
 
 namespace OWSTests.Database
 {
-    /// <summary>
-    /// GetSaveDataByCharName fills CharCurrency from Characters.Gold. It used to run the inventory query, which returns
-    /// nothing for a character with gold and no items. The test runs the query directly: on Postgres the repository
-    /// method still fails earlier, on GetCharGuidByCharName's T-SQL Convert().
-    /// </summary>
     public class CharacterSaveDataTests : IClassFixture<PostgresTestDatabases>
     {
         private readonly PostgresTestDatabases _databases;
@@ -24,20 +20,25 @@ namespace OWSTests.Database
 
         [PostgresTheory]
         [InlineData(SchemaSource.Migrated)]
-        public async Task CurrencyQuery_ReturnsGoldForCharacterWithoutInventory(SchemaSource source)
+        public async Task GetSaveDataByCharName_ReturnsGuidAndGoldForCharacterWithoutInventory(SchemaSource source)
         {
             Guid customerGUID = Guid.NewGuid();
-            await SeedCharacter(source, customerGUID, "GoldOnly", gold: 250);
-            var parameters = new { CustomerGUID = customerGUID, CharName = "GoldOnly" };
+            Guid charGuid = Guid.NewGuid();
+            await SeedCharacter(source, customerGUID, charGuid, "GoldOnly", gold: 250);
+            var repository = new CharactersRepository(Microsoft.Extensions.Options.Options.Create(new StorageOptions
+            {
+                OWSDBBackend = "postgres",
+                OWSDBConnectionString = _databases.ConnectionString(source)
+            }));
 
-            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
-            CharacterCurrency currency = Assert.Single(await connection.QueryAsync<CharacterCurrency>(GenericQueries.GetCharCurrencyByCharName, parameters));
+            CharacterSaveData data = await repository.GetSaveDataByCharName(customerGUID, "GoldOnly");
 
-            Assert.Equal(250, currency.Gold);
-            Assert.Empty(await connection.QueryAsync<CharacterInventory>(PostgresQueries.GetCharInventoryByCharName, parameters));
+            Assert.Equal(charGuid.ToString(), data.CharGuid);
+            Assert.Equal(250, Assert.Single(data.CharCurrency).Gold);
+            Assert.Empty(data.CharInventory);
         }
 
-        private async Task SeedCharacter(SchemaSource source, Guid customerGUID, string charName, int gold)
+        private async Task SeedCharacter(SchemaSource source, Guid customerGUID, Guid charGuid, string charName, int gold)
         {
             await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
             int classID = await connection.QuerySingleAsync<int>(
@@ -46,9 +47,9 @@ namespace OWSTests.Database
                   RETURNING ClassID",
                 new { CustomerGUID = customerGUID });
             await connection.ExecuteAsync(
-                @"INSERT INTO Characters (CustomerGUID, CharName, X, Y, Z, ClassID, Gold)
-                  VALUES (@CustomerGUID, @CharName, 0, 0, 0, @ClassID, @Gold)",
-                new { CustomerGUID = customerGUID, CharName = charName, ClassID = classID, Gold = gold });
+                @"INSERT INTO Characters (CustomerGUID, CharGuid, CharName, X, Y, Z, ClassID, Gold)
+                  VALUES (@CustomerGUID, @CharGuid, @CharName, 0, 0, 0, @ClassID, @Gold)",
+                new { CustomerGUID = customerGUID, CharGuid = charGuid, CharName = charName, ClassID = classID, Gold = gold });
         }
     }
 }

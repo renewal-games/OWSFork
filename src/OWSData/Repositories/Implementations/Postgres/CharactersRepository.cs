@@ -1068,7 +1068,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 parameters.Add("@CustomerGUID", customerGUID);
                 parameters.Add("@CharName", characterName);
 
-                outputCharacter.CharGuid = await Connection.QuerySingleOrDefaultAsync<string>(GenericQueries.GetCharGuidByCharName,
+                outputCharacter.CharGuid = await Connection.QuerySingleOrDefaultAsync<string>(PostgresQueries.GetCharGuidByCharName,
                     parameters,
                     commandType: CommandType.Text);
 
