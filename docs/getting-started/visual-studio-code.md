@@ -7,6 +7,17 @@ nav_order: 2
 
 # Docker Setup
 
+Before launching the Compose stack, [configure RabbitMQ credentials](../hosting/rabbitmq.md#credentials).
+The broker requires a supplied username and unique password; host launchers need
+the same credentials in their process environment or user secrets.
+
+* Command line: put `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` in the gitignored
+  `src/.env.rabbitmq.local`. The commands below load it after `src/.env` and need
+  Compose v2 (`docker compose`).
+* The "Docker Compose Up" command reads only `src/.env` and VS Code's own environment:
+  set both as user environment variables, then restart VS Code (or start it with
+  `code .` from a shell that exports them).
+
 ## Requirements  
 * Download or clone [OWS](https://github.com/Dartanlla/OWS)
 * Download and install [Visual Studio Code](https://code.visualstudio.com/)
@@ -29,16 +40,16 @@ nav_order: 2
 4. Select View -> Command Palette, Type Docker Compose Up select docker-compose.xml as the compose file.
 5. Select Windows Template File ![Launch Docker Compose](images/docker-compose-vscode.png){: .mt-3}
 6. <span class="label" style="margin-left: -3px">Optional</span>  
-   Running Docker Compose without Visual Studio Code, Enter the following Command Prompt from the OWS root directory.
+   Running Docker Compose without Visual Studio Code, Enter the following Command Prompt from the OWS src directory.
 
    ```bash
-   docker-compose -f docker-compose.yml -f docker-compose.override.windows.yml -f docker-compose-additional.yml up -d 
+   docker compose --env-file .env --env-file .env.rabbitmq.local -f docker-compose.yml -f docker-compose.override.windows.yml -f docker-compose-additional.yml up -d 
    ```
 
    For a fresh build use the following command
    
    ```bash
-   docker-compose -f docker-compose.yml -f docker-compose.override.windows.yml -f docker-compose-additional.yml up -d --build --force-recreate 
+   docker compose --env-file .env --env-file .env.rabbitmq.local -f docker-compose.yml -f docker-compose.override.windows.yml -f docker-compose-additional.yml up -d --build --force-recreate 
    ```
 </details>
 
@@ -58,16 +69,16 @@ nav_order: 2
 4. Select View -> Command Palette, Type Docker Compose Up select docker-compose.xml as the compose file.
 5. Select macOS Template File ![Launch Docker Compose](images/docker-compose-vscode.png){: .mt-3}
 5. <span class="label" style="margin-left: -3px">Optional</span>  
-    Running Docker Compose without Visual Studio Code, Run the following command in an terminal from the OWS root directory.
+    Running Docker Compose without Visual Studio Code, Run the following command in an terminal from the OWS src directory.
 
    ```bash
-   docker-compose -f docker-compose.yml -f docker-compose.override.osx.yml -f docker-compose-additional.yml up -d 
+   docker compose --env-file .env --env-file .env.rabbitmq.local -f docker-compose.yml -f docker-compose.override.osx.yml -f docker-compose-additional.yml up -d 
    ```
 
    For a fresh build use the following command
    
    ```bash
-   docker-compose -f docker-compose.yml -f docker-compose.override.osx.yml -f docker-compose-additional.yml up -d --build --force-recreate 
+   docker compose --env-file .env --env-file .env.rabbitmq.local -f docker-compose.yml -f docker-compose.override.osx.yml -f docker-compose-additional.yml up -d --build --force-recreate 
    ```
 </details>
 
@@ -85,13 +96,13 @@ nav_order: 2
 7. Run the following command in an terminal from the OWS src directory.
 
    ```bash
-   sudo docker-compose -f docker-compose.yml -f docker-compose.override.linux.yml -f docker-compose-additional.yml up -d 
+   sudo docker compose --env-file .env --env-file .env.rabbitmq.local -f docker-compose.yml -f docker-compose.override.linux.yml -f docker-compose-additional.yml up -d 
    ```
 
    For a fresh build use the following command
 
    ```bash
-   sudo docker-compose -f docker-compose.yml -f docker-compose.override.linux.yml -f docker-compose-additional.yml up -d --build --force-recreate 
+   sudo docker compose --env-file .env --env-file .env.rabbitmq.local -f docker-compose.yml -f docker-compose.override.linux.yml -f docker-compose-additional.yml up -d --build --force-recreate 
    ```
 </details>
 

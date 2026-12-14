@@ -5,14 +5,18 @@ param(
     [string]$LauncherUrl = "http://localhost:18181/",
     [string]$RabbitHost = "localhost",
     [int]$RabbitPort = 5672,
-    [string]$RabbitUser = "dev",
-    [string]$RabbitPassword = "test",
+    [string]$RabbitUser = $env:RABBITMQ_DEFAULT_USER,
+    [string]$RabbitPassword = $env:RABBITMQ_DEFAULT_PASS,
     [int]$TimeoutSeconds = 120,
     [switch]$UseExistingServices,
     [switch]$KeepStartedServices
 )
 
 $ErrorActionPreference = "Stop"
+# Only the services this script starts need broker credentials; with -UseExistingServices they hold their own.
+if (-not $UseExistingServices -and ([string]::IsNullOrWhiteSpace($RabbitUser) -or [string]::IsNullOrWhiteSpace($RabbitPassword))) {
+    throw "Set RABBITMQ_DEFAULT_USER/PASS or pass -RabbitUser and -RabbitPassword (not needed with -UseExistingServices)."
+}
 
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptRoot "..\..")).Path
@@ -51,8 +55,6 @@ $harnessArgs = @(
     "--launcher-url", $LauncherUrl,
     "--rabbit-host", $RabbitHost,
     "--rabbit-port", $RabbitPort.ToString(),
-    "--rabbit-user", $RabbitUser,
-    "--rabbit-password", $RabbitPassword,
     "--timeout-seconds", $TimeoutSeconds.ToString(),
     "--fake-zone-server-path", $fakeZoneServerPath,
     "--marker-directory", $markerDirectory,
@@ -72,5 +74,18 @@ Write-Host "Running empty-zone shutdown lite harness..."
 Write-Host "CustomerGUID: $CustomerGuid"
 Write-Host "Marker directory: $markerDirectory"
 
-dotnet run --project $harnessProject -- @harnessArgs
-exit $LASTEXITCODE
+# The credentials reach the harness through its environment (RABBITMQ_DEFAULT_USER/PASS), never as arguments:
+# a command-line argument would show the password to every local user in the process list.
+$savedRabbitUser = $env:RABBITMQ_DEFAULT_USER
+$savedRabbitPassword = $env:RABBITMQ_DEFAULT_PASS
+try {
+    $env:RABBITMQ_DEFAULT_USER = $RabbitUser
+    $env:RABBITMQ_DEFAULT_PASS = $RabbitPassword
+    dotnet run --project $harnessProject -- @harnessArgs
+    $harnessExitCode = $LASTEXITCODE
+}
+finally {
+    $env:RABBITMQ_DEFAULT_USER = $savedRabbitUser
+    $env:RABBITMQ_DEFAULT_PASS = $savedRabbitPassword
+}
+exit $harnessExitCode

@@ -61,9 +61,17 @@ cp .env.hetzner-dev.example .env.hetzner-dev
 Edit `.env.hetzner-dev` and set a unique Postgres password. Keep
 `DATABASE_CONNECTION_STRING` in sync with `DATABASE_PASSWORD`.
 
-RabbitMQ uses the existing repo config at `.docker/rabbitmq/rabbitmq.conf`, which
-defaults to `dev` / `test`. The broker ports are bound to `127.0.0.1` on the host
-and are only used internally by OWS services in this profile.
+Set `RABBITMQ_DEFAULT_USER` and a unique `RABBITMQ_DEFAULT_PASS` in `.env.hetzner-dev`;
+Compose refuses to start without both. The application account has no management tags
+and can access only launcher exchanges and queues. Broker ports are loopback-only
+(Docker Engine 28.0.0 or newer; older engines need a host firewall rule).
+
+Also set `RABBITMQ_NODE_HOSTNAME`, which fixes the broker's node name and so its data
+directory in the volume. Use `ows-rabbitmq` on a new volume. On an existing volume, set
+it to the running broker's current hostname **before** the next `up`; any other value
+recreates the broker on an empty database. Existing broker volumes also require
+credential and permission migration. See
+[RabbitMQ setup and migration](rabbitmq.md#existing-volumes).
 
 Additional env vars for production hardening (set in `.env.hetzner-dev`):
 
