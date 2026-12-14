@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Dapper;
 using Microsoft.AspNetCore.Mvc;
@@ -138,6 +139,86 @@ namespace OWSTests.Database
             // The launcher got the command after all, stopped the server and reports it.
             SuccessAndErrorMessage completed = await Repository(source).CompleteZoneInstanceShutdown(customerGUID, zoneInstanceID);
             Assert.True(completed.Success, completed.ErrorMessage);
+        }
+
+        //#246: two shutdowns of one ready instance overlap. The first moves it to 3 and is still publishing when a forced second
+        //one starts. The second's command is queued; the first's then fails before reaching the broker. The first must not put
+        //the row back to ready while the second's command is on its way: the launcher, having read status 3 for it, would kill
+        //a server that takes joins. Serialized, the second waits, sees the restored ready row and moves it to 3 itself.
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task OverlappingShutDowns_OneQueuedAndOneCertainlyNotQueued_KeepTheInstanceShuttingDown(SchemaSource source)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            (int worldServerID, int zoneInstanceID) = await SeedRoutableInstance(source, customerGUID, "Joiner");
+            using var firstIsPublishing = new ManualResetEventSlim();
+            using var releaseFirst = new ManualResetEventSlim();
+            var first = new RecordingShutDownRequest
+            {
+                WorldServerID = worldServerID,
+                ZoneInstanceID = zoneInstanceID,
+                PublishFails = true,
+                BeforePublish = () =>
+                {
+                    firstIsPublishing.Set();
+                    releaseFirst.Wait(TimeSpan.FromSeconds(30));
+                }
+            };
+            var second = new RecordingShutDownRequest { WorldServerID = worldServerID, ZoneInstanceID = zoneInstanceID };
+
+            Task<SuccessAndErrorMessage> firstShutdown = Task.Run(() => Handle(first, source, customerGUID));
+            Task<SuccessAndErrorMessage> secondShutdown;
+            try
+            {
+                Assert.True(firstIsPublishing.Wait(TimeSpan.FromSeconds(30)), "The first shutdown never reached its publish.");
+                Assert.Equal(ShuttingDownStatus, await Status(source, customerGUID, zoneInstanceID));
+
+                secondShutdown = Task.Run(() => Handle(second, source, customerGUID));
+                await Task.WhenAny(secondShutdown, Task.Delay(500));
+                Assert.False(secondShutdown.IsCompleted, "The second shutdown did not wait for the first one's publish and rollback.");
+            }
+            finally
+            {
+                releaseFirst.Set();
+            }
+
+            SuccessAndErrorMessage firstResult = await firstShutdown;
+            SuccessAndErrorMessage secondResult = await secondShutdown;
+
+            Assert.False(firstResult.Success);
+            Assert.Empty(first.PublishedTo);
+            Assert.True(secondResult.Success, secondResult.ErrorMessage);
+            Assert.Equal(new[] { worldServerID }, second.PublishedTo);
+            Assert.Equal(ShuttingDownStatus, await Status(source, customerGUID, zoneInstanceID));
+
+            JoinMapByCharName join = await Characters(source).JoinMapByCharName(customerGUID, "Joiner", RoutableZoneName, playerGroupType: 0);
+            Assert.True(join.Success, join.ErrorMessage);
+            Assert.NotEqual(zoneInstanceID, join.MapInstanceID);
+
+            // The launcher handles the queued command, stops the server and reports it.
+            SuccessAndErrorMessage completed = await Repository(source).CompleteZoneInstanceShutdown(customerGUID, zoneInstanceID);
+            Assert.True(completed.Success, completed.ErrorMessage);
+        }
+
+        //A retry of a shutdown already under way (status 3) still publishes, and never rolls the row back, even when its own
+        //publish certainly queued nothing: an earlier command may still be on its way.
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql, false)]
+        [InlineData(SchemaSource.Migrated, false)]
+        [InlineData(SchemaSource.SetupSql, true)]
+        [InlineData(SchemaSource.Migrated, true)]
+        public async Task ShutDown_OfAnInstanceAlreadyShuttingDown_RetriesAndKeepsStatus3(SchemaSource source, bool publishFails)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            int zoneInstanceID = await SeedMapInstance(source, customerGUID, worldServerID: 7, ShuttingDownStatus);
+            var request = new RecordingShutDownRequest { WorldServerID = 7, ZoneInstanceID = zoneInstanceID, PublishFails = publishFails };
+
+            SuccessAndErrorMessage result = await Handle(request, source, customerGUID);
+
+            Assert.Equal(!publishFails, result.Success);
+            Assert.Equal(publishFails ? Array.Empty<int>() : new[] { 7 }, request.PublishedTo);
+            Assert.Equal(ShuttingDownStatus, await Status(source, customerGUID, zoneInstanceID));
         }
 
         //#173: the launcher decides an idle shutdown from a player count that can be a monitor tick old. A player routed to
@@ -494,10 +575,15 @@ namespace OWSTests.Database
             //Reaches the broker, so the launcher may receive it, and then the confirm is lost this way.
             public LostConfirm ConfirmLost { get; set; }
 
+            //Runs as the publish starts, before it succeeds or fails, so a test can hold a request mid-publish.
+            public Action BeforePublish { get; set; }
+
             public List<int> PublishedTo { get; } = new();
 
             protected override void PublishShutDownMessage(int worldServerID)
             {
+                BeforePublish?.Invoke();
+
                 if (PublishFails)
                 {
                     throw new LauncherCommandNotDeliveredException("RabbitMQ is unreachable.", new InvalidOperationException("connection refused"), certainlyNotQueued: true);
