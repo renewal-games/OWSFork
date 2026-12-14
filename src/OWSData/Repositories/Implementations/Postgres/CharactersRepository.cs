@@ -183,7 +183,11 @@ namespace OWSData.Repositories.Implementations.Postgres
                 transaction);
         }
 
-        // Lock before reading party state so the checks see the previous writer's commit at READ COMMITTED.
+        // Every party write locks its Party row first and holds it to commit, so two writes to one party run one after the
+        // other. Under READ COMMITTED each later statement reads afresh, so the leader, membership and capacity checks that
+        // follow see what the previous write committed: two adds cannot both take the last slot, and an add cannot slip into
+        // a party that a leave or disband is deleting. A party deleted while we waited reads as not found.
+        // UsersRepository.RemoveCharacter takes the same lock before it touches the character's membership.
         private static async Task<int?> LockParty(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid partyGuid)
         {
             return await connection.QuerySingleOrDefaultAsync<int?>(
@@ -193,6 +197,61 @@ namespace OWSData.Repositories.Implementations.Postgres
                 FOR UPDATE",
                 new { CustomerGUID = customerGUID, PartyGuid = partyGuid },
                 transaction);
+        }
+
+        // An add's leader check without the Party row lock, so a caller who does not lead the party is refused before
+        // CreatePartyOrAddMember looks up or fences any target. It only screens: the check under LockParty decides.
+        // Throws the same errors that check and LockParty's not-found path do.
+        private static async Task RequireUnlockedPartyLeader(DbConnection connection, IDbTransaction transaction, Guid customerGUID, Guid partyGuid, int actorCharacterId)
+        {
+            bool? actorLeads = await connection.QuerySingleOrDefaultAsync<bool?>(
+                @"SELECT EXISTS (SELECT 1 FROM PartyMember PM
+                                 WHERE PM.CustomerGUID = P.CustomerGUID AND PM.PartyID = P.PartyID
+                                   AND PM.CharacterID = @CharacterID AND PM.PartyLeader = TRUE)
+                FROM Party P
+                WHERE P.CustomerGUID = @CustomerGUID AND P.PartyGuid = @PartyGuid",
+                new { CustomerGUID = customerGUID, PartyGuid = partyGuid, CharacterID = actorCharacterId },
+                transaction);
+
+            if (actorLeads == null)
+            {
+                throw new InvalidOperationException("Party was not found.");
+            }
+
+            if (actorLeads == false)
+            {
+                throw new InvalidOperationException("Only the party leader can add members.");
+            }
+        }
+
+        // The most characters one create or add can name besides its actor: a party holds at most Party.MaxMembers, which
+        // defaults to 8 (PartyPhase2ModelAndCleanup_pg.sql) and which nothing raises, and the actor is the creator or the
+        // leader, so already one of them. A longer list cannot succeed, so it is refused before any per-target query.
+        private const int MaxPartyRequestTargets = 7;
+
+        // A character gets a party membership only here, in CreatePartyOrAddMember, which takes the party fence
+        // (PostgresQueries.LockPartyCharacterShared) on every character it puts into a party before it locks or creates a
+        // party, and holds it to commit. PurgeStressBots takes the fence exclusive on the bots from before it reads their
+        // parties, and UsersRepository.RemoveCharacter on its character before its parties, so a bot cannot create or
+        // join a party the purge has not seen: the write waits, then the existence read below finds the character gone.
+        // A write that held the fence first commits before they read memberships. Fences come before party locks, in
+        // ascending CharacterID. No Characters row is locked, so saves and the shop writers are not held up.
+        // Returns the IDs that still exist.
+        private static async Task<HashSet<int>> LockJoiningCharacters(DbConnection connection, IDbTransaction transaction, Guid customerGUID, IEnumerable<int> characterIds)
+        {
+            int[] ids = characterIds.Distinct().OrderBy(id => id).ToArray();
+            foreach (int id in ids)
+            {
+                await connection.ExecuteAsync(PostgresQueries.LockPartyCharacterShared, new { CharacterID = id }, transaction);
+            }
+
+            // A new statement under READ COMMITTED, so it sees a purge or deletion that committed while we waited.
+            return (await connection.QueryAsync<int>(
+                @"SELECT CharacterID
+                FROM Characters
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = ANY(@CharacterIDs)",
+                new { CustomerGUID = customerGUID, CharacterIDs = ids },
+                transaction)).ToHashSet();
         }
 
         // excludePartyId lets a rename keep its own current name; PartyID is a positive serial, so the
@@ -1826,35 +1885,55 @@ namespace OWSData.Repositories.Implementations.Postgres
                 throw new InvalidOperationException("A party actor is required.");
             }
 
+            string actorName = actor.CharName;
+            PartyMemberInfo[] targets = partyRequest.PartyMembers.Where(member =>
+                !string.Equals(member.CharName, actorName, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (targets.Length > MaxPartyRequestTargets)
+            {
+                throw new InvalidOperationException("Too many party members in one request.");
+            }
+
+            bool isCreate = partyRequest.PartyAction == PartyAction.MessageTypeCreate;
+            Guid partyGuid = Guid.Empty;
+            if (!isCreate && (partyRequest.PartyInfo == null || !Guid.TryParse(partyRequest.PartyInfo.PartyGuid, out partyGuid)))
+            {
+                throw new InvalidOperationException("A valid party GUID is required.");
+            }
+
             using DbConnection connection = CreateConnection();
             await connection.OpenAsync();
             using IDbTransaction transaction = connection.BeginTransaction();
 
             try
             {
-                Guid partyGuid;
-                string actorName = actor.CharName;
                 int? actorCharacterId = await GetCharacterId(connection, transaction, customerGUID, null, actorName);
                 if (actorCharacterId == null)
                 {
                     throw new InvalidOperationException("Party actor character was not found.");
                 }
 
-                PartyMemberInfo[] targets = partyRequest.PartyMembers.Where(member =>
-                    !string.Equals(member.CharName, actorName, StringComparison.OrdinalIgnoreCase)).ToArray();
+                // An add from someone who does not lead the party is refused before any target is looked up or fenced.
+                // With a mutation ID the screen waits until after the receipt check, so a replay of a committed add still
+                // returns before it, as it did before; that path needs the targets' IDs to read its receipts.
+                if (!isCreate && !mutationId.HasValue)
+                {
+                    await RequireUnlockedPartyLeader(connection, transaction, customerGUID, partyGuid, actorCharacterId.Value);
+                }
+
+                // memberIds is the actor, then each target in request order.
                 var memberIds = new List<int> { actorCharacterId.Value };
+                foreach (PartyMemberInfo member in targets)
+                {
+                    int? memberId = await GetCharacterId(connection, transaction, customerGUID, mutationId.HasValue ? null : TryParseGuid(member.CharGuid), member.CharName);
+                    if (!memberId.HasValue)
+                    {
+                        throw new InvalidOperationException("Party member character was not found.");
+                    }
+                    memberIds.Add(memberId.Value);
+                }
+
                 if (mutationId.HasValue)
                 {
-                    foreach (PartyMemberInfo member in targets)
-                    {
-                        int? memberId = await GetCharacterId(connection, transaction, customerGUID, null, member.CharName);
-                        if (!memberId.HasValue)
-                        {
-                            throw new InvalidOperationException("Party member character was not found.");
-                        }
-                        memberIds.Add(memberId.Value);
-                    }
-
                     await LockPartyMutation(connection, transaction, customerGUID, mutationId.Value);
                     foreach (int memberId in memberIds)
                     {
@@ -1889,7 +1968,29 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
-                if (partyRequest.PartyAction == PartyAction.MessageTypeCreate)
+                if (!isCreate && mutationId.HasValue)
+                {
+                    await RequireUnlockedPartyLeader(connection, transaction, customerGUID, partyGuid, actorCharacterId.Value);
+                }
+
+                // Fence every character this request puts into a party, the creator too, before any party (LockJoiningCharacters).
+                // PurgeStressBots and RemoveCharacter never wait for the mutation and participant locks above, so taking
+                // those first cannot deadlock with them. A replay of a committed mutation still returns before the fence.
+                List<int> joiningMemberIds = memberIds.Skip(1).ToList();
+                bool actorJoins = isCreate;
+                HashSet<int> lockedCharacterIds = await LockJoiningCharacters(connection, transaction, customerGUID,
+                    joiningMemberIds.Concat(actorJoins ? new[] { actorCharacterId.Value } : Array.Empty<int>()));
+                if (actorJoins && !lockedCharacterIds.Contains(actorCharacterId.Value))
+                {
+                    throw new InvalidOperationException("Party actor character was not found.");
+                }
+
+                if (joiningMemberIds.Any(id => !lockedCharacterIds.Contains(id)))
+                {
+                    throw new InvalidOperationException("Party member character was not found.");
+                }
+
+                if (isCreate)
                 {
                     if (requiresFormIntent && await connection.ExecuteAsync(
                         @"DELETE FROM PartyFormCreateIntent
@@ -1953,10 +2054,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                         new { CustomerGUID = customerGUID, PartyID = partyId, CharacterID = actorCharacterId.Value },
                         transaction);
 
-                    for (int i = 0; i < targets.Length; ++i)
+                    foreach (int memberCharacterId in joiningMemberIds)
                     {
-                        await AddPartyMember(connection, transaction, customerGUID, partyId, targets[i],
-                            mutationId.HasValue ? memberIds[i + 1] : null);
+                        await AddPartyMember(connection, transaction, customerGUID, partyId, memberCharacterId);
                     }
 
                     IEnumerable<PartyStateRow> createRows = await GetPartyState(connection, transaction, customerGUID, partyGuid);
@@ -1964,11 +2064,6 @@ namespace OWSData.Repositories.Implementations.Postgres
                     await RecordPartyMutationCommit(connection, transaction, customerGUID, mutationId, memberIds);
                     transaction.Commit();
                     return created;
-                }
-
-                if (partyRequest.PartyInfo == null || !Guid.TryParse(partyRequest.PartyInfo.PartyGuid, out partyGuid))
-                {
-                    throw new InvalidOperationException("A valid party GUID is required.");
                 }
 
                 int? existingPartyId = await LockParty(connection, transaction, customerGUID, partyGuid);
@@ -1989,10 +2084,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     throw new InvalidOperationException("Only the party leader can add members.");
                 }
 
-                for (int i = 0; i < targets.Length; ++i)
+                foreach (int memberCharacterId in joiningMemberIds)
                 {
-                    await AddPartyMember(connection, transaction, customerGUID, existingPartyId.Value, targets[i],
-                        mutationId.HasValue ? memberIds[i + 1] : null);
+                    await AddPartyMember(connection, transaction, customerGUID, existingPartyId.Value, memberCharacterId);
                 }
 
                 IEnumerable<PartyStateRow> addRows = await GetPartyState(connection, transaction, customerGUID, partyGuid);
@@ -2008,17 +2102,12 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
-        private static async Task AddPartyMember(DbConnection connection, IDbTransaction transaction, Guid customerGUID, int partyId, PartyMemberInfo member, int? resolvedMemberId)
+        // memberCharacterId is fenced by LockJoiningCharacters.
+        private static async Task AddPartyMember(DbConnection connection, IDbTransaction transaction, Guid customerGUID, int partyId, int memberCharacterId)
         {
-            int? memberCharacterId = resolvedMemberId ?? await GetCharacterId(connection, transaction, customerGUID, TryParseGuid(member.CharGuid), member.CharName);
-            if (memberCharacterId == null)
-            {
-                throw new InvalidOperationException("Party member character was not found.");
-            }
-
             int? existingMemberPartyId = await connection.QuerySingleOrDefaultAsync<int?>(
                 @"SELECT PartyID FROM PartyMember WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID",
-                new { CustomerGUID = customerGUID, CharacterID = memberCharacterId.Value },
+                new { CustomerGUID = customerGUID, CharacterID = memberCharacterId },
                 transaction);
 
             if (existingMemberPartyId != null)
@@ -2049,7 +2138,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             await connection.ExecuteAsync(
                 @"INSERT INTO PartyMember (CustomerGUID, PartyID, CharacterID, PartyLeader, PartyRole)
                 VALUES (@CustomerGUID, @PartyID, @CharacterID, FALSE, 0)",
-                new { CustomerGUID = customerGUID, PartyID = partyId, CharacterID = memberCharacterId.Value },
+                new { CustomerGUID = customerGUID, PartyID = partyId, CharacterID = memberCharacterId },
                 transaction);
         }
 
