@@ -37,6 +37,14 @@ namespace OWSCharacterPersistence.Requests.Characters
         // character has since been handed to a different instance. Omit for legacy callers.
         public int? ZoneInstanceID { get; set; }
 
+        // Orders CharQuests and CharStats against the token's other stat, quest and ability saves, per key; same
+        // contract as UpdateCharacterStatsRequest.SaveSequence. CharInventory is not affected: SaveSeq and ExpectedRevision
+        // guard it. A "save_sequence_required" refusal (a SequencedSaves token sent none) writes none of the three sections.
+        public long? SaveSequence { get; set; }
+
+        // As in UpdateCharacterStatsRequest: when model binding built this request; no body can set it.
+        private readonly DateTime receivedAt = SaveClock.Next();
+
         private Guid customerGUID;
         private ICharactersRepository charactersRepository;
         private EconomyOptions economyOptions;
@@ -62,7 +70,8 @@ namespace OWSCharacterPersistence.Requests.Characters
                 long? expectedRevision = ExpectedRevision >= 0 ? ExpectedRevision : null;
                 long? saveSeq = SaveSeq > 0 ? SaveSeq : null;
                 UpdateCharacterDataResponse result = await charactersRepository.UpdateCharacterData(customerGUID, CharacterName,
-                    CharQuests, CharInventory, CharStats, OwnerToken, ZoneInstanceID, expectedRevision, economyOptions.RequireExpectedRevision, saveSeq);
+                    CharQuests, CharInventory, CharStats, OwnerToken, ZoneInstanceID, expectedRevision, economyOptions.RequireExpectedRevision,
+                    saveSeq, new SaveOrder(SaveSequence, receivedAt));
 
                 successAndErrorMessage.NewEconomyRevision = result.NewEconomyRevision;
                 successAndErrorMessage.InventorySaveSeq = result.InventorySaveSeq;

@@ -19,6 +19,9 @@ namespace OWSData.Models.Composites
         public Guid? ReplacedOwnerToken { get; set; }
         // Above 0 when a live owner was replaced: its saves still land this long, and the character loads after it.
         public int HandoverSeconds { get; set; }
+        // The save mode the claim set for OwnerToken (ClaimCharacterRequest.SequencedSaves). A backend from before it
+        // omits the field, which reads as false: the zone server should then not rely on SaveSequence.
+        public bool SequencedSaves { get; set; }
     }
 
     public class CancelJoinTicketResult

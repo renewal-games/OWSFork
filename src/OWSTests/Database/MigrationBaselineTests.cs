@@ -53,6 +53,43 @@ namespace OWSTests.Database
             Assert.True(await LoginFunctionsAreCurrent(connectionString));
         }
 
+        // A database from before the stats, quest and ability save order (issue #247): every save writes those columns,
+        // so baseline must leave the script for the next upgrade to apply instead of journaling it unrun.
+        [PostgresFact]
+        public async Task Baseline_LeavesSaveOrderingScriptPending_WhenItsColumnsAreMissing_AndUpgradeAppliesIt()
+        {
+            const string SaveOrderingScript = "SamsaraUpdates/AddCharacterSaveOrdering_2026-11-19.sql";
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            await Execute(connectionString, @"
+                ALTER TABLE CharStats DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt;
+                ALTER TABLE CharQuests DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt;
+                ALTER TABLE CharAbilities DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt;
+                ALTER TABLE CharacterOwners DROP COLUMN SequencedSaves, DROP COLUMN PreviousOwnerSequencedSaves;");
+            Assert.Equal(0, await SaveOrderingColumns(connectionString));
+
+            await RunMigrations(connectionString, "--baseline");
+
+            List<string> journal = await Journal(connectionString);
+            Assert.DoesNotContain(SaveOrderingScript, journal);
+            Assert.Equal(PostgresTestDatabases.ManifestScripts().Where(s => s != SaveOrderingScript).OrderBy(s => s), journal.OrderBy(s => s));
+
+            string upgrade = await RunMigrations(connectionString);
+
+            Assert.Contains(SaveOrderingScript, upgrade);
+            Assert.Contains("Applied 1 script(s).", upgrade);
+            Assert.Contains(SaveOrderingScript, await Journal(connectionString));
+            Assert.Equal(11, await SaveOrderingColumns(connectionString));
+        }
+
+        private static async Task<long> SaveOrderingColumns(string connectionString)
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            return await connection.ExecuteScalarAsync<long>(
+                "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND (" +
+                "(table_name IN ('charstats', 'charquests', 'charabilities') AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat')) " +
+                "OR (table_name = 'characterowners' AND column_name IN ('sequencedsaves', 'previousownersequencedsaves')))");
+        }
+
         [PostgresFact]
         public async Task Baseline_JournalsLoginScript_WhenFunctionsAreCurrent()
         {
