@@ -11,6 +11,7 @@ using OWSData.Repositories.Interfaces;
 using OWSShared.Interfaces;
 using OWSShared.Grpc;
 using Google.Protobuf.WellKnownTypes;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using OWSParty.Requests.Party;
 
@@ -25,6 +26,13 @@ namespace OWSParty.Service
         private const string MutationIdHeader = "party-mutation-id";
         private const string RegistrationHeader = "party-mutation-registration";
         private const string InviteeRegistrationHeader = "party-invitee-registration";
+
+        private const int RegistrationRejectLimit = 3;
+        private const int RegistrationCooldownSeconds = 30;
+        private readonly record struct RegistrationFailures(int Count, GrpcSessionAuth.RejectCause? Cause);
+
+        // Shared across RPCs. Bound the number of entries because callers supply the session IDs.
+        private static readonly MemoryCache RegistrationRejects = new(new MemoryCacheOptions { SizeLimit = 10_000 });
 
         private readonly ICharactersRepository _charactersRepository;
         private readonly IUsersRepository _usersRepository;
@@ -79,12 +87,7 @@ namespace OWSParty.Service
 
             if (GrpcSessionAuth.IsRequired || mutationId.HasValue || registration.HasValue)
             {
-                (userName, GrpcSessionAuth.RejectCause? cause) = await GetAuthorizedCharacter(context, parsedCustomerGuid, userName);
-                if (userName == null)
-                {
-                    GrpcSessionAuth.LogRejected(context, "party", cause);
-                    throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party registration."));
-                }
+                userName = await AuthorizeRegistration(context, parsedCustomerGuid, userName);
             }
 
             long registrationOrder = 0;
@@ -169,6 +172,58 @@ namespace OWSParty.Service
                 ((ICollection<KeyValuePair<string, ClientInfo>>)_partyClients).Remove(new(userName, clientInfo));
                 clientInfo.ReleaseSnapshotWriter();
             }
+        }
+
+        private async Task<string> AuthorizeRegistration(ServerCallContext context, Guid customerGuid, string userName)
+        {
+            // A connection can carry multiple sessions. Fall back to the peer endpoint only without credentials.
+            object key = GrpcSessionAuth.TryReadCredentials(context, out Guid customer, out Guid session)
+                ? (customer, session)
+                : context.Peer;
+            if (RegistrationRejects.TryGetValue(key, out RegistrationFailures previous) && previous.Count >= RegistrationRejectLimit)
+            {
+                throw new RpcException(new Status(StatusCode.ResourceExhausted,
+                    $"Too many failed party registrations. Retry after {RegistrationCooldownSeconds} seconds."),
+                    RegistrationTrailers(previous.Cause));
+            }
+
+            (string name, GrpcSessionAuth.RejectCause? cause) = await GetAuthorizedCharacter(context, customerGuid, userName);
+            lock (RegistrationRejects)
+            {
+                if (name != null)
+                {
+                    RegistrationRejects.Remove(key);
+                    return name;
+                }
+
+                // Count concurrent failures together. Neither in-flight failures nor retries extend a cooldown.
+                RegistrationRejects.TryGetValue(key, out RegistrationFailures failures);
+                if (failures.Count < RegistrationRejectLimit)
+                {
+                    int count = failures.Count + 1;
+                    RegistrationRejects.Set(key, new RegistrationFailures(count, cause), new MemoryCacheEntryOptions
+                    {
+                        Size = 1,
+                        AbsoluteExpirationRelativeToNow = count == RegistrationRejectLimit
+                            ? TimeSpan.FromSeconds(RegistrationCooldownSeconds)
+                            : TimeSpan.FromMinutes(1)
+                    });
+                }
+            }
+
+            GrpcSessionAuth.LogRejected(context, "party", cause);
+            throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party registration."),
+                RegistrationTrailers(cause));
+        }
+
+        private static Metadata RegistrationTrailers(GrpcSessionAuth.RejectCause? cause)
+        {
+            var trailers = new Metadata();
+            if (cause == GrpcSessionAuth.RejectCause.CharacterMismatch)
+            {
+                trailers.Add("party-auth-reason", GrpcSessionAuth.CauseLabel(cause.Value));
+            }
+            return trailers;
         }
 
         // Returns the session's character name, or null and the check that refused it.
