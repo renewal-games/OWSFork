@@ -63,8 +63,12 @@ namespace OWSData.Repositories.Interfaces
         // expectedRevision works as in UpdateCharacterInventory, and requireExpectedRevision refuses a
         // revision-less bag with "revision_required". Either revision refusal skips only the bag: quests
         // and stats still commit (together), and the response reports the refusal with Success = false.
-        // saveSeq works as in UpdateCharacterInventory and also skips only the bag: quests and stats still
-        // commit, and the response reports "superseded" with Success = true.
+        // saveSeq orders the bag as in UpdateCharacterInventory: a superseded bag is skipped and the response
+        // reports "superseded" with Success = true. It orders the quests and stats separately, against
+        // Characters.ProgressSaveSeq / ProgressSaveSeqOwner with the same owner rules: they are skipped together
+        // when the same owner already wrote them with a higher saveSeq (the same saveSeq again is written), and
+        // otherwise written and the saveSeq stored with its owner. A bag-only save never moves that order, so
+        // a combined save it superseded still writes its quests and stats.
         Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null);
