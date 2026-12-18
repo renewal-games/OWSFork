@@ -1234,20 +1234,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return InventoryFail("stale_revision", character.EconomyRevision);
                 }
 
-                IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
-                    parameters,
-                    transaction: tx, commandType: CommandType.Text);
-
                 // Character creation always inserts a CharInventory row, so a missing one means the
                 // character is malformed. Reported rather than silently succeeding — a save that
-                // writes nothing and claims success is how bag loss stays invisible.
-                if (!inventoryIDs.Any())
+                // writes nothing and claims success is how bag loss stays invisible. A second row is
+                // refused too: see SingleCharInventoryID.
+                (int charInventoryID, string inventoryRefusal) = await SingleCharInventoryID(conn, tx, parameters);
+                if (inventoryRefusal != null)
                 {
                     await tx.RollbackAsync();
-                    return InventoryFail("no_inventory", character.EconomyRevision);
+                    return InventoryFail(inventoryRefusal, character.EconomyRevision);
                 }
 
-                int charInventoryID = inventoryIDs.First();
                 parameters.Add("@CharInventoryID", charInventoryID);
 
                 await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
@@ -1528,17 +1525,13 @@ namespace OWSData.Repositories.Implementations.Postgres
                 long newRevision = character.EconomyRevision;
                 if (writeBag)
                 {
-                    IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
-                        parameters,
-                        transaction: tx, commandType: CommandType.Text);
-
-                    if (!inventoryIDs.Any())
+                    (int charInventoryID, string inventoryRefusal) = await SingleCharInventoryID(conn, tx, parameters);
+                    if (inventoryRefusal != null)
                     {
                         await tx.RollbackAsync();
-                        return CharacterDataFail("no_inventory");
+                        return CharacterDataFail(inventoryRefusal);
                     }
 
-                    int charInventoryID = inventoryIDs.First();
                     parameters.Add("@CharInventoryID", charInventoryID);
 
                     await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
@@ -1655,20 +1648,18 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return stale;
                 }
 
-                IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
-                    parameters,
-                    transaction: tx, commandType: CommandType.Text);
-                if (!inventoryIDs.Any())
+                (int charInventoryID, string inventoryRefusal) = await SingleCharInventoryID(conn, tx, parameters);
+                if (inventoryRefusal != null)
                 {
                     await tx.RollbackAsync();
-                    return CharacterDataFail("no_inventory");
+                    return CharacterDataFail(inventoryRefusal);
                 }
 
-                parameters.Add("@CharInventoryID", inventoryIDs.First());
+                parameters.Add("@CharInventoryID", charInventoryID);
                 await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
                     parameters,
                     transaction: tx, commandType: CommandType.Text);
-                await InsertInventoryItems(conn, tx, customerGUID, inventoryIDs.First(), updateCharacterInventory);
+                await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
                 await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
                 long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevisionByName,
                     parameters,
@@ -1724,6 +1715,27 @@ namespace OWSData.Repositories.Implementations.Postgres
         }
 
         private const string RewardClaimOpType = "RewardClaim";
+
+        // The CharInventory row a whole-bag save may replace, or the reason code for refusing the save.
+        // The bag is loaded (PostgresQueries.GetCharInventoryByCharName) from the items of every CharInventory
+        // row the character has, but a save deletes and re-inserts one row's items. With two rows, the save
+        // would write both rows' items into one and keep the other row's originals, so they would load twice
+        // at the next login. Until load and save are scoped per CharInventoryID (a storage inventory, for
+        // example), a character with more than one row is refused.
+        private static async Task<(int CharInventoryID, string Refusal)> SingleCharInventoryID(DbConnection conn, DbTransaction tx,
+            DynamicParameters charNameParameters)
+        {
+            List<int> inventoryIDs = (await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
+                charNameParameters,
+                transaction: tx, commandType: CommandType.Text)).AsList();
+
+            return inventoryIDs.Count switch
+            {
+                0 => (0, "no_inventory"),
+                1 => (inventoryIDs[0], null),
+                _ => (0, "multiple_inventories")
+            };
+        }
 
         private static UpdateCharacterDataResponse CharacterDataFail(string reasonCode) =>
             new UpdateCharacterDataResponse
