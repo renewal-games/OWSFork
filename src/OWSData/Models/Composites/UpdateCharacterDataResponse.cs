@@ -10,7 +10,8 @@
         // "" on success. "stale_owner" when the owner token no longer owns the character (nothing was written),
         // "stale_zone" when another zone instance owns the character (nothing was written),
         // "bad_request" when a section is missing or the character does not exist, "no_inventory" when the
-        // character has no CharInventory row (nothing was written). "stale_revision" / "revision_required"
+        // character has no CharInventory row and "multiple_inventories" when it has more than one, which the
+        // whole-bag save does not support (nothing was written either way). "stale_revision" / "revision_required"
         // when the economy revision guard refused the bag: quests and stats were still saved.
         // "superseded", with Success true, when the request sent a SaveSeq and a newer bag is already stored
         // (see UpdateCharacterInventoryResponse), so the bag was skipped; quests and stats were still saved.
