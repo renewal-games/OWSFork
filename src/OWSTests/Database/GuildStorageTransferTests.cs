@@ -459,9 +459,78 @@ namespace OWSTests.Database
             Assert.Equal(storageVersion, await world.StorageVersion());
         }
 
-        /// <summary>A receipt belongs to the character that made the transfer; another member's same ID is its own transfer.</summary>
+        /// <summary>
+        /// A and A2 are on one account and both in G. A's transfer commits but its response is lost, the player selects A2
+        /// on the same session, and the client retries the identical request. It must not run again for A2: the receipt
+        /// belongs to the account, also after A itself is deleted. Back on A, the retry gets A's outcome.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RetryAfterTheSessionSwitchedCharacters_IsRefused_AndMovesNothing(bool deposit)
+        {
+            var world = await World.Create(_databases);
+            await world.AddCharacter("A2", accountOf: "A");
+            await world.JoinG("A2");
+            await world.PutInBag("A", Potion, 10, slot: 0);
+            await world.PutInBag("A2", Potion, 10, slot: 0);
+            await world.Store(Potion, 10);
+            GuildToSend request = StorageMessage(world.Customer, world.G, deposit, Potion, 4);
+            await world.Service().SendGuildMsg(request, world.Context("A"));
+            int stored = await world.Stored(Potion);
+            long storageVersion = await world.StorageVersion();
+            var bagOfA = await world.Bag("A");
+
+            await world.SelectCharacter("A2");
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Service().SendGuildMsg(request.Clone(), world.Context("A")));
+            Assert.Equal(StatusCode.AlreadyExists, ex.StatusCode);
+
+            await world.SelectCharacter("A");
+            await world.Service().SendGuildMsg(request.Clone(), world.Context("A"));
+            Assert.Equal(bagOfA, await world.Bag("A"));
+
+            await world.DeleteCharacter("A");
+            await world.SelectCharacter("A2");
+            ex = await Assert.ThrowsAsync<RpcException>(() => world.Service().SendGuildMsg(request.Clone(), world.Context("A")));
+            Assert.Equal(StatusCode.AlreadyExists, ex.StatusCode);
+
+            Assert.Equal(10, await world.InBag("A2", Potion));
+            Assert.Equal(stored, await world.Stored(Potion));
+            Assert.Equal(storageVersion, await world.StorageVersion());
+        }
+
+        /// <summary>
+        /// The same transfer ID for two characters of one account at once: neither sees the other's receipt first, so the
+        /// second to write one is refused by the receipt key and rolled back.
+        /// </summary>
         [PostgresFact]
-        public async Task TransferIds_AreScopedToTheCallersCharacter()
+        public async Task SameTransferIdForTwoCharactersOfOneAccountAtOnce_CommitsOnce()
+        {
+            var world = await World.Create(_databases);
+            await world.AddCharacter("A2", accountOf: "A");
+            await world.JoinG("A2");
+            await world.Store(Potion, 10);
+
+            // Both wait on the guild row, past their receipt reads, until it is released.
+            Task<GuildStorageTransferResult>[] transfers = null;
+            var transferID = Guid.NewGuid();
+            await world.WhileGuildIsLocked(async waiting =>
+            {
+                transfers = new[] { "A", "A2" }.Select(name => world.Repository.Transfer(world.Caller(name), transferID, world.G, false,
+                    new[] { new GuildStorageTransferItem { ItemIDTag = Potion, Quantity = 4, CustomData = "" } })).ToArray();
+                await waiting(2);
+            });
+            GuildStorageTransferResult[] results = await Task.WhenAll(transfers);
+
+            Assert.Equal("transfer_id_reused", Assert.Single(results, r => !r.Success).ReasonCode);
+            Assert.False(Assert.Single(results, r => r.Success).Replayed);
+            Assert.Equal(6, await world.Stored(Potion));
+            Assert.Equal(4, await world.InBag("A", Potion) + await world.InBag("A2", Potion));
+        }
+
+        /// <summary>A receipt belongs to the account that made the transfer; another member's same ID is its own transfer.</summary>
+        [PostgresFact]
+        public async Task TransferIds_AreScopedToTheCallersAccount()
         {
             var world = await World.Create(_databases);
             await world.PutInBag("A", Potion, 10, slot: 0);
@@ -564,6 +633,65 @@ namespace OWSTests.Database
 
             Assert.Equal(new[] { (100, Potion, 4) }, await world.Bag("A"));
             Assert.Equal(5, await world.Stored(Potion));
+        }
+
+        /// <summary>
+        /// The zone server moves a row saved outside the bag into a free slot when it loads the bag, so a withdrawal that
+        /// took the last free slot would leave 101 rows for 100 slots and one item would be lost. Withdrawals wait until
+        /// the zone server has saved that row inside the bag; deposits still work.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(100)]
+        [InlineData(999)]
+        [InlineData(-1)]
+        public async Task Withdraw_WhileARowLiesOutsideTheBag_IsRejected_AndNothingMoves(int displacedSlot)
+        {
+            var world = await World.Create(_databases);
+            await world.FillBag("A", 57); // 99 slots taken
+            await world.PutInBag("A", Sword, 1, slot: displacedSlot, instanceId: Guid.NewGuid());
+            await world.Store(Potion, 10);
+            var bagBefore = await world.Bag("A");
+
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: false, Potion, 1));
+
+            Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
+            Assert.Equal(10, await world.Stored(Potion));
+            Assert.Equal(bagBefore, await world.Bag("A"));
+
+            // The zone server loaded the bag and saved the row in the free slot; another slot is free again.
+            await world.Execute(@"DELETE FROM CharInventoryItems WHERE InSlotNumber = 0 AND CharInventoryID IN
+                (SELECT CharInventoryID FROM CharInventory WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID)", null, "A");
+            await world.Execute(@"UPDATE CharInventoryItems SET InSlotNumber = 57 WHERE InSlotNumber = @Slot AND CharInventoryID IN
+                (SELECT CharInventoryID FROM CharInventory WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID)",
+                new { Slot = displacedSlot }, "A");
+            await world.Send("A", deposit: false, Potion, 1);
+            Assert.Contains((0, Potion, 1), await world.Bag("A"));
+        }
+
+        /// <summary>
+        /// The Postgres schema has none of the routines the legacy guild messages call, so creating a guild, adding a
+        /// member and adding abilities all fail. A failed change is announced to nobody, whoever the request names.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(GuildAction.MessageTypeCreate)]
+        [InlineData(GuildAction.MessageTypeAdd)]
+        [InlineData(GuildAction.MessageTypeAbility)]
+        public async Task LegacyGuildChangeThatFails_IsAnnouncedToNobody(GuildAction action)
+        {
+            var world = await World.Create(_databases);
+            using var b = Register(world.Customer, world.Id("B"), "B");
+            var request = new GuildToSend
+            {
+                CustomerGuid = world.Customer.ToString(),
+                GuildAction = action,
+                GuildInfo = new GuildInfo { GuildGuid = world.G.ToString("N"), GuildName = "Forged" },
+                GuildAbility = new GuildAbility { GuildAbilities = { 1 } }
+            };
+            request.GuildMembers.Add(new GuildMemberInfo { CharName = "B", CharGuid = Guid.NewGuid().ToString() });
+
+            await world.Service().SendGuildMsg(request, world.Context("O"));
+
+            Assert.Empty(await b.Delivered());
         }
 
         /// <summary>With slots 0 to 15 taken, a withdrawal goes into slot 16 rather than finding the bag full.</summary>
@@ -870,14 +998,18 @@ namespace OWSTests.Database
             /// A character on an account of its own, with a bag and a live session that selected it. The bag row carries
             /// the legacy InventorySize 16 that character creation still writes; the bag itself has BagLayout.BagSlots.
             /// </summary>
-            public async Task AddCharacter(string name)
+            /// <param name="accountOf">Put it on this character's account instead, sharing that account's session.</param>
+            public async Task AddCharacter(string name, string accountOf = null)
             {
                 await using var connection = new NpgsqlConnection(_connectionString);
-                Guid userGUID = Guid.NewGuid();
-                await connection.ExecuteAsync(@"INSERT INTO Users
-                    (UserGUID, CustomerGUID, FirstName, LastName, Email, PasswordHash, Role)
-                    VALUES (@UserGUID, @Customer, 'Test', 'Owner', @Email, 'x', 'Player')",
-                    new { UserGUID = userGUID, Customer, Email = $"{userGUID:N}@example.com" });
+                Guid userGUID = accountOf == null ? Guid.NewGuid() : _characters[accountOf].UserGUID;
+                if (accountOf == null)
+                {
+                    await connection.ExecuteAsync(@"INSERT INTO Users
+                        (UserGUID, CustomerGUID, FirstName, LastName, Email, PasswordHash, Role)
+                        VALUES (@UserGUID, @Customer, 'Test', 'Owner', @Email, 'x', 'Player')",
+                        new { UserGUID = userGUID, Customer, Email = $"{userGUID:N}@example.com" });
+                }
                 int characterID = await connection.QuerySingleAsync<int>(@"
                     INSERT INTO Characters (CustomerGUID, UserGUID, CharName, ClassID, X, Y, Z)
                     VALUES (@Customer, @UserGUID, @Name, @ClassID, 0, 0, 0) RETURNING CharacterID",
@@ -886,11 +1018,62 @@ namespace OWSTests.Database
                     INSERT INTO CharInventory (CustomerGUID, CharacterID, InventoryName, InventorySize)
                     VALUES (@Customer, @CharacterID, 'Bag', 16) RETURNING CharInventoryID",
                     new { Customer, CharacterID = characterID });
-                Guid sessionGUID = await connection.QuerySingleAsync<Guid>(@"
+                Guid sessionGUID = accountOf != null ? _characters[accountOf].SessionGUID : await connection.QuerySingleAsync<Guid>(@"
                     INSERT INTO UserSessions (CustomerGUID, UserGUID, LoginDate, SelectedCharacterName)
                     VALUES (@Customer, @UserGUID, LOCALTIMESTAMP, @Name) RETURNING UserSessionGUID",
                     new { Customer, UserGUID = userGUID, Name = name });
                 _characters[name] = (characterID, userGUID, sessionGUID, inventoryID);
+            }
+
+            /// <summary>The player selects this character on the account's existing session.</summary>
+            public async Task SelectCharacter(string character)
+            {
+                SuccessAndErrorMessage selected = await new UsersRepository(Options, NullLogger<UsersRepository>.Instance)
+                    .UserSessionSetSelectedCharacter(Customer, _characters[character].SessionGUID, character);
+                Assert.True(selected.Success, selected.ErrorMessage);
+            }
+
+            public Task JoinG(string character) => Execute(@"
+                INSERT INTO GuildMember (CustomerGUID, GuildID, CharacterID, GuildRank, GuildJoinedDate)
+                VALUES (@Customer, @GuildID, @CharacterID, 1, NOW())", new { GuildID = GuildIdG }, character);
+
+            /// <summary>Removes the character and the rows of it these tests create.</summary>
+            public Task DeleteCharacter(string character) => Execute(@"
+                DELETE FROM CharInventoryItems WHERE CharInventoryID IN
+                    (SELECT CharInventoryID FROM CharInventory WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID);
+                DELETE FROM CharInventory WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID;
+                DELETE FROM GuildMember WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID;
+                DELETE FROM CharacterOwners WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID;
+                DELETE FROM Characters WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID;", null, character);
+
+            /// <summary>
+            /// Runs <paramref name="body"/> while another transaction holds G's row. The function it is given waits until
+            /// that many backends are blocked, directly or behind one another, by that transaction.
+            /// </summary>
+            public async Task WhileGuildIsLocked(Func<Func<int, Task>, Task> body)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                await connection.OpenAsync();
+                await using NpgsqlTransaction tx = await connection.BeginTransactionAsync();
+                await connection.ExecuteAsync("SELECT 1 FROM Guild WHERE CustomerGUID = @Customer AND GuildID = @GuildID FOR UPDATE",
+                    new { Customer, GuildID = GuildIdG }, tx);
+                int pid = connection.ProcessID;
+                await body(async count =>
+                {
+                    await using var watcher = new NpgsqlConnection(_connectionString);
+                    var deadline = DateTime.UtcNow.AddSeconds(30);
+                    while (await watcher.ExecuteScalarAsync<int>(@"
+                        WITH RECURSIVE blocked(pid) AS (
+                            SELECT pid FROM pg_stat_activity WHERE @Pid = ANY(pg_blocking_pids(pid))
+                            UNION
+                            SELECT a.pid FROM pg_stat_activity a INNER JOIN blocked b ON b.pid = ANY(pg_blocking_pids(a.pid)))
+                        SELECT COUNT(*)::INT FROM blocked", new { Pid = pid }) < count)
+                    {
+                        Assert.True(DateTime.UtcNow < deadline, "The transfers never waited on the guild row.");
+                        await Task.Delay(20);
+                    }
+                });
+                await tx.CommitAsync();
             }
 
             public int Id(string character) => _characters[character].CharacterID;

@@ -137,17 +137,17 @@ namespace OWSTests.Guild
             public async Task<List<GuildToSend>> Delivered()
             {
                 string marker = MarkerPrefix + Guid.NewGuid().ToString("N");
-                if (Client.Enqueue(new GuildToSend { GuildError = marker }))
+                var deadline = DateTime.UtcNow.AddSeconds(30);
+                // Refused while the stream has its fill of waiting messages; tried again as it writes them.
+                bool queued = false;
+                while (!_run.IsCompleted && DateTime.UtcNow < deadline)
                 {
-                    var deadline = DateTime.UtcNow.AddSeconds(30);
-                    while (!Contains(marker))
+                    queued = queued || Client.Enqueue(new GuildToSend { GuildError = marker });
+                    if (queued && Contains(marker))
                     {
-                        if (_run.IsCompleted || DateTime.UtcNow > deadline)
-                        {
-                            break;
-                        }
-                        await Task.Delay(5);
+                        break;
                     }
+                    await Task.Delay(5);
                 }
 
                 lock (_written)

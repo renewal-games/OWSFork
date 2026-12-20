@@ -121,19 +121,31 @@ namespace OWSData.Repositories.Implementations.Postgres
                 WHERE GM.CustomerGUID = @CustomerGUID AND GM.GuildID = @GuildID
                 ORDER BY C.CharName";
 
-        // A committed transfer's receipt, keyed by the caller's character and the TransferID it chose. Read and written
-        // with the character row locked, so a retry waits for the attempt it repeats and then sees its receipt.
-        private const string GetReceipt = @"SELECT RequestDigest, EconomyRevision
+        // A row the zone server cannot leave where it is saved: outside the bag and not equipped. On load it moves into
+        // any free bag slots (more than one when its quantity passes the item's MaxStacks, which only the game knows), and
+        // what finds no slot is lost with the next bag save.
+        private const string HasDisplacedRows = @"SELECT EXISTS (SELECT 1 FROM CharInventoryItems
+                WHERE CustomerGUID = @CustomerGUID AND CharInventoryID = @CharInventoryID AND Quantity > 0
+                  AND (InSlotNumber < 0 OR (InSlotNumber >= @InventorySize AND InSlotNumber < @EquipmentSlotBase)))";
+
+        // A committed transfer's receipt, keyed by the caller's account and the TransferID it chose, with the character
+        // it moved items for. Keyed by account, not character: a session can select another character between a transfer
+        // and its retry, and the retry must still find the receipt. A retry for the same character waits for the attempt
+        // it repeats on the character row lock and then sees its receipt; one racing it for another character of the
+        // account runs into the primary key (ReceiptKey) when it writes its own.
+        private const string GetReceipt = @"SELECT CharacterID, RequestDigest, EconomyRevision
                 FROM GuildStorageTransferReceipts
-                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND TransferID = @TransferID";
+                WHERE CustomerGUID = @CustomerGUID AND UserGUID = @UserGUID AND TransferID = @TransferID";
+
+        private const string ReceiptKey = "pk_guildstoragetransferreceipts";
 
         private const string InsertReceipt = @"INSERT INTO GuildStorageTransferReceipts
-                (CustomerGUID, CharacterID, TransferID, RequestDigest, GuildID, StorageVersion, EconomyRevision)
-                VALUES (@CustomerGUID, @CharacterID, @TransferID, @RequestDigest, @GuildID, @StorageVersion, @EconomyRevision)";
+                (CustomerGUID, UserGUID, TransferID, CharacterID, RequestDigest, GuildID, StorageVersion, EconomyRevision)
+                VALUES (@CustomerGUID, @UserGUID, @TransferID, @CharacterID, @RequestDigest, @GuildID, @StorageVersion, @EconomyRevision)";
 
-        // Receipts outlive any retry by far; older ones of this character are dropped as it makes new transfers.
+        // Receipts outlive any retry by far; older ones of this account are dropped as it makes new transfers.
         private const string PruneReceipts = @"DELETE FROM GuildStorageTransferReceipts
-                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
+                WHERE CustomerGUID = @CustomerGUID AND UserGUID = @UserGUID
                   AND CreatedAt < NOW() - make_interval(days => @ReceiptDays)";
 
         /// <summary>How long a transfer's receipt is kept, so how long a retry of it is recognised.</summary>
@@ -179,6 +191,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         private sealed class ReceiptRow
         {
+            public int CharacterID { get; set; }
             public string RequestDigest { get; set; }
             public long EconomyRevision { get; set; }
         }
@@ -235,14 +248,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                 var characterArgs = new { CustomerGUID = customerGUID, CharacterID = characterID.Value };
 
                 // A retry of a transfer that already committed (its response was lost, or its deadline passed) gets that
-                // outcome back and moves nothing. The same TransferID for a different transfer is refused.
+                // outcome back and moves nothing. The same TransferID for a different transfer, or for another character of
+                // the account (the session switched characters before retrying), is refused.
                 ReceiptRow receipt = await conn.QuerySingleOrDefaultAsync<ReceiptRow>(GetReceipt,
-                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value, TransferID = transferID },
+                    new { CustomerGUID = customerGUID, caller.UserGUID, TransferID = transferID },
                     transaction: tx, commandType: CommandType.Text);
                 if (receipt != null)
                 {
                     await tx.RollbackAsync();
-                    return receipt.RequestDigest == digest
+                    return receipt.CharacterID == characterID.Value && receipt.RequestDigest == digest
                         ? new GuildStorageTransferResult { Success = true, Replayed = true, NewEconomyRevision = receipt.EconomyRevision }
                         : Fail("transfer_id_reused");
                 }
@@ -283,6 +297,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return Fail("no_inventory");
                 }
 
+                // A withdrawal could take the slot a displaced row needs. The backend cannot tell how many slots that is,
+                // so it waits until the zone server has loaded the bag and saved every row inside it. A deposit only
+                // frees slots.
+                if (!deposit && await conn.ExecuteScalarAsync<bool>(HasDisplacedRows,
+                    new { CustomerGUID = customerGUID, bag.CharInventoryID, bag.InventorySize, BagLayout.EquipmentSlotBase },
+                    transaction: tx, commandType: CommandType.Text))
+                {
+                    await tx.RollbackAsync();
+                    return Fail("bag_displaced");
+                }
+
                 foreach (GuildStorageTransferItem stack in stacks)
                 {
                     string refusal = deposit
@@ -313,14 +338,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
 
                 await conn.ExecuteAsync(PruneReceipts,
-                    new { CustomerGUID = customerGUID, CharacterID = characterID.Value, ReceiptDays = ReceiptRetentionDays },
+                    new { CustomerGUID = customerGUID, caller.UserGUID, ReceiptDays = ReceiptRetentionDays },
                     transaction: tx, commandType: CommandType.Text);
                 await conn.ExecuteAsync(InsertReceipt,
                     new
                     {
                         CustomerGUID = customerGUID,
-                        CharacterID = characterID.Value,
+                        caller.UserGUID,
                         TransferID = transferID,
+                        CharacterID = characterID.Value,
                         RequestDigest = digest,
                         GuildID = guildID.Value,
                         StorageVersion = storageVersion,
@@ -337,6 +363,13 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 await tx.CommitAsync();
                 return result;
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation
+                && string.Equals(ex.ConstraintName, ReceiptKey, StringComparison.OrdinalIgnoreCase))
+            {
+                // Another character of this account committed this TransferID after the receipt read above.
+                await tx.RollbackAsync();
+                return Fail("transfer_id_reused");
             }
             catch
             {

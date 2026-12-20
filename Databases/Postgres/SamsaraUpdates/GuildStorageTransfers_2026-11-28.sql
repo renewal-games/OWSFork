@@ -28,11 +28,12 @@
 -- re-mint a deposit (the items are still in storage) or erase a withdrawal (storage was already debited). It is a
 -- column on the character, not the receipts, because receipts are pruned and a backup can be older than that.
 --
--- GuildStorageTransferReceipts holds one row per committed transfer, keyed by the caller's character and the
--- TransferID the client chose, written in the transfer's transaction. A retry of the same TransferID (a lost response,
--- a passed deadline) finds it and moves nothing; a different request under that ID is refused. RequestDigest is the
--- SHA-256 of the guild, direction and normalized stacks. Receipts older than 7 days are pruned per character by that
--- character's later transfers.
+-- GuildStorageTransferReceipts holds one row per committed transfer, keyed by the caller's account and the TransferID
+-- the client chose, written in the transfer's transaction. A retry of the same TransferID (a lost response, a passed
+-- deadline) finds it and moves nothing; a different request under that ID is refused, and so is the same request for
+-- another character of the account, since a session can switch characters before it retries. The receipt outlives its
+-- character for the same reason. RequestDigest is the SHA-256 of the guild, direction and normalized stacks. Receipts
+-- older than 7 days are pruned per account by that account's later transfers.
 --
 -- Nothing wrote GuildStorage before this change, so there is no data to carry over; the statements below still
 -- keep any existing rows. Idempotent: safe to run more than once, and on a database that ran the earlier draft of
@@ -71,17 +72,28 @@ ALTER TABLE Characters DROP COLUMN IF EXISTS BagSaveNeedsRevision;
 
 ALTER TABLE Characters ADD COLUMN IF NOT EXISTS GuildStorageTransferSeq BIGINT NOT NULL DEFAULT 0;
 
+-- An earlier draft of this script, never on main, keyed the receipts by character. Only that draft's transfers wrote them.
+DO $$
+BEGIN
+    IF to_regclass('public.guildstoragetransferreceipts') IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+            AND table_name = 'guildstoragetransferreceipts' AND column_name = 'userguid') THEN
+        DROP TABLE GuildStorageTransferReceipts;
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS GuildStorageTransferReceipts
 (
     CustomerGUID    UUID        NOT NULL,
-    CharacterID     INT         NOT NULL,
+    UserGUID        UUID        NOT NULL,
     TransferID      UUID        NOT NULL,
+    CharacterID     INT         NOT NULL,
     RequestDigest   TEXT        NOT NULL,
     GuildID         INT         NOT NULL,
     StorageVersion  BIGINT      NOT NULL,
     EconomyRevision BIGINT      NOT NULL,
     CreatedAt       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT PK_GuildStorageTransferReceipts PRIMARY KEY (CustomerGUID, CharacterID, TransferID),
-    CONSTRAINT FK_GuildStorageTransferReceipts_Characters FOREIGN KEY (CustomerGUID, CharacterID)
-        REFERENCES Characters (CustomerGUID, CharacterID) ON DELETE CASCADE
+    CONSTRAINT PK_GuildStorageTransferReceipts PRIMARY KEY (CustomerGUID, UserGUID, TransferID),
+    CONSTRAINT FK_GuildStorageTransferReceipts_Users FOREIGN KEY (UserGUID)
+        REFERENCES Users (UserGUID) ON DELETE CASCADE
 );

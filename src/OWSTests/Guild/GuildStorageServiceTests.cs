@@ -150,6 +150,7 @@ namespace OWSTests.Guild
         [InlineData("bad_request", StatusCode.InvalidArgument)]
         [InlineData("in_world", StatusCode.FailedPrecondition)]
         [InlineData("transfer_id_reused", StatusCode.AlreadyExists)]
+        [InlineData("bag_displaced", StatusCode.FailedPrecondition)]
         public async Task RepositoryRefusal_MapsToStatus_AndNotifiesNobody(string reason, StatusCode expected)
         {
             var storage = new FakeStorage { Fixed = new GuildStorageTransferResult { Success = false, ReasonCode = reason } };
@@ -363,6 +364,76 @@ namespace OWSTests.Guild
             var ex = await Assert.ThrowsAsync<RpcException>(() => registration.WaitAsync(TimeSpan.FromSeconds(30)));
             Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
             Assert.DoesNotContain(GuildService.Clients.Snapshot(), c => c.Id == id);
+        }
+
+        /// <summary>
+        /// One guild message that lists B a thousand times queues once on B's stream, and never on a stream of another
+        /// tenant's character of that name. B is slow to read, so everything queued is still waiting when a storage update
+        /// follows; B's stream stays open and receives it.
+        /// </summary>
+        [Fact]
+        public async Task GuildMessageThatRepeatsARecipient_IsQueuedOnce_WithinTheTenant_AndTheStreamStaysOpen()
+        {
+            var storage = new FakeStorage { Members = { (A, "A"), (B, "B") } };
+            using var b = Register(Customer, B, "B");
+            using var otherTenantB = Register(Guid.NewGuid(), B, "B");
+            var reading = new TaskCompletionSource();
+            b.BeforeWrite = _ => reading.Task;
+            var characters = System.Reflection.DispatchProxy.Create<ICharactersRepository, EchoGuild>();
+            GuildService service = CreateService(storage, Session("A", A), characters);
+            var message = new GuildToSend { CustomerGuid = Customer.ToString(), GuildAction = GuildAction.MessageTypeAbility };
+            message.GuildMembers.Add(Enumerable.Repeat(new GuildMemberInfo { CharName = "B" }, 1000));
+
+            await service.SendGuildMsg(message, new CallContext(Customer));
+            await service.SendGuildMsg(StorageMessage(Customer, GuildGuid, true, "Item.Potion", 1), new CallContext(Customer));
+            reading.SetResult();
+
+            Assert.Equal(new[] { GuildAction.MessageTypeAbility, GuildAction.MessageTypeStorageDeposit },
+                (await b.Delivered()).Select(m => m.GuildAction));
+            Assert.False(b.Run.IsCompleted);
+            Assert.Empty(await otherTenantB.Delivered());
+        }
+
+        /// <summary>
+        /// The same flood as separate calls: past ClientInfo.MessageCapacity waiting messages the rest are dropped, so B's
+        /// stream stays open with room for storage. Once B has read them it takes messages again.
+        /// </summary>
+        [Fact]
+        public async Task FloodOfGuildMessages_IsCapped_AndCannotCloseAMembersStream()
+        {
+            var storage = new FakeStorage { Members = { (A, "A"), (B, "B") } };
+            using var b = Register(Customer, B, "B");
+            var reading = new TaskCompletionSource();
+            b.BeforeWrite = _ => reading.Task;
+            GuildService service = CreateService(storage, Session("A", A));
+            var ask = new GuildToSend { CustomerGuid = Customer.ToString(), GuildAction = GuildAction.MessageTypeAsk };
+            ask.GuildMembers.Add(new GuildMemberInfo { CharName = "A" });
+            ask.GuildMembers.Add(new GuildMemberInfo { CharName = "B" });
+
+            for (int i = 0; i < 1000; i++)
+            {
+                await service.SendGuildMsg(ask, new CallContext(Customer));
+            }
+            await service.SendGuildMsg(StorageMessage(Customer, GuildGuid, true, "Item.Potion", 1), new CallContext(Customer));
+            reading.SetResult();
+
+            List<GuildToSend> delivered = await b.Delivered();
+            // One more than the cap when the stream had already taken the first message off its outbox.
+            Assert.InRange(delivered.Count(m => m.GuildAction == GuildAction.MessageTypeAsk), 1, ClientInfo.MessageCapacity + 1);
+            Assert.Equal(GuildAction.MessageTypeStorageDeposit, delivered.Last().GuildAction);
+            Assert.False(b.Run.IsCompleted);
+
+            await service.SendGuildMsg(ask, new CallContext(Customer));
+            Assert.Equal(GuildAction.MessageTypeAsk, (await b.Delivered()).Last().GuildAction);
+        }
+
+        /// <summary>A characters repository whose guild changes succeed with the request's own member list.</summary>
+        public class EchoGuild : System.Reflection.DispatchProxy
+        {
+            protected override object Invoke(System.Reflection.MethodInfo targetMethod, object[] args) =>
+                targetMethod.Name == nameof(ICharactersRepository.AddGuildAbilities)
+                    ? Task.FromResult((GuildToSend)args[1])
+                    : throw new NotSupportedException(targetMethod.Name);
         }
 
         private static GetUserSession WithExpiry(GetUserSession session, DateTime expiresAt)
