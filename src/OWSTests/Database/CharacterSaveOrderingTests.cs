@@ -419,15 +419,16 @@ namespace OWSTests.Database
             Assert.Equal("step4", await Journal(customerGUID, "Quest.Main"));
         }
 
-        // A combined save's SaveSeq orders its bag (issue #227) and, on their own mark, its quests and stats (issue #343):
-        // an older combined save that arrives last writes none of the three, not even a quest the newer one did not carry.
-        // What passes that check is still ordered per key, so a newer standalone save keeps the keys it wrote.
+        // SaveSeq orders a sequenced token's bag (issue #227) and nothing else: its quests and stats are ordered per key by
+        // SaveSequence. Combined saves with partial lists, delivered in reverse, therefore both land: the older one loses
+        // the bag and the keys the newer one wrote, and still writes the quest and the stat only it carried.
         [PostgresFact]
-        public async Task CombinedSave_OrdersItsSectionsBySaveSeq_AndItsKeysAgainstStandaloneSaves()
+        public async Task SequencedToken_ReversedCombinedSaves_LoseOnlyTheBagAndTheSharedKeys()
         {
             (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: true);
 
             UpdateCharacterDataRequest older = CharacterData(customerGUID, token, 1, ("Strength", 10), ("Quest.Side", "side1"), Bag("OlderBag"), saveSeq: 1);
+            AddTo(older, ("Agility", 3), ("Quest.Main", "step1"));
             UpdateCharacterDataResponse newer = await CharacterData(customerGUID, token, 2, ("Strength", 11), ("Quest.Main", "step2"), Bag("NewerBag"), saveSeq: 2).Handle();
             Assert.True(newer.Success, newer.ErrorMessage);
 
@@ -439,9 +440,11 @@ namespace OWSTests.Database
             Assert.Equal(new[] { "NewerBag" }, await Items(customerGUID));
             Assert.Equal(11, await Stat(customerGUID, "Strength"));
             Assert.Equal("step2", await Journal(customerGUID, "Quest.Main"));
-            Assert.Null(await Journal(customerGUID, "Quest.Side"));
+            Assert.Equal(3, await Stat(customerGUID, "Agility"));
+            Assert.Equal("side1", await Journal(customerGUID, "Quest.Side"));
             Assert.Equal(2, await StoredProgressSaveSeq(customerGUID));
 
+            // A standalone save numbered after the next combined one keeps the key it wrote.
             await AssertSaved(Stats(customerGUID, token, 4, ("Strength", 13)));
             UpdateCharacterDataResponse newest = await CharacterData(customerGUID, token, 3, ("Strength", 12), ("Quest.Side", "side3"), Bag("NewestBag"), saveSeq: 3).Handle();
             Assert.True(newest.Success, newest.ErrorMessage);
@@ -450,6 +453,23 @@ namespace OWSTests.Database
             Assert.Equal(13, await Stat(customerGUID, "Strength"));
             Assert.Equal("side3", await Journal(customerGUID, "Quest.Side"));
             Assert.Equal(3, await StoredProgressSaveSeq(customerGUID));
+        }
+
+        // A token ordered by receipt keeps the whole-section rule of issue #343: an older combined save writes nothing, not
+        // even a quest or stat the newer one did not carry.
+        [PostgresFact]
+        public async Task TodaysClient_ReversedCombinedSaves_TheOlderWritesNothing()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: false);
+
+            Assert.True((await CharacterData(customerGUID, token, null, ("Strength", 11), ("Quest.Main", "step2"), Bag("NewerBag"), saveSeq: 2).Handle()).Success);
+            UpdateCharacterDataResponse late = await CharacterData(customerGUID, token, null, ("Agility", 3), ("Quest.Side", "side1"), Bag("OlderBag"), saveSeq: 1).Handle();
+
+            Assert.Equal("superseded", late.ReasonCode);
+            Assert.Equal(new[] { "NewerBag" }, await Items(customerGUID));
+            Assert.Equal(11, await Stat(customerGUID, "Strength"));
+            Assert.Null(await Stat(customerGUID, "Agility"));
+            Assert.Null(await Journal(customerGUID, "Quest.Side"));
         }
 
         // Today's token is ordered by receipt, but its combined saves carry a SaveSeq, and ProgressSaveSeq lets the higher
@@ -479,7 +499,9 @@ namespace OWSTests.Database
         }
 
         // InventorySaveSeqTests has this for a character nobody owns. With a token the rows carry a version too, and the
-        // resend after a refused bag (same numbers) must still write its quests and stats, in either save mode.
+        // resend after a refused bag must still write its bag, quests and stats. It keeps its SaveSeq; a sequenced token
+        // gives the changed quests and stats a new SaveSequence. The original body sent once more then changes nothing on a
+        // sequenced token, however late it is received; by receipt, only the original's own late delivery can be told.
         [PostgresTheory]
         [InlineData(true)]
         [InlineData(false)]
@@ -494,14 +516,34 @@ namespace OWSTests.Database
             Assert.Equal("stale_revision", (await first.Handle()).ReasonCode);
             Assert.Equal(10, await Stat(customerGUID, "Strength"));
 
-            UpdateCharacterDataRequest again = CharacterData(customerGUID, token, sequence, ("Strength", 11), ("Quest.Main", "step2"), Bag("NewBag"), saveSeq: 9);
+            UpdateCharacterDataRequest again = CharacterData(customerGUID, token, sequence + 1, ("Strength", 11), ("Quest.Main", "step2"), Bag("NewBag"), saveSeq: 9);
             again.ExpectedRevision = revision;
             UpdateCharacterDataResponse resent = await again.Handle();
 
             Assert.True(resent.Success, resent.ErrorMessage);
-            Assert.Equal(new[] { "NewBag" }, await Items(customerGUID));
-            Assert.Equal(11, await Stat(customerGUID, "Strength"));
-            Assert.Equal("step2", await Journal(customerGUID, "Quest.Main"));
+            await AssertResentStored();
+
+            await first.Handle();
+            await AssertResentStored();
+
+            if (sequencedSaves)
+            {
+                UpdateCharacterDataRequest original = CharacterData(customerGUID, token, 1, ("Strength", 10), ("Quest.Main", "step1"), Bag("NewBag"), saveSeq: 9);
+                Assert.Equal("superseded", (await original.Handle()).ReasonCode);
+                await AssertResentStored();
+
+                // The same number with other values is not a newer snapshot.
+                await AssertSaved(Stats(customerGUID, token, 2, ("Strength", 1)));
+                await AssertSaved(Quests(customerGUID, token, 2, ("Quest.Main", "other")));
+                await AssertResentStored();
+            }
+
+            async Task AssertResentStored()
+            {
+                Assert.Equal(new[] { "NewBag" }, await Items(customerGUID));
+                Assert.Equal(11, await Stat(customerGUID, "Strength"));
+                Assert.Equal("step2", await Journal(customerGUID, "Quest.Main"));
+            }
         }
 
         // The save_sequence_required refusal comes before the bag is looked at, so it neither writes the bag nor stores
@@ -686,6 +728,49 @@ namespace OWSTests.Database
             Assert.Equal("WeaponChosen", await Journal(customerGUID, "Quest.Main"));
             Assert.Equal(11, await Stat(customerGUID, "Strength"));
             Assert.Equal(new[] { "Bow" }, await Items(customerGUID));
+        }
+
+        // A standalone quest save has no number on a receipt-ordered token, but it must not make the row forget the claim's:
+        // the combined save taken before the claim is still older than both, however late it is received.
+        [PostgresFact]
+        public async Task TodaysClient_StandaloneSaveAfterARewardClaim_StillKeepsAnOlderCombinedSaveOut()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: false);
+            UpdateCharacterDataResponse paid = await RewardClaim(customerGUID, token, null, ("Quest.Main", "WeaponChosen"), "Bow", await Revision(customerGUID), saveSeq: 7).Handle();
+            Assert.True(paid.Success, paid.ReasonCode);
+            await AssertSaved(Quests(customerGUID, token, null, ("Quest.Main", "WeaponChosen,step2")));
+            await AssertSaved(Quests(customerGUID, token, null, ("Quest.Main", "WeaponChosen,step3")));
+
+            UpdateCharacterDataResponse late = await CharacterData(customerGUID, token, null, ("Strength", 11), ("Quest.Main", "step1"), Bag("OldBag"), saveSeq: 6).Handle();
+
+            Assert.Equal("superseded", late.ReasonCode);
+            Assert.Equal("WeaponChosen,step3", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal(new[] { "Bow" }, await Items(customerGUID));
+            Assert.Equal(11, await Stat(customerGUID, "Strength"));
+
+            // A combined save taken after the claim and received after the standalone save is the newest.
+            Assert.True((await CharacterData(customerGUID, token, null, ("Strength", 12), ("Quest.Main", "WeaponChosen,step4"), Bag("Bow"), saveSeq: 8).Handle()).Success);
+            Assert.Equal("WeaponChosen,step4", await Journal(customerGUID, "Quest.Main"));
+        }
+
+        // A combined save sent again with its SaveSeq was taken before a standalone save that landed in between.
+        [PostgresFact]
+        public async Task TodaysClient_CombinedSaveSentAgainAfterAStandaloneSave_KeepsTheStandaloneValue()
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves: false);
+            UpdateCharacterDataRequest Combined() => CharacterData(customerGUID, token, null, ("Strength", 10), ("Quest.Main", "step1"), Bag("NewBag"), saveSeq: 9);
+
+            Assert.True((await Combined().Handle()).Success);
+            await AssertSaved(Stats(customerGUID, token, null, ("Strength", 11)));
+            Assert.True((await Combined().Handle()).Success);
+
+            Assert.Equal(11, await Stat(customerGUID, "Strength"));
+        }
+
+        private static void AddTo(UpdateCharacterDataRequest request, (string Stat, int Value) stat, (string Quest, string Journal) quest)
+        {
+            request.CharStats = request.CharStats.Append(new UpdateCharacterStats { StatIdentifier = stat.Stat, Value = stat.Value }).ToList();
+            request.CharQuests = request.CharQuests.Append(new UpdateCharacterQuest { QuestIDTag = quest.Quest, QuestJournalTagContainer = quest.Journal, CustomData = "" }).ToList();
         }
 
         private static async Task AssertSaved(UpdateCharacterStatsRequest request) => AssertWritten(await request.Handle());

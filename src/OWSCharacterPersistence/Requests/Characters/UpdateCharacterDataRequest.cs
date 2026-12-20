@@ -32,7 +32,9 @@ namespace OWSCharacterPersistence.Requests.Characters
         // The bag and the quests and stats are ordered separately: a superseded bag skips CharInventory and the
         // reply is Success with ReasonCode "superseded"; CharQuests and CharStats are skipped only when a newer
         // save of them through this request is stored (this owner's with a higher SaveSeq, or the owner's that
-        // replaced this one), so a newer bag-only save does not hold them back.
+        // replaced this one), so a newer bag-only save does not hold them back. For a token claimed with SequencedSaves
+        // SaveSeq orders only the bag: each quest and stat is ordered by SaveSequence, and an older save still writes
+        // the ones no newer save carried.
         public long? SaveSeq { get; set; }
 
         // MapInstanceID of the zone server sending this save. The backend refuses the write if the
@@ -41,7 +43,8 @@ namespace OWSCharacterPersistence.Requests.Characters
 
         // Orders CharQuests and CharStats against the token's other stat, quest and ability saves, per key; same
         // contract as UpdateCharacterStatsRequest.SaveSequence. CharInventory is not affected: SaveSeq and ExpectedRevision
-        // guard it. A "save_sequence_required" refusal (a SequencedSaves token sent none) writes none of the three sections.
+        // guard it. Sent again after a refused bag, a save keeps its SaveSeq; it keeps its SaveSequence only if CharQuests
+        // and CharStats are unchanged, since a number already stored writes nothing. A "save_sequence_required" refusal (a SequencedSaves token sent none) writes none of the three sections.
         public long? SaveSequence { get; set; }
 
         // As in UpdateCharacterStatsRequest: when model binding built this request; no body can set it.

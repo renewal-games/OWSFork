@@ -181,9 +181,9 @@ namespace OWSDatabaseMigrations
             // Every stats, quest and ability save writes the version columns, and every claim the owner's save mode, with
             // or without a SaveSequence: without them each of those fails. The script only adds columns.
             ["SamsaraUpdates/AddCharacterSaveOrdering_2026-11-19.sql"] =
-                "SELECT COUNT(*) = 11 FROM information_schema.columns WHERE table_schema = 'public' AND (" +
+                "SELECT COUNT(*) = 14 FROM information_schema.columns WHERE table_schema = 'public' AND (" +
                 "    (table_name IN ('charstats', 'charquests', 'charabilities') " +
-                "        AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat')) " +
+                "        AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat', 'highestsavesequence')) " +
                 "    OR (table_name = 'characterowners' AND column_name IN ('sequencedsaves', 'previousownersequencedsaves')))",
 
             // Every UpdateCharacterData that sends a SaveSeq reads these columns; without them each one fails.

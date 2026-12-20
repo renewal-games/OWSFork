@@ -44,8 +44,8 @@ namespace OWSData.Repositories.Interfaces
         // reached the character row lock late cannot put back older values. Keys a save does not carry are kept.
         // "Older" depends on the save mode the token was claimed with (ICharacterOwnersRepository.ClaimByName
         // sequencedSaves), kept for the token's life: a sequenced token's saves are ordered by SaveOrder.Sequence (an
-        // equal one is the same save sent again), and one without a Sequence is refused with "save_sequence_required" and writes nothing;
-        // any other token's saves are ordered by SaveOrder.ReceivedAt, when CharacterPersistence received the request,
+        // equal one is the same save sent again and writes nothing new), and one without a Sequence is refused
+        // with "save_sequence_required" and writes nothing; any other token's saves are ordered by SaveOrder.ReceivedAt, when CharacterPersistence received the request,
         // and a Sequence is ignored. Null stamps the save at the call. The current owner's saves win over a replaced
         // owner's, whatever the order. A null ownerToken (only possible while the character has no owner) stays
         // last-write-wins (Postgres).
@@ -84,8 +84,10 @@ namespace OWSData.Repositories.Interfaces
         // saveOrder orders the quests and stats per key as in UpdateCharacterStats, after that check: a save it lets
         // through still leaves alone a key that a newer save (a standalone one, say) already wrote. A token without
         // sequencedSaves orders its combined saves and reward claims among themselves by saveSeq, not by receipt, so
-        // both checks agree on which is newer. saveOrder does not affect the bag. A "save_sequence_required" refusal
-        // writes none of the three sections and stores neither order.
+        // both checks agree on which is newer. A token with sequencedSaves skips the ProgressSaveSeq check: its quests and
+        // stats are ordered per key only, so an older save still writes those no newer save carried.
+        // saveOrder does not affect the bag. A "save_sequence_required" refusal writes none of the three sections and
+        // stores neither order.
         Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null, SaveOrder saveOrder = null);

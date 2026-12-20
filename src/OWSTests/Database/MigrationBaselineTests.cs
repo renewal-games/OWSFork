@@ -61,9 +61,9 @@ namespace OWSTests.Database
             const string SaveOrderingScript = "SamsaraUpdates/AddCharacterSaveOrdering_2026-11-19.sql";
             string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
             await Execute(connectionString, @"
-                ALTER TABLE CharStats DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt;
-                ALTER TABLE CharQuests DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt;
-                ALTER TABLE CharAbilities DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt;
+                ALTER TABLE CharStats DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt, DROP COLUMN HighestSaveSequence;
+                ALTER TABLE CharQuests DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt, DROP COLUMN HighestSaveSequence;
+                ALTER TABLE CharAbilities DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt, DROP COLUMN HighestSaveSequence;
                 ALTER TABLE CharacterOwners DROP COLUMN SequencedSaves, DROP COLUMN PreviousOwnerSequencedSaves;");
             Assert.Equal(0, await SaveOrderingColumns(connectionString));
 
@@ -78,7 +78,7 @@ namespace OWSTests.Database
             Assert.Contains(SaveOrderingScript, upgrade);
             Assert.Contains("Applied 1 script(s).", upgrade);
             Assert.Contains(SaveOrderingScript, await Journal(connectionString));
-            Assert.Equal(11, await SaveOrderingColumns(connectionString));
+            Assert.Equal(14, await SaveOrderingColumns(connectionString));
         }
 
         private static async Task<long> SaveOrderingColumns(string connectionString)
@@ -86,7 +86,7 @@ namespace OWSTests.Database
             await using var connection = new NpgsqlConnection(connectionString);
             return await connection.ExecuteScalarAsync<long>(
                 "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND (" +
-                "(table_name IN ('charstats', 'charquests', 'charabilities') AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat')) " +
+                "(table_name IN ('charstats', 'charquests', 'charabilities') AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat', 'highestsavesequence')) " +
                 "OR (table_name = 'characterowners' AND column_name IN ('sequencedsaves', 'previousownersequencedsaves')))");
         }
 

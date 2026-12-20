@@ -961,6 +961,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             bool versioned = ownerToken.HasValue;
             p.Add("@SaveOwnerToken", versioned ? ownerToken : null, DbType.Guid);
             p.Add("@SaveSequence", versioned ? saveOrder.Sequence : null, DbType.Int64);
+            p.Add("@SaveSequenced", versioned && saveOrder.Sequenced, DbType.Boolean);
             // timestamptz: Npgsql 8 takes a zero-offset DateTimeOffset as DbType.DateTimeOffset (DbType.DateTime would be
             // timestamp without time zone, which refuses UTC values).
             p.Add("@SaveReceivedAt", versioned ? new DateTimeOffset(saveOrder.ReceivedAt, TimeSpan.Zero) : null, DbType.DateTimeOffset);
@@ -988,7 +989,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 transaction: tx, commandType: CommandType.Text);
             if (sequenced)
             {
-                return saveOrder.Sequence.HasValue ? saveOrder : null;
+                return saveOrder.Sequence.HasValue ? new SaveOrder(saveOrder.Sequence, saveOrder.ReceivedAt, sequenced: true) : null;
             }
 
             return new SaveOrder(saveSeq, saveOrder.ReceivedAt);
@@ -1561,9 +1562,14 @@ namespace OWSData.Repositories.Implementations.Postgres
                 // written them, this one's are skipped too, or level, stats and quest state would go back to this
                 // older snapshot. revision_required is decided first, as the request layer does for
                 // UpdateCharacterInventory.
+                //
+                // That skips the whole section, so it also loses a quest or stat the newer save did not carry. A token
+                // claimed with SequencedSaves does not need it: writeOrder places every key by SaveSequence, so its older
+                // save keeps off the newer keys and still writes the others. Every other save, one without a token
+                // included (its rows carry no version), keeps the section check of issue #343.
                 SaveOrderRow storedOrder = await ReadSaveOrder(conn, tx, customerGUID, character.CharacterID, saveSeq);
                 long? progressSupersededBy = SupersedingProgress(storedOrder, ownerToken, saveSeq);
-                bool writeProgress = !progressSupersededBy.HasValue;
+                bool writeProgress = writeOrder.Sequenced || !progressSupersededBy.HasValue;
 
                 string bagRefusal = null;
                 long? supersededBy = null;
@@ -1581,8 +1587,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
                 bool writeBag = bagRefusal == null && !supersededBy.HasValue;
 
-                // Past that check, each quest and stat is still ordered on its own (writeOrder): a standalone save may have
-                // written one of them since this save was taken.
+                // Each quest and stat is still ordered on its own (writeOrder): a standalone save may have written one of
+                // them since this save was taken.
                 if (writeProgress)
                 {
                     await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, writeOrder);
@@ -1623,7 +1629,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                 if (writeProgress)
                 {
                     await UpsertStats(conn, tx, customerGUID, character.CharacterID, updateCharacterStats, ownerToken, writeOrder);
-                    await StoreProgressSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                    if (!progressSupersededBy.HasValue)
+                    {
+                        await StoreProgressSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                    }
                 }
 
                 await tx.CommitAsync();

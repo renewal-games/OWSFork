@@ -17,6 +17,7 @@
         // own (Characters.ProgressSaveSeq): they are skipped, whatever this code says, when this owner already
         // saved them with a higher SaveSeq (or the owner that replaced this one saved them), and saved otherwise,
         // except for a single quest or stat that a newer save already wrote (ICharactersRepository.UpdateCharacterStats).
+        // A token claimed with SequencedSaves has only that last, per-key rule for its quests and stats.
         // "save_sequence_required" when a token claimed with SequencedSaves sent no SaveSequence (nothing was written).
         public string ReasonCode { get; set; } = "";
 

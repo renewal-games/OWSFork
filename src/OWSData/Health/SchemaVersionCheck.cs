@@ -33,8 +33,11 @@ namespace OWSData.Health
             ("partymutationregistration", (string)null),
             ("partyformcreateintent", (string)null),
             ("charstats", "savereceivedat"),        // AddCharacterSaveOrdering_2026-11-19.sql, written by every stats save
+            ("charstats", "highestsavesequence"),
             ("charquests", "savereceivedat"),       // AddCharacterSaveOrdering_2026-11-19.sql, written by every quest save
+            ("charquests", "highestsavesequence"),
             ("charabilities", "savereceivedat"),    // AddCharacterSaveOrdering_2026-11-19.sql, written by every ability save
+            ("charabilities", "highestsavesequence"),
             ("characterowners", "sequencedsaves"),  // AddCharacterSaveOrdering_2026-11-19.sql, written by every claim
             ("characterowners", "previousownersequencedsaves")
         };

@@ -17,20 +17,24 @@
 -- SaveSequence are refused; a token claimed without it (every token claimed before this script) has its saves ordered
 -- by receipt, and any SaveSequence it sends is not used. Its combined saves and reward claims store their SaveSeq in the
 -- SaveSequence column instead, and two of those are ordered by it, as Characters.ProgressSaveSeq orders combined saves
--- (AddProgressSaveSeq_2026-12-15.sql).
+-- (AddProgressSaveSeq_2026-12-15.sql). HighestSaveSequence keeps the highest number that wrote the row: a later save
+-- without a number clears SaveSequence, and a combined save older than the one before it must still be told apart.
 --
 -- Idempotent: safe to run more than once.
 ALTER TABLE CharStats ADD COLUMN IF NOT EXISTS SaveOwnerToken UUID NULL;
 ALTER TABLE CharStats ADD COLUMN IF NOT EXISTS SaveSequence BIGINT NULL;
 ALTER TABLE CharStats ADD COLUMN IF NOT EXISTS SaveReceivedAt TIMESTAMPTZ NULL;
+ALTER TABLE CharStats ADD COLUMN IF NOT EXISTS HighestSaveSequence BIGINT NULL;
 
 ALTER TABLE CharQuests ADD COLUMN IF NOT EXISTS SaveOwnerToken UUID NULL;
 ALTER TABLE CharQuests ADD COLUMN IF NOT EXISTS SaveSequence BIGINT NULL;
 ALTER TABLE CharQuests ADD COLUMN IF NOT EXISTS SaveReceivedAt TIMESTAMPTZ NULL;
+ALTER TABLE CharQuests ADD COLUMN IF NOT EXISTS HighestSaveSequence BIGINT NULL;
 
 ALTER TABLE CharAbilities ADD COLUMN IF NOT EXISTS SaveOwnerToken UUID NULL;
 ALTER TABLE CharAbilities ADD COLUMN IF NOT EXISTS SaveSequence BIGINT NULL;
 ALTER TABLE CharAbilities ADD COLUMN IF NOT EXISTS SaveReceivedAt TIMESTAMPTZ NULL;
+ALTER TABLE CharAbilities ADD COLUMN IF NOT EXISTS HighestSaveSequence BIGINT NULL;
 
 ALTER TABLE CharacterOwners ADD COLUMN IF NOT EXISTS SequencedSaves BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE CharacterOwners ADD COLUMN IF NOT EXISTS PreviousOwnerSequencedSaves BOOLEAN NOT NULL DEFAULT FALSE;

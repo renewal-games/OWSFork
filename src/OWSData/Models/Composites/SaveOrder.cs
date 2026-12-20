@@ -10,11 +10,20 @@ namespace OWSData.Models.Composites
     /// </summary>
     public sealed class SaveOrder
     {
-        public SaveOrder(long? sequence, DateTime receivedAt)
+        public SaveOrder(long? sequence, DateTime receivedAt) : this(sequence, receivedAt, false) { }
+
+        internal SaveOrder(long? sequence, DateTime receivedAt, bool sequenced)
         {
             Sequence = sequence > 0 ? sequence : null;
             ReceivedAt = receivedAt;
+            Sequenced = sequenced;
         }
+
+        /// <summary>
+        /// True when the save's owner token was claimed with SequencedSaves, so <see cref="Sequence"/> alone orders it.
+        /// Only the repository knows that and sets it.
+        /// </summary>
+        public bool Sequenced { get; }
 
         /// <summary>
         /// The caller's own number for the snapshot, taken when it was built and reused on a retry. Null when the caller
