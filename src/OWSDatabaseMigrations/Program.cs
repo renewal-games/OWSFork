@@ -180,6 +180,13 @@ namespace OWSDatabaseMigrations
             ["SamsaraUpdates/AddCharacterSaveOrders_2027-01-01.sql"] =
                 "SELECT to_regclass('public.charactersaveorders') IS NOT NULL",
 
+            // Guild storage transfers and character restores read these columns, and transfers write the receipts.
+            ["SamsaraUpdates/GuildStorageTransfers_2026-11-28.sql"] =
+                "SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' " +
+                "    AND (table_name, column_name) IN (('guildstorage', 'guildstorageid'), ('guildstorage', 'instanceid'), " +
+                "        ('guildstorage', 'sourcestackquantity'), ('guild', 'storageversion'), " +
+                "        ('characters', 'guildstoragetransferseq'), ('guildstoragetransferreceipts', 'requestdigest'))) = 6",
+
             ["SamsaraUpdates/MapReservationAge_2026-12-27.sql"] =
                 "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' " +
                 "    AND table_name = 'charonmapinstance' AND column_name = 'reservedat')",

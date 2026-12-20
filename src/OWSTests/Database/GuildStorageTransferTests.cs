@@ -313,6 +313,68 @@ namespace OWSTests.Database
         }
 
         /// <summary>
+        /// The same older zone copy through the two writers that replace a whole bag beside the saves: a player trade and
+        /// a dialogue reward claim, each with the fresh revision. Both are refused as stale_owner and nothing moves, for
+        /// the trade partner either. The next claim's combined save is written although its SaveSeq starts below the one
+        /// the old copy had stored.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ZoneCopyLoadedBeforeTheTransfer_CannotTradeOrClaimARewardAfterIt(bool deposit)
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            await world.PutInBag("B", Sword, 1, slot: 0);
+            await world.Store(Potion, 10);
+            Guid token = await world.Claim("A");
+            Guid partnerToken = await world.Claim("B");
+            List<UpdateCharacterInventory> zoneBag = await world.Snapshot("A");
+            UpdateCharacterDataResponse oldSave = await world.CombinedSave("A", zoneBag, token, saveSeq: 1000);
+            Assert.True(oldSave.Success, oldSave.ReasonCode);
+            await world.EndSession("A", token);
+
+            await world.Send("A", deposit, Potion, 3);
+            int bagAfter = deposit ? 4 : 10;
+            int storedAfter = deposit ? 13 : 7;
+            long revisionAfter = await world.Revision("A");
+
+            PlayerTradeResult trade = await new PlayerShopsRepository(world.Options).PlayerTrade(world.Customer, new PlayerTradeInput
+            {
+                OperationId = Guid.NewGuid(),
+                First = new PlayerTradeSide
+                {
+                    CharacterID = world.Caller("A").CharacterID, ExpectedRevision = revisionAfter, OwnerToken = token,
+                    PostTradeInventory = new List<UpdateCharacterInventory>()
+                },
+                Second = new PlayerTradeSide
+                {
+                    CharacterID = world.Caller("B").CharacterID, ExpectedRevision = await world.Revision("B"), OwnerToken = partnerToken,
+                    PostTradeInventory = zoneBag
+                }
+            });
+            Assert.False(trade.Success);
+            Assert.Equal("stale_owner", trade.ReasonCode);
+
+            UpdateCharacterDataResponse reward = await world.CharactersRepository().CommitRewardClaim(world.Customer, "A", Guid.NewGuid(),
+                zoneBag, new List<UpdateCharacterQuest>(), "CharacterPersistentData", "claimed", token, revisionAfter, saveSeq: 1001);
+            Assert.False(reward.Success);
+            Assert.Equal("stale_owner", reward.ReasonCode);
+
+            Assert.Equal(revisionAfter, await world.Revision("A"));
+            Assert.Equal(bagAfter, await world.InBag("A", Potion));
+            Assert.Equal(storedAfter, await world.Stored(Potion));
+            Assert.Equal(0, await world.InBag("B", Potion));
+            Assert.Equal(1, await world.InBag("B", Sword));
+
+            Guid next = await world.Claim("A");
+            UpdateCharacterDataResponse save = await world.CombinedSave("A", await world.Snapshot("A"), next, saveSeq: 1);
+            Assert.True(save.Success, save.ReasonCode);
+            Assert.Equal("", save.ReasonCode);
+            Assert.Equal(bagAfter, await world.InBag("A", Potion));
+        }
+
+        /// <summary>
         /// A character nobody has claimed takes any token's saves. The transfer gives it an owner nobody holds, so a
         /// token-less copy of the pre-transfer bag (a build from before owner tokens) cannot be saved over it either.
         /// </summary>
@@ -1097,6 +1159,11 @@ namespace OWSTests.Database
                 request.SetData(CharactersRepository(), new HeaderCustomerGUID { CustomerGUID = Customer }, economy);
                 return request;
             }
+
+            /// <summary>A numbered combined save (bag, quests and stats) at the current revision.</summary>
+            public async Task<UpdateCharacterDataResponse> CombinedSave(string character, List<UpdateCharacterInventory> bag, Guid ownerToken, long saveSeq) =>
+                await CharactersRepository().UpdateCharacterData(Customer, character, new List<UpdateCharacterQuest>(), bag,
+                    new List<UpdateCharacterStats>(), ownerToken, expectedRevision: await Revision(character), saveSeq: saveSeq);
 
             public async Task<long> Revision(string character)
             {
