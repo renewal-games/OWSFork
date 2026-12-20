@@ -19,8 +19,10 @@ namespace OWSTests.Database
     /// the zone server sent them. A save that carries a SaveSeq is written only when that SaveSeq is above the one its
     /// owner last stored (Characters.InventorySaveSeq), so an older save arriving after a newer one is answered
     /// "superseded" and leaves the newer bag in place. Owners are ordered by their claim, never by comparing their
-    /// SaveSeqs. A save without a SaveSeq is last-write-wins as before. Runs on the migrated schema only:
-    /// InventorySaveSeq, CharQuests, CharStats and CharacterOwners are not in setup.sql.
+    /// SaveSeqs. A save without a SaveSeq is last-write-wins as before. UpdateCharacterData orders its quests and
+    /// stats the same way but on their own (Characters.ProgressSaveSeq), since a bag-only save carries none. Runs on
+    /// the migrated schema only: InventorySaveSeq, ProgressSaveSeq, CharQuests, CharStats and CharacterOwners are not
+    /// in setup.sql.
     /// </summary>
     public class InventorySaveSeqTests : IClassFixture<PostgresTestDatabases>
     {
@@ -205,10 +207,11 @@ namespace OWSTests.Database
 
         [PostgresTheory]
         [InlineData(SchemaSource.Migrated)]
-        public async Task CharacterData_OlderSaveSkipsOnlyTheBag(SchemaSource source)
+        public async Task CharacterData_OlderSaveAfterNewerOne_WritesNothing(SchemaSource source)
         {
-            // InventorySaveSeq orders bags. The older save's quests and stats still commit, as with a bag the
-            // economy revision guard refuses, and the reply is a success so the caller does not retry it.
+            // The newer combined save already wrote all three sections, so none of the older one's may land: its
+            // quests and stats would put level, stats and quest state back to the older snapshot. The reply is a
+            // success so the caller does not retry it.
             Guid customerGUID = await SeedCharacter(source);
 
             UpdateCharacterDataResponse newer = await DataRequest(source, customerGUID, "Quest.Newer", Bag("FinalBag"), level: 7, saveSeq: 2).Handle();
@@ -223,9 +226,77 @@ namespace OWSTests.Database
             Assert.Equal("", older.ErrorMessage ?? "");
             Assert.Equal(2, older.InventorySaveSeq);
             Assert.Equal(new[] { "FinalBag" }, await Items(source, customerGUID));
-            Assert.Equal(new[] { "Quest.Newer", "Quest.Older" }, await Quests(source, customerGUID));
+            Assert.Equal(new[] { "Quest.Newer" }, await Quests(source, customerGUID));
+            Assert.Equal(7, await Stat(source, customerGUID));
+            Assert.Equal(2, await StoredSaveSeq(source, customerGUID));
+            Assert.Equal(2, await StoredProgressSaveSeq(source, customerGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task CharacterData_OlderSaveOfTheSameQuest_KeepsTheNewerJournal(SchemaSource source)
+        {
+            // The quest upsert replaces the row it matches, so an older save of a quest the newer one also carried
+            // would put its journal back.
+            Guid customerGUID = await SeedCharacter(source);
+
+            Assert.True((await DataRequest(source, customerGUID, "Quest.Shared", Bag("FinalBag"), level: 7, saveSeq: 2,
+                journal: "(Journal=\"done\")").Handle()).Success);
+            UpdateCharacterDataResponse older = await DataRequest(source, customerGUID, "Quest.Shared", Bag("OlderBag"), level: 5, saveSeq: 1,
+                journal: "(Journal=\"started\")").Handle();
+
+            Assert.Equal("superseded", older.ReasonCode);
+            Assert.Equal("(Journal=\"done\")", await Journal(source, customerGUID, "Quest.Shared"));
+            Assert.Equal(7, await Stat(source, customerGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task CharacterData_AfterANewerBagOnlySave_SkipsTheBagButWritesQuestsAndStats(SchemaSource source)
+        {
+            // A bag-only save carries no quests or stats, so the combined save it outranks still has the newest ones.
+            Guid customerGUID = await SeedCharacter(source);
+            Assert.True((await Characters(source).UpdateCharacterInventory(customerGUID, CharName, Bag("FinalBag"), null, saveSeq: 2)).Success);
+
+            UpdateCharacterDataResponse progress = await DataRequest(source, customerGUID, "Quest.First", Bag("OlderBag"), level: 5, saveSeq: 1).Handle();
+
+            Assert.True(progress.Success, progress.ErrorMessage);
+            Assert.Equal("superseded", progress.ReasonCode);
+            Assert.Equal(2, progress.InventorySaveSeq);
+            Assert.Equal(new[] { "FinalBag" }, await Items(source, customerGUID));
+            Assert.Equal(new[] { "Quest.First" }, await Quests(source, customerGUID));
             Assert.Equal(5, await Stat(source, customerGUID));
             Assert.Equal(2, await StoredSaveSeq(source, customerGUID));
+            Assert.Equal(1, await StoredProgressSaveSeq(source, customerGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task CharacterData_SameSaveSeqSentAgainAfterARefusedBag_WritesQuestsAndStats(SchemaSource source)
+        {
+            // The resend after a stale_revision refusal keeps its SaveSeq. Its bag is written now, and its quests and
+            // stats, already written by the first attempt, are written again rather than refused.
+            Guid customerGUID = await SeedCharacter(source);
+            long revision = await Revision(source, customerGUID);
+
+            UpdateCharacterDataResponse refused = await DataRequest(source, customerGUID, "Quest.First", Bag("NewBag"), level: 7,
+                saveSeq: 9, expectedRevision: revision + 1).Handle();
+            Assert.Equal("stale_revision", refused.ReasonCode);
+            Assert.Equal(9, await StoredProgressSaveSeq(source, customerGUID));
+
+            UpdateCharacterDataResponse resent = await DataRequest(source, customerGUID, "Quest.First", Bag("NewBag"), level: 8,
+                saveSeq: 9, expectedRevision: revision).Handle();
+
+            Assert.True(resent.Success, resent.ErrorMessage);
+            Assert.Equal("", resent.ReasonCode);
+            Assert.Equal(new[] { "NewBag" }, await Items(source, customerGUID));
+            Assert.Equal(8, await Stat(source, customerGUID));
+
+            UpdateCharacterDataResponse older = await DataRequest(source, customerGUID, "Quest.First", Bag("OlderBag"), level: 6,
+                saveSeq: 8, expectedRevision: revision + 1).Handle();
+            Assert.Equal(8, await Stat(source, customerGUID));
+            Assert.Equal(new[] { "NewBag" }, await Items(source, customerGUID));
+            Assert.Equal("superseded", older.ReasonCode);
         }
 
         [PostgresTheory]
@@ -255,7 +326,7 @@ namespace OWSTests.Database
         [InlineData(SchemaSource.Migrated)]
         public async Task CharacterData_BagRefusedForStaleRevision_DoesNotStoreItsSaveSeq(SchemaSource source)
         {
-            // Quests and stats commit here, so the SaveSeq must not commit with them: the bag was not written.
+            // Quests and stats commit here, so the bag's SaveSeq must not commit with them: the bag was not written.
             Guid customerGUID = await SeedCharacter(source);
             long revision = await Revision(source, customerGUID);
 
@@ -406,6 +477,38 @@ namespace OWSTests.Database
 
         [PostgresTheory]
         [InlineData(SchemaSource.Migrated)]
+        public async Task CharacterData_QuestsAndStatsFollowTheOwnerRulesToo(SchemaSource source)
+        {
+            // The new owner's SaveSeq starts far below the replaced owner's and its quests and stats are still saved;
+            // once it has saved them, a late combined save from the replaced owner writes none of its own.
+            Guid customerGUID = await SeedCharacter(source);
+            Guid oldToken = (await Owners(source).ClaimByName(customerGUID, CharName, FirstZone)).OwnerToken;
+            Assert.True((await DataRequest(source, customerGUID, "Quest.OldOwner", Bag("OldOwnerBag"), level: 3,
+                saveSeq: AheadClockSaveSeq, ownerToken: oldToken).Handle()).Success);
+            ClaimCharacterResult claim = await Owners(source).ClaimByName(customerGUID, CharName, SecondZone);
+            Assert.True(claim.HandoverSeconds > 0);
+
+            UpdateCharacterDataResponse newOwner = await DataRequest(source, customerGUID, "Quest.NewOwner", Bag("NewOwnerBag"), level: 9,
+                saveSeq: 500, ownerToken: claim.OwnerToken).Handle();
+
+            Assert.True(newOwner.Success, newOwner.ErrorMessage);
+            Assert.Equal("", newOwner.ReasonCode);
+            Assert.Equal(9, await Stat(source, customerGUID));
+            Assert.Equal(500, await StoredProgressSaveSeq(source, customerGUID));
+
+            UpdateCharacterDataResponse replaced = await DataRequest(source, customerGUID, "Quest.OldOwnerLate", Bag("OldOwnerLateBag"), level: 4,
+                saveSeq: AheadClockSaveSeq + 1, ownerToken: oldToken).Handle();
+
+            Assert.True(replaced.Success);
+            Assert.Equal("superseded", replaced.ReasonCode);
+            Assert.Equal(new[] { "NewOwnerBag" }, await Items(source, customerGUID));
+            Assert.Equal(new[] { "Quest.NewOwner", "Quest.OldOwner" }, await Quests(source, customerGUID));
+            Assert.Equal(9, await Stat(source, customerGUID));
+            Assert.Equal(500, await StoredProgressSaveSeq(source, customerGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.Migrated)]
         public async Task ReplacedOwnerSaveWithoutSaveSeq_AfterTheNewOwnerHasSaved_StillLands(SchemaSource source)
         {
             // Only numbered saves are ordered. A build that sends no SaveSeq keeps the handover behaviour it has today.
@@ -459,7 +562,8 @@ namespace OWSTests.Database
         }
 
         private UpdateCharacterDataRequest DataRequest(SchemaSource source, Guid customerGUID, string questIDTag,
-            IEnumerable<UpdateCharacterInventory> inventory, int level, long? saveSeq, long? expectedRevision = null, Guid? ownerToken = null)
+            IEnumerable<UpdateCharacterInventory> inventory, int level, long? saveSeq, long? expectedRevision = null, Guid? ownerToken = null,
+            string journal = "(Journal=\"new\")")
         {
             var request = new UpdateCharacterDataRequest
             {
@@ -467,7 +571,7 @@ namespace OWSTests.Database
                 OwnerToken = ownerToken,
                 CharQuests = new List<UpdateCharacterQuest>
                 {
-                    new() { QuestIDTag = questIDTag, QuestJournalTagContainer = "(Journal=\"new\")", CustomData = "" }
+                    new() { QuestIDTag = questIDTag, QuestJournalTagContainer = journal, CustomData = "" }
                 },
                 CharInventory = inventory,
                 CharStats = new List<UpdateCharacterStats> { new() { StatIdentifier = "BaseLevel", Value = level } },
@@ -528,6 +632,22 @@ namespace OWSTests.Database
             return await connection.QuerySingleAsync<long>(
                 "SELECT InventorySaveSeq FROM Characters WHERE CustomerGUID = @CustomerGUID AND CharName = @CharName",
                 new { CustomerGUID = customerGUID, CharName });
+        }
+
+        private async Task<long> StoredProgressSaveSeq(SchemaSource source, Guid customerGUID)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
+            return await connection.QuerySingleAsync<long>(
+                "SELECT ProgressSaveSeq FROM Characters WHERE CustomerGUID = @CustomerGUID AND CharName = @CharName",
+                new { CustomerGUID = customerGUID, CharName });
+        }
+
+        private async Task<string> Journal(SchemaSource source, Guid customerGUID, string questIDTag)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
+            return await connection.QuerySingleAsync<string>(
+                "SELECT QuestJournalTagContainer FROM CharQuests WHERE CustomerGUID = @CustomerGUID AND QuestIDTag = @QuestIDTag",
+                new { CustomerGUID = customerGUID, QuestIDTag = questIDTag });
         }
 
         private async Task<long> Revision(SchemaSource source, Guid customerGUID)

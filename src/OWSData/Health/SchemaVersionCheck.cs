@@ -16,7 +16,7 @@ namespace OWSData.Health
     public static class SchemaVersionCheck
     {
         /// <summary>The last line of migration-manifest.txt. OWSTests fails until this follows a new script.</summary>
-        public const string ExpectedLastScript = "SamsaraUpdates/PartyFormCreateIntent_2026-11-26.sql";
+        public const string ExpectedLastScript = "SamsaraUpdates/AddProgressSaveSeq_2026-12-15.sql";
 
         /// <summary>Tables and columns the code reads directly, as (table, column); a null column checks the table only.</summary>
         public static readonly IReadOnlyList<(string Table, string Column)> RequiredObjects = new[]
@@ -27,6 +27,8 @@ namespace OWSData.Health
             ("worldservers", "lastheartbeat"),      // AddWorldServerHeartbeat_2026-11-09.sql, read by every zone spin-up
             ("characters", "inventorysaveseq"),     // AddInventorySaveSeq_2026-11-14.sql, read by every bag save that sends a SaveSeq
             ("characters", "inventorysaveseqowner"),
+            ("characters", "progresssaveseq"),      // AddProgressSaveSeq_2026-12-15.sql, read by every UpdateCharacterData that sends a SaveSeq
+            ("characters", "progresssaveseqowner"),
             ("partymutationreceipt", (string)null),
             ("partymutationregistration", (string)null),
             ("partyformcreateintent", (string)null)
