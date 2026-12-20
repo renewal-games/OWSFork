@@ -175,6 +175,13 @@ namespace OWSDatabaseMigrations
         // List only scripts that are safe to run on a database that has the rest of the schema.
         private static readonly IReadOnlyDictionary<string, string> BaselineChecks = new Dictionary<string, string>
         {
+            // Guild storage transfers and character restores read these columns, and transfers write the receipts.
+            ["SamsaraUpdates/GuildStorageTransfers_2026-11-28.sql"] =
+                "SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' " +
+                "    AND (table_name, column_name) IN (('guildstorage', 'guildstorageid'), ('guildstorage', 'instanceid'), " +
+                "        ('guildstorage', 'sourcestackquantity'), ('guild', 'storageversion'), " +
+                "        ('characters', 'guildstoragetransferseq'), ('guildstoragetransferreceipts', 'requestdigest'))) = 6",
+
             // With a SaveSeq, every reward claim writes these columns and UpdateCharacterData reads them; without them
             // each one fails.
             ["SamsaraUpdates/AddQuestClaimSaveSeq_2026-12-20.sql"] =
