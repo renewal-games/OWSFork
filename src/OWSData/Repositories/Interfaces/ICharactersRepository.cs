@@ -44,7 +44,7 @@ namespace OWSData.Repositories.Interfaces
         // reached the character row lock late cannot put back older values. Keys a save does not carry are kept.
         // "Older" depends on the save mode the token was claimed with (ICharacterOwnersRepository.ClaimByName
         // sequencedSaves), kept for the token's life: a sequenced token's saves are ordered by SaveOrder.Sequence (an
-        // equal one is a retry), and one without a Sequence is refused with "save_sequence_required" and writes nothing;
+        // equal one is the same save sent again), and one without a Sequence is refused with "save_sequence_required" and writes nothing;
         // any other token's saves are ordered by SaveOrder.ReceivedAt, when CharacterPersistence received the request,
         // and a Sequence is ignored. Null stamps the save at the call. The current owner's saves win over a replaced
         // owner's, whatever the order. A null ownerToken (only possible while the character has no owner) stays
@@ -75,10 +75,17 @@ namespace OWSData.Repositories.Interfaces
         // expectedRevision works as in UpdateCharacterInventory, and requireExpectedRevision refuses a
         // revision-less bag with "revision_required". Either revision refusal skips only the bag: quests
         // and stats still commit (together), and the response reports the refusal with Success = false.
-        // saveSeq works as in UpdateCharacterInventory and also skips only the bag: quests and stats still
-        // commit, and the response reports "superseded" with Success = true.
-        // saveOrder orders the quests and stats as in UpdateCharacterStats; it does not affect the bag (saveSeq
-        // does). A "save_sequence_required" refusal writes none of the three sections.
+        // saveSeq orders the bag as in UpdateCharacterInventory: a superseded bag is skipped and the response
+        // reports "superseded" with Success = true. It orders the quests and stats separately, against
+        // Characters.ProgressSaveSeq / ProgressSaveSeqOwner with the same owner rules: they are skipped together
+        // when the same owner already wrote them with a higher saveSeq (the same saveSeq again is written), and
+        // otherwise written and the saveSeq stored with its owner. A bag-only save never moves that order, so
+        // a combined save it superseded still writes its quests and stats.
+        // saveOrder orders the quests and stats per key as in UpdateCharacterStats, after that check: a save it lets
+        // through still leaves alone a key that a newer save (a standalone one, say) already wrote. A token without
+        // sequencedSaves orders its combined saves and reward claims among themselves by saveSeq, not by receipt, so
+        // both checks agree on which is newer. saveOrder does not affect the bag. A "save_sequence_required" refusal
+        // writes none of the three sections and stores neither order.
         Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null, SaveOrder saveOrder = null);
@@ -86,7 +93,9 @@ namespace OWSData.Repositories.Interfaces
         // nothing. expectedRevision is required and every bag refusal (revision_required, superseded, stale_revision)
         // refuses the whole claim. operationId makes a retry safe: a committed claim replays its stored result.
         // saveOrder orders the quest rows as in UpdateCharacterQuests; "save_sequence_required" refuses the whole claim,
-        // and so does "quest_superseded" when a newer save of the token already wrote one of the claim's quest rows.
+        // and so does "quest_superseded" when a newer save of the token already wrote one of the claim's quest rows. That
+        // refusal is recorded under operationId and replayed to a retry, which would otherwise be received after the save
+        // that refused it and win; the other refusals record nothing.
         Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq, SaveOrder saveOrder = null);

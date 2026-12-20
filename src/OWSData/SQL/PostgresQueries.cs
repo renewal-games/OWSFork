@@ -9,6 +9,7 @@ namespace OWSData.SQL
 
 	    #region To Refactor
 
+	    // Registration retries update configuration while Start and ShutDown own the server's status.
 	    public static readonly string AddOrUpdateWorldServerSQL = @"INSERT INTO WorldServers (CustomerGUID, ServerIP, MaxNumberOfInstances, Port, ServerStatus, InternalServerIP,
                           StartingMapInstancePort, ZoneServerGUID, ServerRegion)
     (SELECT @CustomerGUID::UUID           AS CustomerGUID,
@@ -24,7 +25,6 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
     DO UPDATE SET ServerIP                = @ServerIP,
                   MaxNumberOfInstances    = @MaxNumberOfInstances,
                   Port                    = 8081,
-                  ServerStatus            = 0,
                   InternalServerIP        = @InternalServerIP,
                   StartingMapInstancePort = @StartingMapInstancePort,
                   ZoneServerGUID          = @ZoneServerGUID::UUID,
@@ -200,14 +200,16 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         // one, and when CharacterPersistence received the save), and a save writes a key only if:
         //  - it has no owner token (only possible while the character has no owner at all: last write wins), or
         //  - the row has no version yet, or
-        //  - the row was written by the same token and this save is newer: by SaveSequence when both carry one (an
-        //    equal one is a retry, already written), otherwise by receipt time, or
+        //  - the row was written by the same token and this save is newer: by SaveSequence when both carry one and they
+        //    differ, otherwise by receipt time (an equal one is the same save sent again, which writes its own values
+        //    again, as Characters.ProgressSaveSeq lets it), or
         //  - the row was written by another token that is not the current owner. The current owner's save wins over the
         //    replaced owner's; a replaced owner's late save during the handover cannot undo a key the new owner wrote.
         //    A new token is a new count, so a zone server that restarts (and claims again) starts its sequence afresh.
         // Each save runs this with the character row locked, which claims take too, so the current owner cannot change
         // between this check and the write. The version parameters are all null without an owner token, and
-        // @SaveSequence is null when the caller sent none.
+        // @SaveSequence is null when the caller sent none. For a token claimed without SequencedSaves it is the SaveSeq of
+        // a combined save or reward claim instead, and null for every other save (SaveOrderForTokenUnderLock).
         private static string SaveOrderSet(string row) => $@"
             SaveOwnerToken = CASE WHEN EXCLUDED.SaveOwnerToken IS NULL THEN {row}.SaveOwnerToken ELSE EXCLUDED.SaveOwnerToken END,
             SaveSequence   = CASE WHEN EXCLUDED.SaveOwnerToken IS NULL THEN {row}.SaveSequence ELSE EXCLUDED.SaveSequence END,
@@ -215,7 +217,7 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         WHERE EXCLUDED.SaveOwnerToken IS NULL
            OR {row}.SaveOwnerToken IS NULL
            OR ({row}.SaveOwnerToken = EXCLUDED.SaveOwnerToken
-               AND CASE WHEN {row}.SaveSequence IS NOT NULL AND EXCLUDED.SaveSequence IS NOT NULL
+               AND CASE WHEN {row}.SaveSequence <> EXCLUDED.SaveSequence
                         THEN {row}.SaveSequence < EXCLUDED.SaveSequence
                         ELSE COALESCE({row}.SaveReceivedAt < EXCLUDED.SaveReceivedAt, true) END)
            OR ({row}.SaveOwnerToken <> EXCLUDED.SaveOwnerToken
@@ -625,6 +627,11 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
                         AND Own.MapInstanceID = @CallerZoneInstanceID)
             );";
 
+        public static readonly string GetCharGuidByCharName = @"SELECT C.CharGuid::TEXT AS CharGuid
+                FROM Characters C
+                WHERE C.CharName = @CharName
+                  AND C.CustomerGUID = @CustomerGUID";
+
         // InstanceId goes back to UE in its own 32-digit form (FGuid Digits).
         public static readonly string GetCharInventoryByCharName = @"SELECT CII.ItemIDTag, CII.Quantity, CII.InSlotNumber, CII.CustomData,
                 UPPER(REPLACE(CII.InstanceId::TEXT, '-', '')) AS InstanceId
@@ -638,19 +645,24 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
                 (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
                 VALUES (@CustomerGUID, @CharInventoryID, @ItemIDTag, @Quantity, @InSlotNumber, @CustomData, @InstanceId)";
 
-        // Bag save order (Characters.InventorySaveSeq and InventorySaveSeqOwner, AddInventorySaveSeq_2026-11-14.sql).
-        // Both run with the Characters row locked FOR UPDATE by the same transaction, so the values read are the ones
-        // the write is decided against: saves, claims and restore all take that lock before changing any of them.
-        // Only a save that sends a SaveSeq runs them: a save without one touches neither the columns nor these queries.
-        // CurrentOwner is NULL for a character nobody has claimed.
-        public static readonly string GetInventorySaveOrder = @"SELECT C.InventorySaveSeq AS SaveSeq, C.InventorySaveSeqOwner AS SeqOwner,
-                    CO.OwnerToken AS CurrentOwner
+        // Save order: the bag's (Characters.InventorySaveSeq and InventorySaveSeqOwner, AddInventorySaveSeq_2026-11-14.sql)
+        // and that of UpdateCharacterData's quests and stats (ProgressSaveSeq and ProgressSaveSeqOwner,
+        // AddProgressSaveSeq_2026-12-15.sql). All run with the Characters row locked FOR UPDATE by the same transaction,
+        // so the values read are the ones the write is decided against: saves, claims and restore all take that lock
+        // before changing any of them. Only a save that sends a SaveSeq runs them: a save without one touches neither
+        // the columns nor these queries. CurrentOwner is NULL for a character nobody has claimed.
+        public static readonly string GetSaveOrder = @"SELECT C.InventorySaveSeq, C.InventorySaveSeqOwner,
+                    C.ProgressSaveSeq, C.ProgressSaveSeqOwner, CO.OwnerToken AS CurrentOwner
                 FROM Characters C
                 LEFT JOIN CharacterOwners CO ON CO.CustomerGUID = C.CustomerGUID AND CO.CharacterID = C.CharacterID
                 WHERE C.CustomerGUID = @CustomerGUID AND C.CharacterID = @CharacterID";
 
         public static readonly string SetInventorySaveOrder = @"UPDATE Characters
                 SET InventorySaveSeq = @SaveSeq, InventorySaveSeqOwner = @OwnerToken
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
+
+        public static readonly string SetProgressSaveOrder = @"UPDATE Characters
+                SET ProgressSaveSeq = @SaveSeq, ProgressSaveSeqOwner = @OwnerToken
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
         }
 

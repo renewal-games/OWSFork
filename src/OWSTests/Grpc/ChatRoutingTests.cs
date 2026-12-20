@@ -1,12 +1,23 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using ChatServiceApp.Protos;
+using Google.Protobuf;
 using Grpc.Core;
+using Grpc.Net.Client;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using OWSChat.Service;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
@@ -127,6 +138,42 @@ namespace OWSTests.Grpc
             Assert.Equal(type == ChatType.MessageTypeWhisper ? 0 : 1, c.Written.Count);
         }
 
+        [Fact]
+        public async Task Whisper_DeliversAndEchoesOnlyWithinSendersCustomer()
+        {
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            var recipient = await chat.Connect("B");
+            var otherCustomer = Guid.NewGuid();
+            var otherSender = await chat.Connect("A", otherCustomer);
+            var otherRecipient = await chat.Connect("B", otherCustomer);
+
+            await sender.Send(ChatType.MessageTypeWhisper, "private", "B");
+            await chat.Finish();
+
+            Assert.Equal("private", Assert.Single(sender.Written).Chat.Text);
+            Assert.Equal("private", Assert.Single(recipient.Written).Chat.Text);
+            Assert.Empty(otherSender.Written);
+            Assert.Empty(otherRecipient.Written);
+        }
+
+        [Fact]
+        public async Task Whisper_DeliversAndEchoesWhenSessionAuthIsDisabled()
+        {
+            Environment.SetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable, "false");
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            var recipient = await chat.Connect("B");
+            var bystander = await chat.Connect("C");
+
+            await sender.Send(ChatType.MessageTypeWhisper, "private", "B");
+            await chat.Finish();
+
+            Assert.Equal("private", Assert.Single(sender.Written).Chat.Text);
+            Assert.Equal("private", Assert.Single(recipient.Written).Chat.Text);
+            Assert.Empty(bystander.Written);
+        }
+
         [Theory]
         [InlineData(ChatType.MessageTypeGeneral)]
         [InlineData(ChatType.MessageTypeTrade)]
@@ -151,6 +198,114 @@ namespace OWSTests.Grpc
             Assert.DoesNotContain(a.Written.Concat(b.Written), m => m.Chat.Text.Contains(overLimit));
         }
 
+        [Theory]
+        [InlineData(null, "session_missing_or_expired")]
+        [InlineData("Different character", "character_mismatch")]
+        public async Task SessionInvalidatedWhileIdle_EndsTheCallAndStopsChat(string newCharacterName, string expectedCause)
+        {
+            using var log = new RejectionLog();
+            var users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
+            var sessions = ((SessionRepository)(object)users).Sessions;
+            Guid customer = Guid.NewGuid();
+            Guid sessionA = Guid.NewGuid();
+            Guid sessionB = Guid.NewGuid();
+            Guid userA = Guid.NewGuid();
+            sessions[sessionA] = new GetUserSession { SelectedCharacterName = "A", UserGuid = userA };
+            sessions[sessionB] = new GetUserSession { SelectedCharacterName = "B", UserGuid = Guid.NewGuid() };
+
+            // Kestrel delivers the final gRPC status while the client's request body is still open.
+            using IHost host = await new HostBuilder()
+                .ConfigureWebHost(web => web
+                    .UseKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2))
+                    .ConfigureServices(services =>
+                    {
+                        services.AddRouting();
+                        services.AddGrpc().AddServiceOptions<ChatService>(ChatService.ConfigureGrpc);
+                        services.AddSingleton<ChatService>(new FastRecheckChatService(users));
+                    })
+                    .Configure(app =>
+                    {
+                        app.UseRouting();
+                        app.UseEndpoints(endpoints => endpoints.MapGrpcService<ChatService>());
+                    }))
+                .StartAsync();
+            var addresses = host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>();
+            using var channel = GrpcChannel.ForAddress(addresses.Addresses.Single());
+            TimeSpan timeout = TimeSpan.FromSeconds(5);
+
+            using var b = Connect(sessionB);
+            await b.RequestStream.WriteAsync(new ClientMessage { PlayerName = "B" });
+            await b.RequestStream.WriteAsync(General("ready"));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("ready", b.ResponseStream.Current.Chat.Text);
+
+            using var a = Connect(sessionA);
+            await a.RequestStream.WriteAsync(new ClientMessage { PlayerName = "A" });
+            await a.RequestStream.WriteAsync(General("one"));
+            Assert.True(await a.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("one", b.ResponseStream.Current.Chat.Text);
+
+            if (newCharacterName == null)
+                Assert.True(sessions.TryRemove(sessionA, out _));
+            else
+                sessions[sessionA] = new GetUserSession { SelectedCharacterName = newCharacterName, UserGuid = userA };
+
+            // A leaves its request stream open and sends no frame to trigger revalidation.
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() => a.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            log.AssertSingle("chat", "invalid_session", "/Chat.ChatApp/Chat", expectedCause);
+            var sendError = await Record.ExceptionAsync(() => a.RequestStream.WriteAsync(General("two")).WaitAsync(timeout));
+            Assert.True(sendError is InvalidOperationException or RpcException, $"Unexpected write result: {sendError}");
+
+            // B can still use chat, and its next message confirms that A's second message never arrived.
+            await b.RequestStream.WriteAsync(General("still connected"));
+            Assert.True(await b.ResponseStream.MoveNext().WaitAsync(timeout));
+            Assert.Equal("still connected", b.ResponseStream.Current.Chat.Text);
+
+            AsyncDuplexStreamingCall<ClientMessage, ServerMessage> Connect(Guid session) =>
+                channel.CreateCallInvoker().AsyncDuplexStreamingCall(new Method<ClientMessage, ServerMessage>(
+                    MethodType.DuplexStreaming, "Chat.ChatApp", "Chat",
+                    Marshallers.Create(m => m.ToByteArray(), ClientMessage.Parser.ParseFrom),
+                    Marshallers.Create(m => m.ToByteArray(), ServerMessage.Parser.ParseFrom)),
+                    null, new CallOptions(new Metadata
+                    {
+                        { GrpcSessionAuth.CustomerGuidHeader, customer.ToString() },
+                        { GrpcSessionAuth.UserSessionGuidHeader, session.ToString() }
+                    }));
+
+            static ClientMessage General(string text) => new()
+            {
+                MesssageType = ChatType.MessageTypeGeneral,
+                Chat = new ClientMessageChat { Text = text }
+            };
+        }
+
+        private sealed class FastRecheckChatService : ChatService
+        {
+            public FastRecheckChatService(IUsersRepository users) : base(users, null, new ChatLogWriter(null), null) { }
+            protected override TimeSpan SessionRecheckInterval => TimeSpan.FromMilliseconds(25);
+        }
+
+        [Theory]
+        [InlineData(260)] // Unreal narrows message_type to uint8: 260 would show as 4, Whisper
+        [InlineData(-1)]
+        [InlineData(5)]
+        public async Task UndeclaredChatType_IsDroppedWithANoticeToTheSender(int rawType)
+        {
+            await using var chat = new ChatHarness();
+            var a = await chat.Connect("A");
+            var b = await chat.Connect("B");
+            await a.Send((ChatType)rawType, "spoofed channel", "B");
+            await chat.Finish();
+
+            Assert.Empty(b.Written);
+            var notice = Assert.Single(a.Written);
+            Assert.Equal("[Server]", notice.PlayerName);
+            Assert.Equal(ChatType.MessageTypeGeneral, notice.MessageType);
+            Assert.Contains("Unknown chat channel", notice.Chat.Text);
+        }
+
         private sealed class ChatHarness : IAsyncDisposable
         {
             public Guid Customer { get; } = Guid.NewGuid();
@@ -164,7 +319,10 @@ namespace OWSTests.Grpc
                 ((SessionRepository)(object)_users).Sessions[session] = new GetUserSession { SelectedCharacterName = name, UserGuid = Guid.NewGuid() };
                 var connection = new Connection();
                 _connections.Add(connection);
-                Task identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
+                Task identified = connection.Queue(new ClientMessage
+                {
+                    PlayerName = GrpcSessionAuth.IsRequired ? "Spoofed" : name
+                });
                 connection.Running = new ChatService(_users, null, new ChatLogWriter(null), Membership)
                     .Chat(connection, connection, new CallContext(customer ?? Customer, session));
                 await identified.WaitAsync(TimeSpan.FromSeconds(5));
@@ -197,9 +355,9 @@ namespace OWSTests.Grpc
 
         public class SessionRepository : DispatchProxy
         {
-            public Dictionary<Guid, GetUserSession> Sessions { get; } = new();
+            public ConcurrentDictionary<Guid, GetUserSession> Sessions { get; } = new();
             protected override object Invoke(MethodInfo method, object[] args) => method.Name == nameof(IUsersRepository.GetUserSession)
-                ? Task.FromResult(Sessions[(Guid)args[1]]) : throw new NotSupportedException(method.Name);
+                ? Task.FromResult(Sessions.GetValueOrDefault((Guid)args[1])) : throw new NotSupportedException(method.Name);
         }
 
         // Acknowledge each frame on the next MoveNext, after Chat has processed it. Completing all

@@ -79,10 +79,10 @@ namespace OWSParty.Service
 
             if (GrpcSessionAuth.IsRequired || mutationId.HasValue || registration.HasValue)
             {
-                userName = await GetAuthorizedCharacter(context, parsedCustomerGuid, userName);
+                (userName, GrpcSessionAuth.RejectCause? cause) = await GetAuthorizedCharacter(context, parsedCustomerGuid, userName);
                 if (userName == null)
                 {
-                    GrpcSessionAuth.LogRejected(context, "party");
+                    GrpcSessionAuth.LogRejected(context, "party", cause);
                     throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party registration."));
                 }
             }
@@ -101,6 +101,7 @@ namespace OWSParty.Service
             var clientInfo = new ClientInfo
             {
                 RegistrationOrder = registrationOrder,
+                Registration = registration,
                 Id = id,
                 UserName = userName,
                 ServerStreamWriter = responseStream,
@@ -131,6 +132,7 @@ namespace OWSParty.Service
                 }
                 while (!clientInfo.TryFinishSnapshot());
 
+                clientInfo.SetRoster(party);
                 if (usesSnapshots)
                 {
                     party ??= new PartyToSend { CustomerGuid = parsedCustomerGuid.ToString() };
@@ -169,29 +171,32 @@ namespace OWSParty.Service
             }
         }
 
-        private async Task<string> GetAuthorizedCharacter(ServerCallContext context, Guid requestCustomerGuid, string userName)
+        // Returns the session's character name, or null and the check that refused it.
+        private async Task<(string Name, GrpcSessionAuth.RejectCause? Cause)> GetAuthorizedCharacter(ServerCallContext context, Guid requestCustomerGuid, string userName)
         {
             if (!GrpcSessionAuth.TryReadCredentials(context, out Guid metaCustomerGuid, out Guid userSessionGuid))
             {
-                return null;
+                return (null, GrpcSessionAuth.RejectCause.NoCredentials);
             }
 
             // The credential's customer must match the one the registration claims.
             if (metaCustomerGuid != requestCustomerGuid)
             {
-                return null;
+                return (null, GrpcSessionAuth.RejectCause.CustomerMismatch);
             }
 
             var session = await _usersRepository.GetUserSession(metaCustomerGuid, userSessionGuid);
             if (session == null || !session.UserGuid.HasValue)
             {
-                return null;
+                return (null, GrpcSessionAuth.RejectCause.SessionMissingOrExpired);
             }
 
             // Bind the stream identity to the session: the registering character must be the
             // session's selected character, so a valid session can't register as someone else.
             string selectedName = session.SelectedCharacterName?.Trim();
-            return string.Equals(selectedName, userName, StringComparison.OrdinalIgnoreCase) ? selectedName : null;
+            return string.Equals(selectedName, userName, StringComparison.OrdinalIgnoreCase)
+                ? (selectedName, null)
+                : (null, GrpcSessionAuth.RejectCause.CharacterMismatch);
         }
 
         private static Guid? ReadGuidHeader(ServerCallContext context, string header)
@@ -218,7 +223,9 @@ namespace OWSParty.Service
             Guid? mutationId = ReadGuidHeader(context, MutationIdHeader);
             Guid? actorRegistration = ReadGuidHeader(context, RegistrationHeader);
             Guid? inviteeRegistration = ReadGuidHeader(context, InviteeRegistrationHeader);
-            if ((!mutationId.HasValue && actorRegistration.HasValue) || (!actorRegistration.HasValue && inviteeRegistration.HasValue))
+            bool isMemberStatus = request.PartyAction == PartyAction.MessageTypeMemberStatus;
+            if ((!mutationId.HasValue && actorRegistration.HasValue && !isMemberStatus)
+                || (!actorRegistration.HasValue && inviteeRegistration.HasValue))
             {
                 ThrowInvalidArgument("Party registration requires a mutation ID and an acting participant.");
             }
@@ -247,12 +254,12 @@ namespace OWSParty.Service
                 Guid.TryParse(request.CustomerGuid, out Guid requestCustomerGuid);
                 PartyMemberInfo actor = GetActingCharacter(request);
                 string actorName = actor?.CharName?.Trim();
-                string authorizedName = string.IsNullOrWhiteSpace(actorName)
-                    ? null
+                (string authorizedName, GrpcSessionAuth.RejectCause? cause) = string.IsNullOrWhiteSpace(actorName)
+                    ? (null, GrpcSessionAuth.RejectCause.NoActor)
                     : await GetAuthorizedCharacter(context, requestCustomerGuid, actorName);
                 if (authorizedName == null)
                 {
-                    GrpcSessionAuth.LogRejected(context, "party");
+                    GrpcSessionAuth.LogRejected(context, "party", cause);
                     throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for party action."));
                 }
 
@@ -295,6 +302,10 @@ namespace OWSParty.Service
 
                 case PartyAction.MessageTypeUpdateInfo:
                     await ExecutePartyAction(request.PartyAction, () => HandleUpdateInfo(request));
+                    break;
+
+                case PartyAction.MessageTypeMemberStatus:
+                    await ExecutePartyAction(request.PartyAction, () => HandleMemberStatus(request, actorRegistration));
                     break;
 
                 case PartyAction.MessageTypeRaid:
@@ -385,6 +396,10 @@ namespace OWSParty.Service
                 _ => request.PartyMembers
             };
 
+            // Removed members go first and the authoritative roster last: the database resolves a kick target
+            // by GUID or name, so a request's target name can still be a survivor, and a stream without
+            // snapshot support forwards both messages as sent. A failed write is logged in
+            // BroadcastPartyUpdate rather than thrown, so the survivor broadcast always runs.
             await BroadcastToMembers(removedPartyMembers, removedParty);
 
             if (request.PartyAction == PartyAction.MessageTypeDismiss)
@@ -429,6 +444,68 @@ namespace OWSParty.Service
             await BroadcastToMembers(partyLeaderChanged.PartyMembers, partyLeaderChanged);
         }
 
+        // Relayed from the sender's last delivered roster, with no database read: a sender whose stream does not
+        // hold this party is dropped, and a member without a stream simply misses the update. A report from a
+        // registration the sender has replaced (the zone it left) is dropped, so it cannot follow the new zone's.
+        private async Task HandleMemberStatus(PartyToSend request, Guid? senderRegistration)
+        {
+            ValidateMemberStatus(request);
+            if (!senderRegistration.HasValue)
+            {
+                ThrowInvalidArgument($"Member status requires the sender's {RegistrationHeader}.");
+            }
+            PartyMemberInfo sender = request.PartyMembers[0];
+            Guid partyGuid = Guid.Parse(request.PartyInfo.PartyGuid);
+
+            if (!_partyClients.TryGetValue(sender.CharName, out ClientInfo senderClient) || senderClient == null
+                || senderClient.Registration != senderRegistration)
+            {
+                return;
+            }
+
+            PartyToSend roster = senderClient.Roster;
+            if (roster?.PartyInfo == null || !Guid.TryParse(roster.PartyInfo.PartyGuid, out Guid rosterGuid) || rosterGuid != partyGuid
+                || !roster.PartyMembers.Any(member => string.Equals(member.CharName, sender.CharName, StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+
+            PartyToSend relay = new PartyToSend
+            {
+                CustomerGuid = request.CustomerGuid,
+                PartyAction = PartyAction.MessageTypeMemberStatus,
+                PartyInfo = new PartyInfo { PartyGuid = roster.PartyInfo.PartyGuid }
+            };
+            relay.PartyMembers.Add(new PartyMemberInfo { CharName = senderClient.UserName, Status = sender.Status });
+
+            List<Task> writes = new List<Task>();
+            foreach (PartyMemberInfo member in roster.PartyMembers)
+            {
+                if (string.Equals(member.CharName, sender.CharName, StringComparison.OrdinalIgnoreCase)
+                    || string.IsNullOrWhiteSpace(member.CharName)
+                    || !_partyClients.TryGetValue(member.CharName, out ClientInfo client) || client == null)
+                {
+                    continue;
+                }
+
+                writes.Add(WriteMemberStatus(client, relay));
+            }
+
+            await Task.WhenAll(writes);
+        }
+
+        private async Task WriteMemberStatus(ClientInfo client, PartyToSend relay)
+        {
+            try
+            {
+                await client.WriteAsync(relay);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Party member status not delivered to {CharName}.", client.UserName);
+            }
+        }
+
         private async Task ExecutePartyAction(PartyAction partyAction, Func<Task> action)
         {
             try
@@ -460,7 +537,10 @@ namespace OWSParty.Service
 
         // A member with no registered RegisterParty stream is skipped, and the caller still sees the
         // action succeed — the roster simply never reaches them. Log it: silence here is the reason a
-        // working party action looks like nothing happened.
+        // working party action looks like nothing happened. A write that fails (a stream closing
+        // mid-write, or the roster re-read throwing) is logged the same way and does not fail the
+        // broadcast: the party change is already committed, and one dead stream must not stop the
+        // caller's other broadcasts or turn the action into an error.
         public static async Task BroadcastPartyUpdate(IEnumerable<PartyMemberInfo> partyMembers, PartyToSend message, ILogger logger = null)
         {
             List<Task> partyTasks = new List<Task>();
@@ -479,7 +559,7 @@ namespace OWSParty.Service
                     continue;
                 }
 
-                partyTasks.Add(client.WriteAsync(message, rosterUpdate: true));
+                partyTasks.Add(WritePartyUpdate(client, partyMember.CharName, message, logger));
             }
 
             if (unreachableMembers.Count > 0)
@@ -493,6 +573,19 @@ namespace OWSParty.Service
             }
 
             await Task.WhenAll(partyTasks);
+        }
+
+        private static async Task WritePartyUpdate(ClientInfo client, string charName, PartyToSend message, ILogger logger)
+        {
+            try
+            {
+                await client.WriteAsync(message, rosterUpdate: true);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex, "Party {PartyAction} update not delivered to {CharName}: the party stream write failed.",
+                    message.PartyAction, charName);
+            }
         }
 
         private static Guid ValidateCustomerGuid(PartyToSend request)
@@ -665,13 +758,27 @@ namespace OWSParty.Service
             }
         }
 
-        // The character performing the action: the requester for Ask, the leaving member for Leave,
-        // and the leader for every leader action (matching who the handlers and repository act as).
+        private static void ValidateMemberStatus(PartyToSend request)
+        {
+            ValidateCustomerGuid(request);
+            ValidatePartyGuid(request);
+
+            if (request.PartyMembers.Count != 1 || request.PartyMembers[0].Status == null)
+            {
+                ThrowInvalidArgument("Member status requires exactly the sending member and its status.");
+            }
+
+            RequireMemberName(request.PartyMembers[0], "member");
+        }
+
+        // The character performing the action: the requester for Ask, the leaving member for Leave, the
+        // reporting member for a status, and the leader for every leader action (matching who the handlers
+        // and repository act as).
         private static PartyMemberInfo GetActingCharacter(PartyToSend request)
         {
             return request.PartyAction switch
             {
-                PartyAction.MessageTypeAsk or PartyAction.MessageTypeLeave => request.PartyMembers.FirstOrDefault(),
+                PartyAction.MessageTypeAsk or PartyAction.MessageTypeLeave or PartyAction.MessageTypeMemberStatus => request.PartyMembers.FirstOrDefault(),
                 _ => GetLeader(request)
             };
         }
@@ -753,11 +860,16 @@ namespace OWSParty.Service
     public class ClientInfo
     {
         public long RegistrationOrder { get; init; }
+        public Guid? Registration { get; init; }
         public string Id { get; set; }
         public string UserName { get; set; }
         public IServerStreamWriter<PartyToSend> ServerStreamWriter { get; set; }
         public Func<Task<PartyToSend>> ReadCurrentRoster { get; init; }
 
+        // The roster this stream last received; member status relays go to these members only.
+        public PartyToSend Roster => _roster;
+
+        private volatile PartyToSend _roster;
         private readonly SemaphoreSlim _writer = new SemaphoreSlim(0, 1);
         private readonly object _snapshotLock = new object();
         private bool _snapshotDirty;
@@ -776,6 +888,11 @@ namespace OWSParty.Service
                 _snapshotFinished = true;
                 return true;
             }
+        }
+
+        public void SetRoster(PartyToSend roster)
+        {
+            _roster = roster?.PartyInfo != null && roster.PartyMembers.Count > 0 ? roster : null;
         }
 
         public void ReleaseSnapshotWriter()
@@ -823,6 +940,10 @@ namespace OWSParty.Service
                 }
 
                 await ServerStreamWriter.WriteAsync(message);
+                if (rosterUpdate && ReadCurrentRoster != null)
+                {
+                    SetRoster(message.PartyAction == PartyAction.MessageTypeLeave ? null : message);
+                }
             }
             finally
             {

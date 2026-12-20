@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 
 namespace OWSData.Repositories.Implementations.InMemory
 {
@@ -12,15 +13,12 @@ namespace OWSData.Repositories.Implementations.InMemory
 
         public void SetWorldServerID(int worldServerID)
         {
-            if (worldServerID > 0)
-            {
-                this.worldServerID = worldServerID;
-            }
+            Volatile.Write(ref this.worldServerID, worldServerID);
         }
 
         public int GetWorldServerID()
         {
-            return worldServerID;
+            return Volatile.Read(ref worldServerID);
         }
 
         public void SetLauncherGuid(Guid launcherGuid)

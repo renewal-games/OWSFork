@@ -15,7 +15,9 @@
 -- (ClaimCharacter with SequencedSaves) and kept for the token's life, through a handover too: SequencedSaves for the
 -- current OwnerToken, PreviousOwnerSequencedSaves for PreviousOwnerToken. A sequenced token's saves without a
 -- SaveSequence are refused; a token claimed without it (every token claimed before this script) has its saves ordered
--- by receipt, and any SaveSequence it sends is not used.
+-- by receipt, and any SaveSequence it sends is not used. Its combined saves and reward claims store their SaveSeq in the
+-- SaveSequence column instead, and two of those are ordered by it, as Characters.ProgressSaveSeq orders combined saves
+-- (AddProgressSaveSeq_2026-12-15.sql).
 --
 -- Idempotent: safe to run more than once.
 ALTER TABLE CharStats ADD COLUMN IF NOT EXISTS SaveOwnerToken UUID NULL;

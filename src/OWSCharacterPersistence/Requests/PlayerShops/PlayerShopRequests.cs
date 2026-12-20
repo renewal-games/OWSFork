@@ -202,6 +202,21 @@ namespace OWSCharacterPersistence.Requests.PlayerShops
         public async Task<VendorTradeResult> Handle() => await repo.VendorTrade(customerGUID, Input);
     }
 
+    // Two owned characters, so PlayerShopsController checks each side's OwnerToken itself.
+    public class PlayerTradeRequest
+    {
+        public PlayerTradeInput Input { get; set; }
+
+        private Guid customerGUID;
+        private IPlayerShopsRepository repo;
+        public void SetData(IPlayerShopsRepository repo, IHeaderCustomerGUID customerGuid)
+        {
+            this.repo = repo;
+            customerGUID = customerGuid.CustomerGUID;
+        }
+        public async Task<PlayerTradeResult> Handle() => await repo.PlayerTrade(customerGUID, Input);
+    }
+
     public class GetOperationResultRequest
     {
         public Guid OperationId { get; set; }

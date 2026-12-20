@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,6 +13,7 @@ using OWSShared.Grpc;
 using OWSTests.Grpc;
 using OWSShared.Implementations;
 using PartyServiceApp.Protos;
+using Serilog.Events;
 using Xunit;
 
 namespace OWSTests.Party
@@ -159,6 +161,122 @@ namespace OWSTests.Party
             Assert.Equal(new[] { "LeaveParty" }, repositoryCalls);
         }
 
+        // Every refusal still logs Service and Reason for the alert, plus the method and the check that refused it.
+        public static TheoryData<string, string, string> SendPartyMsgRejections => new TheoryData<string, string, string>
+        {
+            { "no_credentials", "no_credentials", "no_credentials" },
+            { "customer_mismatch", "invalid_session", "customer_mismatch" },
+            { "session_missing_or_expired", "invalid_session", "session_missing_or_expired" },
+            { "character_mismatch", "invalid_session", "character_mismatch" },
+            { "no_actor", "invalid_session", "no_actor" },
+        };
+
+        [Theory]
+        [MemberData(nameof(SendPartyMsgRejections))]
+        public async Task SessionAuthOn_SendPartyMsgRejection_LogsMethodAndCause(string scenario, string expectedReason, string expectedCause)
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            (PartyService service, List<string> repositoryCalls) = CreateService();
+            PartyToSend request = LeaderRequest(PartyAction.MessageTypeKick);
+            TestServerCallContext context = scenario switch
+            {
+                "no_credentials" => new TestServerCallContext(),
+                "customer_mismatch" => SessionContext(LeaderSession, Guid.NewGuid()),
+                "session_missing_or_expired" => SessionContext(Guid.NewGuid()),
+                "character_mismatch" => SessionContext(OtherSession),
+                _ => SessionContext(LeaderSession)
+            };
+            if (scenario == "no_actor")
+            {
+                // A leader action whose body marks no one party_leader has no acting character.
+                request.PartyMembers[0].PartyLeader = false;
+            }
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() => service.SendPartyMsg(request, context));
+
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            Assert.Empty(repositoryCalls);
+            log.AssertSingle("party", expectedReason, "/party.PartyApp/SendPartyMsg", expectedCause);
+        }
+
+        [Theory]
+        [InlineData("customer_mismatch")]
+        [InlineData("session_missing_or_expired")]
+        [InlineData("character_mismatch")]
+        public async Task SessionAuthOn_RegisterPartyRejection_LogsMethodAndCause(string expectedCause)
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            (PartyService service, _) = CreateService();
+            PartyRegister request = new PartyRegister { CustomerGuid = CustomerGuid.ToString(), UserId = "1", UserName = LeaderName };
+            TestServerCallContext context = expectedCause switch
+            {
+                "customer_mismatch" => SessionContext(LeaderSession, Guid.NewGuid()),
+                "session_missing_or_expired" => SessionContext(Guid.NewGuid()),
+                _ => SessionContext(OtherSession)
+            };
+            context.MethodName = "/party.PartyApp/RegisterParty";
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(
+                () => service.RegisterParty(request, null, context));
+
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            Assert.False(PartyService._partyClients.ContainsKey(LeaderName));
+            log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", expectedCause);
+        }
+
+        [Fact]
+        public async Task SessionAuthOn_AuthorizedAction_LogsNoRejection()
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            (PartyService service, _) = CreateService();
+
+            await service.SendPartyMsg(LeaderRequest(PartyAction.MessageTypeKick), SessionContext(LeaderSession));
+
+            Assert.Empty(log.Rejections);
+        }
+
+        // A zone retrying with one dead session must read as one actor, and two dead sessions as two, so the
+        // alert can count distinct sessions instead of raw refusals.
+        [Fact]
+        public async Task SessionAuthOn_Rejections_CarryAStableSessionTagPerSession()
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            (PartyService service, _) = CreateService();
+            Guid deadSession = Guid.NewGuid();
+            Guid otherDeadSession = Guid.NewGuid();
+            PartyRegister register = new PartyRegister { CustomerGuid = CustomerGuid.ToString(), UserId = "1", UserName = LeaderName };
+
+            foreach (Guid session in new[] { deadSession, deadSession, otherDeadSession })
+            {
+                TestServerCallContext context = SessionContext(session);
+                context.MethodName = "/party.PartyApp/RegisterParty";
+                await Assert.ThrowsAsync<RpcException>(() => service.RegisterParty(register, null, context));
+            }
+            await Assert.ThrowsAsync<RpcException>(() => service.SendPartyMsg(LeaderRequest(PartyAction.MessageTypeKick), SessionContext(deadSession)));
+            await Assert.ThrowsAsync<RpcException>(() => service.SendPartyMsg(LeaderRequest(PartyAction.MessageTypeKick), new TestServerCallContext()));
+
+            List<string> tags = log.Rejections.Select(e => (string)RejectionLog.Property(e, "Session")).ToList();
+            Assert.Equal(5, tags.Count);
+            Assert.Matches("^[0-9a-f]{8}$", tags[0]);
+            Assert.Equal(tags[0], tags[1]);
+            Assert.NotEqual(tags[0], tags[2]);
+            Assert.Equal(tags[0], tags[3]);
+            Assert.Equal(GrpcSessionAuth.NoSessionTag, tags[4]);
+            Assert.Equal(GrpcSessionAuth.SessionTag(SessionContext(deadSession)), tags[0]);
+
+            // The tag stands in for the session GUID, a bearer credential, which must not reach the log.
+            foreach (LogEvent rejection in log.Rejections)
+            {
+                string rendered = rejection.RenderMessage() + string.Join(" ", rejection.Properties.Values);
+                Assert.DoesNotContain(deadSession.ToString("N")[..8], rendered, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain(otherDeadSession.ToString("N")[..8], rendered, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
         private static PartyToSend LeaderRequest(PartyAction action)
         {
             PartyToSend request = new PartyToSend
@@ -253,8 +371,9 @@ namespace OWSTests.Party
     public class TestServerCallContext : ServerCallContext
     {
         public Metadata Headers { get; } = new Metadata();
+        public string MethodName { get; set; } = "/party.PartyApp/SendPartyMsg";
 
-        protected override string MethodCore => "/party.PartyApp/SendPartyMsg";
+        protected override string MethodCore => MethodName;
         protected override string HostCore => "localhost";
         protected override string PeerCore => "ipv4:127.0.0.1:0";
         protected override DateTime DeadlineCore => DateTime.MaxValue;

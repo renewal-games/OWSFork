@@ -27,6 +27,8 @@ namespace OWSData.Health
             ("worldservers", "lastheartbeat"),      // AddWorldServerHeartbeat_2026-11-09.sql, read by every zone spin-up
             ("characters", "inventorysaveseq"),     // AddInventorySaveSeq_2026-11-14.sql, read by every bag save that sends a SaveSeq
             ("characters", "inventorysaveseqowner"),
+            ("characters", "progresssaveseq"),      // AddProgressSaveSeq_2026-12-15.sql, read by every UpdateCharacterData that sends a SaveSeq
+            ("characters", "progresssaveseqowner"),
             ("partymutationreceipt", (string)null),
             ("partymutationregistration", (string)null),
             ("partyformcreateintent", (string)null),

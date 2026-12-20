@@ -969,12 +969,14 @@ namespace OWSData.Repositories.Implementations.Postgres
         // The order a save is written with, decided by the save mode its owner token was claimed with
         // (ClaimCharacter SequencedSaves, kept for the token's life), or null when the save is refused:
         //  - sequenced token: ordered by its SaveSequence; a save without one cannot be placed among the numbered ones;
-        //  - any other token: ordered by receipt, and a SaveSequence it sends is dropped, so one token's saves are never
-        //    ordered partly by number and partly by receipt.
+        //  - any other token: ordered by receipt, and a SaveSequence it sends is dropped. Its combined saves and reward
+        //    claims also carry the bag's SaveSeq, one counter on the zone server, so two of them are ordered by that
+        //    (stored in the SaveSequence column, which such a token has no other use for): receipt could call the save
+        //    that ProgressSaveSeq lets through the older one, and its quests and stats would be dropped for good.
         // The mode is fixed by the claim, never by an earlier save, so a writer that starts sending numbers cannot get
         // another writer's save already on its way refused. Run under the character row lock, which claims take too.
         private static async Task<SaveOrder> SaveOrderForTokenUnderLock(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
-            Guid? ownerToken, SaveOrder saveOrder)
+            Guid? ownerToken, SaveOrder saveOrder, long? saveSeq = null)
         {
             if (!ownerToken.HasValue)
             {
@@ -989,7 +991,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 return saveOrder.Sequence.HasValue ? saveOrder : null;
             }
 
-            return saveOrder.Sequence.HasValue ? new SaveOrder(null, saveOrder.ReceivedAt) : saveOrder;
+            return new SaveOrder(saveSeq, saveOrder.ReceivedAt);
         }
 
         private const string LockCharacterIdByNameSql = @"SELECT CharacterID FROM Characters
@@ -1125,7 +1127,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 parameters.Add("@CustomerGUID", customerGUID);
                 parameters.Add("@CharName", characterName);
 
-                outputCharacter.CharGuid = await Connection.QuerySingleOrDefaultAsync<string>(GenericQueries.GetCharGuidByCharName,
+                outputCharacter.CharGuid = await Connection.QuerySingleOrDefaultAsync<string>(PostgresQueries.GetCharGuidByCharName,
                     parameters,
                     commandType: CommandType.Text);
 
@@ -1350,50 +1352,87 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         private sealed class SaveOrderRow
         {
-            public long SaveSeq { get; set; }
-            public Guid? SeqOwner { get; set; }
+            public long InventorySaveSeq { get; set; }
+            public Guid? InventorySaveSeqOwner { get; set; }
+            public long ProgressSaveSeq { get; set; }
+            public Guid? ProgressSaveSeqOwner { get; set; }
             public Guid? CurrentOwner { get; set; }
         }
 
-        // Null when the save may write the bag, otherwise the stored Characters.InventorySaveSeq that outranks it.
-        // Call after the stale-owner check, with the Characters row locked, so no save or claim can change the stored
-        // order before this one commits. A save without a SaveSeq does not read it at all and stays last-write-wins.
-        //
-        // A SaveSeq orders the saves of one owner token only. Two owners are never compared by SaveSeq: each zone
-        // server numbers its saves from its own counter and clock, so a new owner whose numbers start below the last
-        // owner's would otherwise have every save thrown away as "superseded" until it caught up. Owners are ordered
-        // by their claim instead:
-        // - same owner as the stored SaveSeq: superseded when this SaveSeq is not above it (equal = the same save
-        //   sent again);
-        // - the stored SaveSeq is the current owner's and this save is not: it is the replaced owner of a running
-        //   handover (the stale-owner check let nobody else through), and the owner that replaced it has already
-        //   saved a bag, so this one is older whatever its SaveSeq;
-        // - anything else is this owner's first numbered save over another owner's: it is written and starts the order.
-        private static async Task<long?> SupersedingSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
-            Guid? ownerToken, long? saveSeq)
+        // The stored save order, or null for a save without a SaveSeq, which does not read it at all and stays
+        // last-write-wins. Call after the stale-owner check, with the Characters row locked, so no save or claim can
+        // change the stored order before this one commits.
+        private static async Task<SaveOrderRow> ReadSaveOrder(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            long? saveSeq)
         {
             if (!saveSeq.HasValue)
             {
                 return null;
             }
 
-            SaveOrderRow stored = await conn.QuerySingleAsync<SaveOrderRow>(PostgresQueries.GetInventorySaveOrder,
+            return await conn.QuerySingleAsync<SaveOrderRow>(PostgresQueries.GetSaveOrder,
                 new { CustomerGUID = customerGUID, CharacterID = characterID },
                 transaction: tx, commandType: CommandType.Text);
+        }
 
-            if (stored.SeqOwner == ownerToken)
+        // Null when the save may write the part of the character one stored (SaveSeq, owner) pair orders, otherwise
+        // the stored SaveSeq that outranks it. Characters.InventorySaveSeq orders bags; ProgressSaveSeq orders the
+        // quests and stats of UpdateCharacterData. Null too when order is null (the save sent no SaveSeq).
+        //
+        // A SaveSeq orders the saves of one owner token only. Two owners are never compared by SaveSeq: each zone
+        // server numbers its saves from its own counter and clock, so a new owner whose numbers start below the last
+        // owner's would otherwise have every save thrown away as "superseded" until it caught up. Owners are ordered
+        // by their claim instead:
+        // - same owner as the stored SaveSeq: superseded when this SaveSeq is below it, and also when equal if
+        //   resendSupersedes (for the bag, equal = the same save sent again);
+        // - the stored SaveSeq is the current owner's and this save is not: it is the replaced owner of a running
+        //   handover (the stale-owner check let nobody else through), and the owner that replaced it has already
+        //   saved this part, so this one is older whatever its SaveSeq;
+        // - anything else is this owner's first numbered save over another owner's: it is written and starts the order.
+        private static long? Superseding(SaveOrderRow order, Guid? ownerToken, long? saveSeq, long storedSeq, Guid? storedOwner,
+            bool resendSupersedes)
+        {
+            if (order == null || !saveSeq.HasValue)
             {
-                return saveSeq.Value <= stored.SaveSeq ? stored.SaveSeq : null;
+                return null;
             }
 
-            bool replacedOwnerAfterCurrentOwnerSaved = stored.SeqOwner.HasValue && stored.SeqOwner == stored.CurrentOwner;
-            return replacedOwnerAfterCurrentOwnerSaved ? stored.SaveSeq : null;
+            if (storedOwner == ownerToken)
+            {
+                bool older = resendSupersedes ? saveSeq.Value <= storedSeq : saveSeq.Value < storedSeq;
+                return older ? storedSeq : null;
+            }
+
+            bool replacedOwnerAfterCurrentOwnerSaved = storedOwner.HasValue && storedOwner == order.CurrentOwner;
+            return replacedOwnerAfterCurrentOwnerSaved ? storedSeq : null;
         }
+
+        private static long? SupersedingBag(SaveOrderRow order, Guid? ownerToken, long? saveSeq) =>
+            Superseding(order, ownerToken, saveSeq, order?.InventorySaveSeq ?? 0, order?.InventorySaveSeqOwner, resendSupersedes: true);
+
+        // Quests and stats are upserts, so the same SaveSeq sent again (a resend after a refused bag) writes the same
+        // values and is let through.
+        private static long? SupersedingProgress(SaveOrderRow order, Guid? ownerToken, long? saveSeq) =>
+            Superseding(order, ownerToken, saveSeq, order?.ProgressSaveSeq ?? 0, order?.ProgressSaveSeqOwner, resendSupersedes: false);
+
+        // Null when the save may write the bag, otherwise the stored Characters.InventorySaveSeq that outranks it.
+        private static async Task<long?> SupersedingSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq) =>
+            SupersedingBag(await ReadSaveOrder(conn, tx, customerGUID, characterID, saveSeq), ownerToken, saveSeq);
 
         // Records the SaveSeq of a bag that was just written and the owner that sent it, in the same transaction: a
         // save that rolls back or whose bag is refused leaves the stored order alone, so the caller can send that
         // SaveSeq again.
-        private static async Task StoreSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+        private static Task StoreSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq) =>
+            StoreSaveOrder(PostgresQueries.SetInventorySaveOrder, conn, tx, customerGUID, characterID, ownerToken, saveSeq);
+
+        // As StoreSaveSeq, for quests and stats UpdateCharacterData just wrote.
+        private static Task StoreProgressSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq) =>
+            StoreSaveOrder(PostgresQueries.SetProgressSaveOrder, conn, tx, customerGUID, characterID, ownerToken, saveSeq);
+
+        private static async Task StoreSaveOrder(string sql, DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
             Guid? ownerToken, long? saveSeq)
         {
             if (!saveSeq.HasValue)
@@ -1401,7 +1440,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 return;
             }
 
-            await conn.ExecuteAsync(PostgresQueries.SetInventorySaveOrder,
+            await conn.ExecuteAsync(sql,
                 new { CustomerGUID = customerGUID, CharacterID = characterID, OwnerToken = ownerToken, SaveSeq = saveSeq.Value },
                 transaction: tx, commandType: CommandType.Text);
         }
@@ -1456,9 +1495,10 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             // One transaction for all three sections. These used to be three separate saves (quests
             // auto-committing one row at a time), so a failure part-way left a mix of old and new state.
-            // The one deliberate exception is the economy revision guard: a stale or revision-less bag
-            // is skipped while quests and stats still commit, as when the bag was its own save, so a
-            // shop transaction racing the autosave does not also cost the player their progress.
+            // The deliberate exceptions: a stale or revision-less bag is skipped while quests and stats
+            // still commit, as when the bag was its own save, so a shop transaction racing the autosave
+            // does not also cost the player their progress; and with a SaveSeq the bag and the quests and
+            // stats are each skipped when a newer save already wrote them (see below).
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
             using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -1506,18 +1546,25 @@ namespace OWSData.Repositories.Implementations.Postgres
                 // As in the standalone saves: a token claimed with SequencedSaves must send a SaveSequence, or nothing is
                 // written. That token's zone server said every writer sends one, so this is a caller bug, not a save that
                 // was on its way when ordering started.
-                SaveOrder writeOrder = await SaveOrderForTokenUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken, saveOrder);
+                SaveOrder writeOrder = await SaveOrderForTokenUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken, saveOrder, saveSeq);
                 if (writeOrder == null)
                 {
                     await tx.RollbackAsync();
                     return CharacterDataFail("save_sequence_required");
                 }
 
-                // A superseded bag (see UpdateCharacterInventory) is skipped like a refused one, and for the
-                // same reason quests and stats still commit: InventorySaveSeq orders bags only, and the save
-                // that moved it past this one may have been a bag-only save that carried no quests or stats.
-                // It is not a failure, so Success stays true. revision_required is decided first, as the
-                // request layer does for UpdateCharacterInventory.
+                // The bag and the quests and stats are ordered separately. A superseded bag (see
+                // UpdateCharacterInventory) is skipped like a refused one; it is not a failure, so Success stays
+                // true. Quests and stats follow Characters.ProgressSaveSeq instead of InventorySaveSeq: the save
+                // that moved InventorySaveSeq past this one may have been a bag-only save that carried no quests
+                // or stats, and this save's are then still the newest. When a newer combined save has already
+                // written them, this one's are skipped too, or level, stats and quest state would go back to this
+                // older snapshot. revision_required is decided first, as the request layer does for
+                // UpdateCharacterInventory.
+                SaveOrderRow storedOrder = await ReadSaveOrder(conn, tx, customerGUID, character.CharacterID, saveSeq);
+                long? progressSupersededBy = SupersedingProgress(storedOrder, ownerToken, saveSeq);
+                bool writeProgress = !progressSupersededBy.HasValue;
+
                 string bagRefusal = null;
                 long? supersededBy = null;
                 if (expectedRevision == null && requireExpectedRevision)
@@ -1526,7 +1573,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
                 else
                 {
-                    supersededBy = await SupersedingSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                    supersededBy = SupersedingBag(storedOrder, ownerToken, saveSeq);
                     if (!supersededBy.HasValue && expectedRevision.HasValue && expectedRevision.Value != character.EconomyRevision)
                     {
                         bagRefusal = "stale_revision";
@@ -1534,7 +1581,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
                 bool writeBag = bagRefusal == null && !supersededBy.HasValue;
 
-                await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, writeOrder);
+                // Past that check, each quest and stat is still ordered on its own (writeOrder): a standalone save may have
+                // written one of them since this save was taken.
+                if (writeProgress)
+                {
+                    await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, writeOrder);
+                }
 
                 long newRevision = character.EconomyRevision;
                 if (writeBag)
@@ -1568,7 +1620,11 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
-                await UpsertStats(conn, tx, customerGUID, character.CharacterID, updateCharacterStats, ownerToken, writeOrder);
+                if (writeProgress)
+                {
+                    await UpsertStats(conn, tx, customerGUID, character.CharacterID, updateCharacterStats, ownerToken, writeOrder);
+                    await StoreProgressSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                }
 
                 await tx.CommitAsync();
                 return new UpdateCharacterDataResponse
@@ -1619,15 +1675,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 // Read under the row lock, so a retry that races its own first attempt waits for it and replays it.
-                OperationResultView committed = await conn.QuerySingleOrDefaultAsync<OperationResultView>(
+                OperationResultView recorded = await conn.QuerySingleOrDefaultAsync<OperationResultView>(
                     PlayerShopQueries.GetOperation,
                     new { OperationId = operationId, CustomerGUID = customerGUID },
                     transaction: tx, commandType: CommandType.Text);
-                if (committed != null)
+                if (recorded != null)
                 {
                     await tx.RollbackAsync();
-                    return committed.OpType == RewardClaimOpType && !string.IsNullOrEmpty(committed.ResultJson)
-                        ? JsonSerializer.Deserialize<UpdateCharacterDataResponse>(committed.ResultJson)
+                    return recorded.OpType == RewardClaimOpType && !string.IsNullOrEmpty(recorded.ResultJson)
+                        ? JsonSerializer.Deserialize<UpdateCharacterDataResponse>(recorded.ResultJson)
                         : CharacterDataFail("bad_request");
                 }
 
@@ -1639,7 +1695,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 // The quest rows are ordered like any other quest save of this token, so a claim from a token claimed
                 // with SequencedSaves must carry a SaveSequence, or nothing is written.
-                SaveOrder questOrder = await SaveOrderForTokenUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken, saveOrder);
+                SaveOrder questOrder = await SaveOrderForTokenUnderLock(conn, tx, customerGUID, character.CharacterID, ownerToken, saveOrder, saveSeq);
                 if (questOrder == null)
                 {
                     await tx.RollbackAsync();
@@ -1675,6 +1731,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return CharacterDataFail("no_inventory");
                 }
 
+                await tx.SaveAsync(RewardClaimWrites);
                 parameters.Add("@CharInventoryID", inventoryIDs.First());
                 await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
                     parameters,
@@ -1686,11 +1743,26 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
 
                 // The quest rows are part of the claim: if a newer save of this token already wrote any of them, the
-                // claim's journal entry would not be stored, so the whole claim is refused and nothing is written.
+                // claim's journal entry would not be stored, so the whole claim is refused and none of it is written.
+                // Only the refusal is, under the OperationId: if the reply is lost the zone server sends the same body
+                // again, and that retry is received after the save that refused it, so ordered by receipt it would win
+                // and put its older journal back. The other refusals need no record: sent again they are decided on the
+                // stored revision and SaveSeq, not on when they were received.
                 if (await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, questOrder) > 0)
                 {
-                    await tx.RollbackAsync();
-                    return CharacterDataFail("quest_superseded");
+                    await tx.RollbackAsync(RewardClaimWrites);
+                    UpdateCharacterDataResponse refusal = CharacterDataFail("quest_superseded");
+                    await conn.ExecuteAsync(PlayerShopQueries.InsertRefusedOperation,
+                        new
+                        {
+                            OperationId = operationId,
+                            CustomerGUID = customerGUID,
+                            OpType = RewardClaimOpType,
+                            ResultJson = JsonSerializer.Serialize(refusal)
+                        },
+                        transaction: tx, commandType: CommandType.Text);
+                    await tx.CommitAsync();
+                    return refusal;
                 }
 
                 await conn.ExecuteAsync(PostgresQueries.AddOrUpdateCharacterCustomDataField,
@@ -1732,6 +1804,8 @@ namespace OWSData.Repositories.Implementations.Postgres
         }
 
         private const string RewardClaimOpType = "RewardClaim";
+        // Savepoint before a claim's first write, so a refusal can undo the claim and still be recorded under the row lock.
+        private const string RewardClaimWrites = "reward_claim_writes";
 
         private static UpdateCharacterDataResponse CharacterDataFail(string reasonCode) =>
             new UpdateCharacterDataResponse

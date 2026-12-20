@@ -168,6 +168,24 @@ namespace OWSCharacterPersistence.Controllers
         }
 
         [HttpPost]
+        [Route("PlayerTrade")]
+        [Produces(typeof(PlayerTradeResult))]
+        public async Task<IActionResult> PlayerTrade([FromBody] PlayerTradeRequest request)
+        {
+            if (!ServiceKeyOk()) return Unauthorized();
+            foreach (PlayerTradeSide side in new[] { request.Input?.First, request.Input?.Second })
+            {
+                if (side != null && side.CharacterID > 0
+                    && await _ownersRepository.IsStaleOwnerWrite(_customerGuid.CustomerGUID, side.CharacterID, side.OwnerToken))
+                {
+                    return Ok(new StaleOwnerResult());
+                }
+            }
+            request.SetData(_repo, _customerGuid);
+            return Ok(await request.Handle());
+        }
+
+        [HttpPost]
         [Route("GetOperationResult")]
         [Produces(typeof(OperationResultView))]
         public async Task<IActionResult> GetOperationResult([FromBody] GetOperationResultRequest request)

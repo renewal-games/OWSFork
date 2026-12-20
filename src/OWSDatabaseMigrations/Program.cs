@@ -186,6 +186,11 @@ namespace OWSDatabaseMigrations
                 "        AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat')) " +
                 "    OR (table_name = 'characterowners' AND column_name IN ('sequencedsaves', 'previousownersequencedsaves')))",
 
+            // Every UpdateCharacterData that sends a SaveSeq reads these columns; without them each one fails.
+            ["SamsaraUpdates/AddProgressSaveSeq_2026-12-15.sql"] =
+                "SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' " +
+                "    AND table_name = 'characters' AND column_name IN ('progresssaveseq', 'progresssaveseqowner')) = 2",
+
             ["SamsaraUpdates/PartyFormCreateIntent_2026-11-26.sql"] =
                 "SELECT to_regclass('public.partyformcreateintent') IS NOT NULL",
 

@@ -6,9 +6,13 @@ using ChatServiceApp.Protos;
 using Grpc.Core;
 using Microsoft.Extensions.Logging.Abstractions;
 using OWSChat.Service;
+using OWSData.Models.StoredProcs;
+using OWSData.Repositories.Interfaces;
 using OWSParty.Service;
 using OWSShared.Grpc;
+using OWSTests.Party;
 using PartyServiceApp.Protos;
+using Serilog.Events;
 using Xunit;
 
 namespace OWSTests.Grpc
@@ -52,6 +56,38 @@ namespace OWSTests.Grpc
 
             Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
             Assert.Empty(writer.Written);
+        }
+
+        // Chat names the check that refused the stream, as party does, instead of "unclassified".
+        [Theory]
+        [InlineData("no_credentials", "no_credentials")]
+        [InlineData("session_missing_or_expired", "invalid_session")]
+        [InlineData("no_selected_character", "invalid_session")]
+        public async Task Chat_Rejection_LogsCauseAndSessionTag(string expectedCause, string expectedReason)
+        {
+            Environment.SetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable, null);
+            using var log = new RejectionLog();
+            Guid customer = Guid.NewGuid();
+            Guid liveSessionWithoutCharacter = Guid.NewGuid();
+            IUsersRepository users = FakeRepository.Create<IUsersRepository>((method, args) =>
+                Task.FromResult((Guid)args[1] == liveSessionWithoutCharacter
+                    ? new GetUserSession { CustomerGuid = customer, UserGuid = Guid.NewGuid(), UserSessionGUID = liveSessionWithoutCharacter }
+                    : null));
+            var context = new TestServerCallContext { MethodName = "/Chat.ChatApp/Chat" };
+            if (expectedCause != "no_credentials")
+            {
+                context.Headers.Add(GrpcSessionAuth.CustomerGuidHeader, customer.ToString());
+                context.Headers.Add(GrpcSessionAuth.UserSessionGuidHeader,
+                    (expectedCause == "no_selected_character" ? liveSessionWithoutCharacter : Guid.NewGuid()).ToString());
+            }
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() =>
+                new ChatService(users, null, new ChatLogWriter(null), null)
+                    .Chat(ImpersonationFrames(), new RecordingStreamWriter<ServerMessage>(), context));
+
+            Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            LogEvent rejection = log.AssertSingle("chat", expectedReason, "/Chat.ChatApp/Chat", expectedCause);
+            Assert.Equal(GrpcSessionAuth.SessionTag(context), RejectionLog.Property(rejection, "Session"));
         }
 
         [Fact]
