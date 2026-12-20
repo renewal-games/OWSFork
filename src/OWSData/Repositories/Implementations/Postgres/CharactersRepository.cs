@@ -1356,6 +1356,54 @@ namespace OWSData.Repositories.Implementations.Postgres
         private static long? SupersedingProgress(SaveOrderRow order, Guid? ownerToken, long? saveSeq) =>
             Superseding(order, ownerToken, saveSeq, order?.ProgressSaveSeq ?? 0, order?.ProgressSaveSeqOwner, resendSupersedes: false);
 
+        private sealed class QuestClaimOrderRow
+        {
+            public string QuestIDTag { get; set; }
+            public long ClaimSaveSeq { get; set; }
+            public Guid? ClaimSaveSeqOwner { get; set; }
+        }
+
+        // The quests a reward claim wrote that outrank this combined save, so it must not put their journals back. An
+        // equal SaveSeq is outranked too, as for the bag the claim wrote: a combined save is never a claim's resend.
+        private static async Task<HashSet<string>> QuestsClaimedAfter(DbConnection conn, DbTransaction tx, Guid customerGUID,
+            int characterID, SaveOrderRow order, Guid? ownerToken, long? saveSeq)
+        {
+            if (order == null)
+            {
+                return new HashSet<string>();
+            }
+
+            IEnumerable<QuestClaimOrderRow> claimed = await conn.QueryAsync<QuestClaimOrderRow>(PostgresQueries.GetQuestClaimOrders,
+                new { CustomerGUID = customerGUID, CharacterID = characterID },
+                transaction: tx, commandType: CommandType.Text);
+
+            return claimed
+                .Where(row => Superseding(order, ownerToken, saveSeq, row.ClaimSaveSeq, row.ClaimSaveSeqOwner, resendSupersedes: true).HasValue)
+                .Select(row => row.QuestIDTag)
+                .ToHashSet();
+        }
+
+        // Records a claim's SaveSeq and owner on the quest rows it just wrote.
+        private static async Task StoreQuestClaimSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq, IEnumerable<UpdateCharacterQuest> quests)
+        {
+            if (!saveSeq.HasValue)
+            {
+                return;
+            }
+
+            await conn.ExecuteAsync(PostgresQueries.SetQuestClaimOrder,
+                new
+                {
+                    CustomerGUID = customerGUID,
+                    CharacterID = characterID,
+                    OwnerToken = ownerToken,
+                    SaveSeq = saveSeq.Value,
+                    QuestIDTags = quests.Select(quest => quest.QuestIDTag).ToArray()
+                },
+                transaction: tx, commandType: CommandType.Text);
+        }
+
         // Null when the save may write the bag, otherwise the stored Characters.InventorySaveSeq that outranks it.
         private static async Task<long?> SupersedingSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
             Guid? ownerToken, long? saveSeq) =>
@@ -1512,7 +1560,11 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 if (writeProgress)
                 {
-                    foreach (UpdateCharacterQuest quest in updateCharacterQuests)
+                    // A newer reward claim wrote only its own quests, so it holds back those rows and nothing else.
+                    HashSet<string> claimedQuests = await QuestsClaimedAfter(conn, tx, customerGUID, character.CharacterID,
+                        saveOrder, ownerToken, saveSeq);
+
+                    foreach (UpdateCharacterQuest quest in updateCharacterQuests.Where(q => !claimedQuests.Contains(q.QuestIDTag)))
                     {
                         var p = new DynamicParameters();
                         p.Add("@CustomerGUID", customerGUID);
@@ -1641,7 +1693,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return CharacterDataFail("revision_required");
                 }
 
-                if (await SupersedingSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq) != null)
+                // The quests have their own order: a newer combined save whose bag was refused has stored its quests
+                // but not its bag, so the bag order alone would let this claim put them back.
+                SaveOrderRow saveOrder = await ReadSaveOrder(conn, tx, customerGUID, character.CharacterID, saveSeq);
+                if (SupersedingBag(saveOrder, ownerToken, saveSeq).HasValue || SupersedingProgress(saveOrder, ownerToken, saveSeq).HasValue)
                 {
                     await tx.RollbackAsync();
                     return CharacterDataFail("superseded");
@@ -1684,6 +1739,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     p.Add("@CustomData", quest.CustomData);
                     await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text);
                 }
+                await StoreQuestClaimSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq, updateCharacterQuests);
 
                 await conn.ExecuteAsync(PostgresQueries.AddOrUpdateCharacterCustomDataField,
                     new

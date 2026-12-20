@@ -600,6 +600,16 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         public static readonly string SetProgressSaveOrder = @"UPDATE Characters
                 SET ProgressSaveSeq = @SaveSeq, ProgressSaveSeqOwner = @OwnerToken
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
+
+        // The order of the quest rows a reward claim wrote, kept per row because a claim carries no other quests and no
+        // stats (AddQuestClaimSaveSeq_2026-12-20.sql). Same row lock and same SaveSeq rule as the orders above.
+        public static readonly string GetQuestClaimOrders = @"SELECT QuestIDTag, ClaimSaveSeq, ClaimSaveSeqOwner
+                FROM CharQuests
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND ClaimSaveSeq IS NOT NULL";
+
+        public static readonly string SetQuestClaimOrder = @"UPDATE CharQuests
+                SET ClaimSaveSeq = @SaveSeq, ClaimSaveSeqOwner = @OwnerToken
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND QuestIDTag = ANY(@QuestIDTags)";
         }
 
         #endregion

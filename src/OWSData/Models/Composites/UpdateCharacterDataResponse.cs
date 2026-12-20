@@ -15,7 +15,8 @@
         // "superseded", with Success true, when the request sent a SaveSeq and a newer bag is already stored
         // (see UpdateCharacterInventoryResponse), so the bag was skipped. Quests and stats are ordered on their
         // own (Characters.ProgressSaveSeq): they are skipped, whatever this code says, when this owner already
-        // saved them with a higher SaveSeq (or the owner that replaced this one saved them), and saved otherwise.
+        // saved them with a higher SaveSeq (or the owner that replaced this one saved them), and saved otherwise,
+        // except for a quest a newer reward claim wrote (CharQuests.ClaimSaveSeq), which keeps the claim's journal.
         public string ReasonCode { get; set; } = "";
 
         // As UpdateCharacterInventoryResponse.InventorySaveSeq, for the bag half.
