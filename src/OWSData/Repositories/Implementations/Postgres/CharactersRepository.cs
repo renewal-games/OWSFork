@@ -1060,17 +1060,29 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<CharacterSaveData> GetSaveDataByCharName(Guid customerGUID, string characterName)
         {
-            CharacterSaveData outputCharacter = new CharacterSaveData();
-
             using (Connection)
             {
                 var parameters = new DynamicParameters();
                 parameters.Add("@CustomerGUID", customerGUID);
                 parameters.Add("@CharName", characterName);
 
-                outputCharacter.CharGuid = await Connection.QuerySingleOrDefaultAsync<string>(PostgresQueries.GetCharGuidByCharName,
+                // CharGuid is nullable, so check for a row even when its GUID is null.
+                var outputCharacter = await Connection.QuerySingleOrDefaultAsync<CharacterSaveData>(PostgresQueries.GetCharGuidByCharName,
                     parameters,
                     commandType: CommandType.Text);
+
+                if (outputCharacter == null)
+                {
+                    return new CharacterSaveData
+                    {
+                        Success = false,
+                        ErrorMessage = "Character not found.",
+                        CharStats = Array.Empty<CharacterStat>(),
+                        CharQuests = Array.Empty<CharacterQuest>(),
+                        CharInventory = Array.Empty<CharacterInventory>(),
+                        CharCurrency = Array.Empty<CharacterCurrency>()
+                    };
+                }
 
                 outputCharacter.CharStats = await Connection.QueryAsync<CharacterStat>(GenericQueries.GetCharStatsByCharName,
                     parameters,
@@ -1087,9 +1099,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                 outputCharacter.CharCurrency = await Connection.QueryAsync<CharacterCurrency>(GenericQueries.GetCharCurrencyByCharName,
                     parameters,
                     commandType: CommandType.Text);
-            }
 
-            return outputCharacter;
+                outputCharacter.Success = true;
+                return outputCharacter;
+            }
         }
 
         public async Task<IEnumerable<GetCharStatsByCharName>> GetCharStatsByCharName(Guid customerGUID, string characterName)

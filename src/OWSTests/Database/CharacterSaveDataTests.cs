@@ -19,17 +19,19 @@ namespace OWSTests.Database
         }
 
         [PostgresTheory]
-        [InlineData(SchemaSource.Migrated)]
-        public async Task GetSaveDataByCharName_ReturnsGuidAndGoldForCharacterWithoutInventory(SchemaSource source)
+        [InlineData(SchemaSource.Migrated, true)]
+        [InlineData(SchemaSource.Migrated, false)]
+        public async Task GetSaveDataByCharName_SucceedsForCharacterWithoutInventory(SchemaSource source, bool hasGuid)
         {
             Guid customerGUID = Guid.NewGuid();
-            Guid charGuid = Guid.NewGuid();
+            Guid? charGuid = hasGuid ? Guid.NewGuid() : null;
             await SeedCharacter(source, customerGUID, charGuid, "GoldOnly", gold: 250);
             var repository = CreateRepository(source);
 
             CharacterSaveData data = await repository.GetSaveDataByCharName(customerGUID, "GoldOnly");
 
-            Assert.Equal(charGuid.ToString(), data.CharGuid);
+            Assert.True(data.Success);
+            Assert.Equal(charGuid?.ToString(), data.CharGuid);
             Assert.Equal(250, Assert.Single(data.CharCurrency).Gold);
             Assert.Empty(data.CharInventory);
         }
@@ -63,6 +65,22 @@ namespace OWSTests.Database
                 () => Assert.Equal("Quest1", Assert.Single(data.CharQuests).QuestIDTag));
         }
 
+        [PostgresTheory]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task GetSaveDataByCharName_ReturnsErrorForUnknownCharacter(SchemaSource source)
+        {
+            var repository = CreateRepository(source);
+
+            CharacterSaveData data = await repository.GetSaveDataByCharName(Guid.NewGuid(), "Unknown");
+
+            Assert.False(data.Success);
+            Assert.False(string.IsNullOrWhiteSpace(data.ErrorMessage));
+            Assert.Empty(data.CharStats);
+            Assert.Empty(data.CharQuests);
+            Assert.Empty(data.CharInventory);
+            Assert.Empty(data.CharCurrency);
+        }
+
         private CharactersRepository CreateRepository(SchemaSource source)
         {
             return new CharactersRepository(Microsoft.Extensions.Options.Options.Create(new StorageOptions
@@ -72,7 +90,7 @@ namespace OWSTests.Database
             }));
         }
 
-        private async Task SeedCharacter(SchemaSource source, Guid customerGUID, Guid charGuid, string charName, int gold, int? characterID = null)
+        private async Task SeedCharacter(SchemaSource source, Guid customerGUID, Guid? charGuid, string charName, int gold, int? characterID = null)
         {
             await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
             int classID = await connection.QuerySingleAsync<int>(
