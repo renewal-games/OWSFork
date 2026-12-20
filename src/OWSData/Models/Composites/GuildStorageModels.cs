@@ -62,7 +62,8 @@ namespace OWSData.Models.Composites
         /// "" on success. Otherwise nothing was written:
         /// "bad_request" (empty list, quantity &lt;= 0, missing item ID, totals past int range, empty TransferID),
         /// "not_owner" (the character does not exist or is not the session user's),
-        /// "transfer_id_reused" (this character already committed a different transfer under that TransferID),
+        /// "transfer_id_reused" (this account already committed a different transfer, or one for another of its characters,
+        /// under that TransferID),
         /// "in_world" (a zone server may hold the character: its owner is live or handing over, it is on a map
         /// instance, or it sent a position in the last minute),
         /// "not_member" (the character is not in the named guild),
@@ -70,6 +71,7 @@ namespace OWSData.Models.Composites
         /// "insufficient_items" (deposit: the bag holds less than asked),
         /// "insufficient_storage" (withdraw: guild storage holds less than asked),
         /// "inventory_full" (withdraw: not enough empty slots among the BagLayout.BagSlots bag slots for the withdrawn stacks),
+        /// "bag_displaced" (withdraw: the bag has rows outside its slots that the zone server has yet to move into it),
         /// "storage_full" (deposit: the stored total of the stack would pass int range).
         /// </summary>
         public string ReasonCode { get; set; } = "";

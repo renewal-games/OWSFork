@@ -48,7 +48,7 @@ namespace OWSData.Health
             ("guildstorage", "sourcestackquantity"),
             ("guild", "storageversion"),
             ("characters", "guildstoragetransferseq"),
-            ("guildstoragetransferreceipts", "requestdigest")
+            ("guildstoragetransferreceipts", "userguid")
         };
 
         /// <summary>Indexes the code relies on, such as the target of an ON CONFLICT upsert.</summary>

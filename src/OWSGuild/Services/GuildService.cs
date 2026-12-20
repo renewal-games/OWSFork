@@ -188,19 +188,13 @@ namespace OWSGuild.Service
 
         public override async Task<Empty> SendGuildMsg(GuildToSend request, ServerCallContext context)
         {
-            ClientInfo client = null;
             GuildToSend GuildInformation = null;
             (Guid customerGuid, GetUserSession session) = await ResolveCaller(request.CustomerGuid, context, null);
             _customerGuid.CustomerGUID = customerGuid;
             switch (request.GuildAction)
             {
                 case GuildAction.MessageTypeAsk:
-                    client = Clients.FindByUserName(request.GuildMembers[1].CharName);
-                    if (client == null || client == default)
-                    {
-                        break;
-                    }
-                    client.Enqueue(request);
+                    Publish(customerGuid, new[] { request.GuildMembers[1].CharName }, request);
                     break;
                 case GuildAction.MessageTypeCreate:
                 case GuildAction.MessageTypeAdd:
@@ -210,10 +204,7 @@ namespace OWSGuild.Service
 
                     GuildInformation = await createGuildOrAddMemberRequest.Handle();
 
-                    foreach (var guildMember in GuildInformation.GuildMembers)
-                    {
-                        Clients.FindByUserName(guildMember.CharName)?.Enqueue(GuildInformation);
-                    }
+                    PublishToMembers(customerGuid, GuildInformation);
                     break;
                 case GuildAction.MessageTypeAbility:
                     AddGuildAbilitiesRequest addGuildAbilities = new AddGuildAbilitiesRequest();
@@ -221,10 +212,7 @@ namespace OWSGuild.Service
 
                     GuildInformation = await addGuildAbilities.Handle();
 
-                    foreach (var guildMember in GuildInformation.GuildMembers)
-                    {
-                        Clients.FindByUserName(guildMember.CharName)?.Enqueue(GuildInformation);
-                    }
+                    PublishToMembers(customerGuid, GuildInformation);
                     break;
                 case GuildAction.MessageTypeStorageDeposit:
                 case GuildAction.MessageTypeStorageWithdraw:
@@ -302,13 +290,15 @@ namespace OWSGuild.Service
                     "not_member" => new Status(StatusCode.PermissionDenied, "Your character is not a member of this guild."),
                     "bad_request" => new Status(StatusCode.InvalidArgument, "Invalid guild storage request."),
                     "transfer_id_reused" => new Status(StatusCode.AlreadyExists,
-                        "That guild_storage_transfer_id was already used for a different transfer."),
+                        "That guild_storage_transfer_id was already used for a different transfer or character."),
                     "in_world" => new Status(StatusCode.FailedPrecondition,
                         "Guild storage is not available while your character is in the world."),
                     "insufficient_items" => new Status(StatusCode.FailedPrecondition, "Your inventory does not hold those items."),
                     "insufficient_storage" => new Status(StatusCode.FailedPrecondition, "Guild storage does not hold those items."),
                     "storage_full" => new Status(StatusCode.FailedPrecondition, "Guild storage cannot hold that many."),
                     "inventory_full" => new Status(StatusCode.FailedPrecondition, "Your inventory has no room for those items."),
+                    "bag_displaced" => new Status(StatusCode.FailedPrecondition,
+                        "Your inventory has items outside its slots. Enter the world once to sort them, then withdraw again."),
                     "no_inventory" => new Status(StatusCode.FailedPrecondition, "Your character has no inventory."),
                     _ => new Status(StatusCode.Internal, "Guild storage transfer failed.")
                 });
@@ -339,6 +329,34 @@ namespace OWSGuild.Service
             update.GuildMembers.Add(ToProto(snapshot.Members));
 
             PublishStorage(customerGuid, update, snapshot);
+        }
+
+        /// <summary>
+        /// Announces a guild change to the members the repository read back. Null means the change failed, so there is
+        /// nothing to announce.
+        /// </summary>
+        private static void PublishToMembers(Guid customerGuid, GuildToSend guild)
+        {
+            if (guild != null)
+            {
+                Publish(customerGuid, guild.GuildMembers.Select(m => m.CharName), guild);
+            }
+        }
+
+        /// <summary>
+        /// Queues a message once for every open stream, within the tenant, of the named characters, however often a name
+        /// is listed.
+        /// </summary>
+        private static void Publish(Guid customerGuid, IEnumerable<string> characterNames, GuildToSend message)
+        {
+            var names = new HashSet<string>(characterNames, StringComparer.Ordinal);
+            foreach (ClientInfo client in Clients.Snapshot())
+            {
+                if (client.CustomerGuid == customerGuid && names.Contains(client.UserName))
+                {
+                    client.Enqueue(message);
+                }
+            }
         }
 
         /// <summary>
@@ -449,9 +467,6 @@ namespace OWSGuild.Service
             ((ICollection<KeyValuePair<Guid, ClientInfo>>)_clients).Remove(new KeyValuePair<Guid, ClientInfo>(client.ConnectionId, client));
 
         public IReadOnlyList<ClientInfo> Snapshot() => _clients.Values.ToArray();
-
-        public ClientInfo FindByUserName(string userName) =>
-            _clients.Values.FirstOrDefault(c => c.UserName == userName);
     }
 
     public enum StorageEnqueue
@@ -467,14 +482,23 @@ namespace OWSGuild.Service
 
     public class ClientInfo
     {
-        // A stream this far behind is closed rather than left to grow without bound; the client reconnects and gets a
-        // fresh snapshot.
+        // A stream this far behind on storage updates is closed rather than left to grow without bound; the client
+        // reconnects and gets a fresh snapshot.
         private const int OutboxCapacity = 256;
 
-        private readonly Channel<GuildToSend> _outbox = Channel.CreateBounded<GuildToSend>(
+        /// <summary>
+        /// How many messages other than storage may wait on one stream. Any session can send those to any character of
+        /// its tenant, so more are dropped: they never close the stream or take the room storage updates need.
+        /// </summary>
+        public const int MessageCapacity = 64;
+
+        private readonly Channel<(GuildToSend Message, bool Storage)> _outbox = Channel.CreateBounded<(GuildToSend Message, bool Storage)>(
             new BoundedChannelOptions(OutboxCapacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
 
         private readonly object _gate = new object();
+
+        // Queued messages other than storage, under _gate.
+        private int _waitingMessages;
 
         // The newest storage version queued for this stream, per guild GUID.
         private readonly Dictionary<Guid, long> _storageVersions = new Dictionary<Guid, long>();
@@ -502,12 +526,21 @@ namespace OWSGuild.Service
         /// <summary>True once <see cref="SessionCheck"/> failed; the stream then wrote nothing more and ended.</summary>
         public bool SessionEnded { get; private set; }
 
-        /// <summary>Queues a message for this stream. False when the stream is closed or too far behind.</summary>
+        /// <summary>
+        /// Queues a message other than a storage update. False when the stream is closed or <see cref="MessageCapacity"/>
+        /// of them are already waiting; the message is then dropped and the stream stays open.
+        /// </summary>
         public bool Enqueue(GuildToSend message)
         {
             lock (_gate)
             {
-                return Offer(message);
+                if (_waitingMessages >= MessageCapacity || !_outbox.Writer.TryWrite((message, false)))
+                {
+                    return false;
+                }
+
+                _waitingMessages++;
+                return true;
             }
         }
 
@@ -525,25 +558,15 @@ namespace OWSGuild.Service
                     return StorageEnqueue.Outdated;
                 }
 
-                if (!Offer(message))
+                if (!_outbox.Writer.TryWrite((message, true)))
                 {
+                    _outbox.Writer.TryComplete();
                     return StorageEnqueue.Closed;
                 }
 
                 _storageVersions[guildGuid] = version;
                 return StorageEnqueue.Queued;
             }
-        }
-
-        private bool Offer(GuildToSend message)
-        {
-            if (_outbox.Writer.TryWrite(message))
-            {
-                return true;
-            }
-
-            _outbox.Writer.TryComplete();
-            return false;
         }
 
         /// <summary>
@@ -555,8 +578,16 @@ namespace OWSGuild.Service
         {
             try
             {
-                await foreach (GuildToSend message in _outbox.Reader.ReadAllAsync(cancellationToken))
+                await foreach ((GuildToSend message, bool storage) in _outbox.Reader.ReadAllAsync(cancellationToken))
                 {
+                    if (!storage)
+                    {
+                        lock (_gate)
+                        {
+                            _waitingMessages--;
+                        }
+                    }
+
                     if (SessionCheck != null && !await SessionCheck())
                     {
                         SessionEnded = true;

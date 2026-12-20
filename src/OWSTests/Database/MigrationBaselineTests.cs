@@ -138,8 +138,10 @@ namespace OWSTests.Database
         public async Task Baseline_LeavesGuildStorageScriptPending_WhenItsChangesAreMissing_AndUpgradeAppliesIt()
         {
             string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            // The receipts as the script's unmerged draft made them, keyed by character: the script replaces that table.
             await Execute(connectionString, @"
                 DROP TABLE GuildStorageTransferReceipts;
+                CREATE TABLE GuildStorageTransferReceipts (CustomerGUID UUID, CharacterID INT, TransferID UUID, RequestDigest TEXT);
                 ALTER TABLE Characters DROP COLUMN GuildStorageTransferSeq;
                 ALTER TABLE Guild DROP COLUMN StorageVersion;
                 ALTER TABLE GuildStorage DROP COLUMN GuildStorageID, DROP COLUMN InstanceId, DROP COLUMN SourceStackQuantity;");

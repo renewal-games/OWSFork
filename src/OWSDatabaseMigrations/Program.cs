@@ -180,7 +180,7 @@ namespace OWSDatabaseMigrations
                 "SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' " +
                 "    AND (table_name, column_name) IN (('guildstorage', 'guildstorageid'), ('guildstorage', 'instanceid'), " +
                 "        ('guildstorage', 'sourcestackquantity'), ('guild', 'storageversion'), " +
-                "        ('characters', 'guildstoragetransferseq'), ('guildstoragetransferreceipts', 'requestdigest'))) = 6",
+                "        ('characters', 'guildstoragetransferseq'), ('guildstoragetransferreceipts', 'userguid'))) = 6",
 
             // With a SaveSeq, every reward claim writes these columns and UpdateCharacterData reads them; without them
             // each one fails.
