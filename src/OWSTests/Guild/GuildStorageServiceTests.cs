@@ -151,6 +151,8 @@ namespace OWSTests.Guild
         [InlineData("in_world", StatusCode.FailedPrecondition)]
         [InlineData("transfer_id_reused", StatusCode.AlreadyExists)]
         [InlineData("bag_displaced", StatusCode.FailedPrecondition)]
+        [InlineData("no_inventory", StatusCode.FailedPrecondition)]
+        [InlineData("multiple_inventories", StatusCode.FailedPrecondition)]
         public async Task RepositoryRefusal_MapsToStatus_AndNotifiesNobody(string reason, StatusCode expected)
         {
             var storage = new FakeStorage { Fixed = new GuildStorageTransferResult { Success = false, ReasonCode = reason } };
