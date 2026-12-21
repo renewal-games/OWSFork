@@ -74,21 +74,29 @@ namespace OWSData.Repositories.Implementations.Postgres
         }
 
         // Replaces the entire CharInventoryItems set for a character inside the given transaction.
+        // The bag is loaded from every CharInventory row the character has, so a character with more than one
+        // is refused, as the bag saves in CharactersRepository refuse it: writing the whole bag into one row
+        // would leave the other row's items to load a second time.
         private static async Task ReplaceInventory(DbConnection conn, DbTransaction tx, Guid customerGUID,
             int characterID, IEnumerable<UpdateCharacterInventory> inventory)
         {
-            int? charInventoryID = await conn.QuerySingleOrDefaultAsync<int?>(
+            List<int> charInventoryIDs = (await conn.QueryAsync<int>(
                 PlayerShopQueries.GetCharInventoryIDByCharacterID,
                 new { CustomerGUID = customerGUID, CharacterID = characterID },
-                transaction: tx, commandType: CommandType.Text);
+                transaction: tx, commandType: CommandType.Text)).AsList();
 
-            if (charInventoryID == null)
+            if (charInventoryIDs.Count == 0)
             {
                 throw new InvalidOperationException($"No CharInventory row for CharacterID {characterID}.");
             }
+            if (charInventoryIDs.Count > 1)
+            {
+                throw new InvalidOperationException($"CharacterID {characterID} has {charInventoryIDs.Count} CharInventory rows; only one is supported.");
+            }
+            int charInventoryID = charInventoryIDs[0];
 
             await conn.ExecuteAsync(PlayerShopQueries.DeleteInventoryItemsByInventoryID,
-                new { CustomerGUID = customerGUID, CharInventoryID = charInventoryID.Value },
+                new { CustomerGUID = customerGUID, CharInventoryID = charInventoryID },
                 transaction: tx, commandType: CommandType.Text);
 
             foreach (UpdateCharacterInventory item in inventory ?? Enumerable.Empty<UpdateCharacterInventory>())
@@ -97,7 +105,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new
                     {
                         CustomerGUID = customerGUID,
-                        CharInventoryID = charInventoryID.Value,
+                        CharInventoryID = charInventoryID,
                         item.ItemIDTag,
                         item.Quantity,
                         item.InSlotNumber,
