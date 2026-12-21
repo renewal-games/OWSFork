@@ -767,6 +767,95 @@ namespace OWSTests.Database
             Assert.Equal(11, await Stat(customerGUID, "Strength"));
         }
 
+        // A combined save whose bag was refused is sent again with its SaveSeq, and a reward claim with a higher SaveSeq
+        // landed in between. A sequenced token rebuilds the resend's quests and stats after the claim, with a new
+        // SaveSequence: the rebuilt quest is the newest, so the claim's higher bag SaveSeq must not hold it back, while a
+        // claim snapshot older than it is still refused. A receipt-ordered token's resend has no newer number for its
+        // quests, so the claim's journal stays (issue #388).
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task CombinedSaveRebuiltAfterARewardClaim_IsOrderedBySaveSequenceOnlyWhenSequenced(bool sequencedSaves)
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves);
+            long revision = await Revision(customerGUID);
+
+            UpdateCharacterDataRequest first = CharacterData(customerGUID, token, sequencedSaves ? 1 : null, ("Strength", 10), ("Quest.Main", "step1"), Bag("OldBag"), saveSeq: 5);
+            first.ExpectedRevision = revision + 1;
+            Assert.Equal("stale_revision", (await first.Handle()).ReasonCode);
+            Assert.Equal("step1", await Journal(customerGUID, "Quest.Main"));
+
+            UpdateCharacterDataResponse paid = await RewardClaim(customerGUID, token, sequencedSaves ? 2 : null, ("Quest.Main", "step1,WeaponChosen"), "Bow", revision, saveSeq: 6).Handle();
+            Assert.True(paid.Success, paid.ReasonCode);
+            Assert.Equal("step1,WeaponChosen", await Journal(customerGUID, "Quest.Main"));
+
+            UpdateCharacterDataRequest rebuilt = CharacterData(customerGUID, token, sequencedSaves ? 3 : null, ("Strength", 11), ("Quest.Main", "step1,WeaponChosen,step2"), Bag("Bow"), saveSeq: 5);
+            rebuilt.ExpectedRevision = await Revision(customerGUID);
+            UpdateCharacterDataResponse resent = await rebuilt.Handle();
+
+            Assert.True(resent.Success, resent.ErrorMessage);
+            Assert.Equal("superseded", resent.ReasonCode);
+            Assert.Equal(new[] { "Bow" }, await Items(customerGUID));
+            Assert.Equal(11, await Stat(customerGUID, "Strength"));
+
+            if (!sequencedSaves)
+            {
+                Assert.Equal("step1,WeaponChosen", await Journal(customerGUID, "Quest.Main"));
+                return;
+            }
+
+            Assert.Equal("step1,WeaponChosen,step2", await Journal(customerGUID, "Quest.Main"));
+
+            // A claim snapshot taken before the rebuilt save, delivered after it with a bag SaveSeq that passes, is
+            // refused whole and does not put its journal back.
+            long paidRevision = await Revision(customerGUID);
+            UpdateCharacterDataResponse stale = await RewardClaim(customerGUID, token, 2, ("Quest.Main", "step1,WeaponChosen,Shield"), "Shield", paidRevision, saveSeq: 7).Handle();
+            Assert.False(stale.Success);
+            Assert.Equal("quest_superseded", stale.ReasonCode);
+            Assert.Equal("step1,WeaponChosen,step2", await Journal(customerGUID, "Quest.Main"));
+            Assert.Equal(new[] { "Bow" }, await Items(customerGUID));
+            Assert.Equal(paidRevision, await Revision(customerGUID));
+        }
+
+        // The claim side of the same rule. A combined save whose bag was refused stored its quests and its ProgressSaveSeq.
+        // A receipt-ordered token's claim with a lower SaveSeq is refused whole ("superseded", issue #388). A sequenced
+        // token's claim is ordered per quest row by SaveSequence: one that carries none of the newer save's quests pays
+        // and writes its own quest, and one that carries an older snapshot of them is refused whole.
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RewardClaimWithALowerSaveSeqThanAStoredCombinedSave_IsOrderedBySaveSequenceOnlyWhenSequenced(bool sequencedSaves)
+        {
+            (Guid customerGUID, Guid token) = await SeedOwnedCharacter(sequencedSaves);
+            long revision = await Revision(customerGUID);
+
+            UpdateCharacterDataRequest combined = CharacterData(customerGUID, token, sequencedSaves ? 3 : null, ("Strength", 10), ("Quest.Side", "side2"), Bag("OldBag"), saveSeq: 8);
+            combined.ExpectedRevision = revision + 1;
+            Assert.Equal("stale_revision", (await combined.Handle()).ReasonCode);
+            Assert.Equal(8, await StoredProgressSaveSeq(customerGUID));
+
+            UpdateCharacterDataResponse olderSnapshot = await RewardClaim(customerGUID, token, sequencedSaves ? 2 : null, ("Quest.Side", "side1,WeaponChosen"), "Bow", revision, saveSeq: 7).Handle();
+            Assert.False(olderSnapshot.Success);
+            Assert.Equal(sequencedSaves ? "quest_superseded" : "superseded", olderSnapshot.ReasonCode);
+            Assert.Equal("side2", await Journal(customerGUID, "Quest.Side"));
+            Assert.Empty(await Items(customerGUID));
+
+            UpdateCharacterDataResponse otherQuest = await RewardClaim(customerGUID, token, sequencedSaves ? 4 : null, ("Quest.Main", "WeaponChosen"), "Bow", revision, saveSeq: 7).Handle();
+            if (sequencedSaves)
+            {
+                Assert.True(otherQuest.Success, otherQuest.ReasonCode);
+                Assert.Equal("WeaponChosen", await Journal(customerGUID, "Quest.Main"));
+                Assert.Equal(new[] { "Bow" }, await Items(customerGUID));
+            }
+            else
+            {
+                Assert.Equal("superseded", otherQuest.ReasonCode);
+                Assert.Null(await Journal(customerGUID, "Quest.Main"));
+                Assert.Empty(await Items(customerGUID));
+            }
+            Assert.Equal("side2", await Journal(customerGUID, "Quest.Side"));
+        }
+
         private static void AddTo(UpdateCharacterDataRequest request, (string Stat, int Value) stat, (string Quest, string Journal) quest)
         {
             request.CharStats = request.CharStats.Append(new UpdateCharacterStats { StatIdentifier = stat.Stat, Value = stat.Value }).ToList();

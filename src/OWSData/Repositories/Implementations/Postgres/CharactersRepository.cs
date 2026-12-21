@@ -1651,9 +1651,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                 {
                     // A newer reward claim wrote only its own quests, so it holds back those rows and nothing else. Its
                     // SaveSeq outranks an equal one here (CharQuests.ClaimSaveSeq), which the per-key order alone would
-                    // let through as a later receipt.
-                    HashSet<string> claimedQuests = await QuestsClaimedAfter(conn, tx, customerGUID, character.CharacterID,
-                        storedOrder, ownerToken, saveSeq);
+                    // let through as a later receipt. A token claimed with SequencedSaves has one order for its quests,
+                    // SaveSequence, which the claim's rows carry too: the bag SaveSeq must not hold back a quest rebuilt
+                    // after the claim and sent again with its original SaveSeq (see UpdateCharacterDataRequest).
+                    HashSet<string> claimedQuests = writeOrder.Sequenced
+                        ? new HashSet<string>()
+                        : await QuestsClaimedAfter(conn, tx, customerGUID, character.CharacterID, storedOrder, ownerToken, saveSeq);
 
                     await UpsertQuests(conn, tx, customerGUID, characterName,
                         updateCharacterQuests.Where(q => !claimedQuests.Contains(q.QuestIDTag)), ownerToken, writeOrder);
@@ -1779,9 +1782,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 // The quests have their own order: a newer combined save whose bag was refused has stored its quests
-                // but not its bag, so the bag order alone would let this claim put them back.
+                // but not its bag, so the bag order alone would let this claim put them back. For a token claimed with
+                // SequencedSaves that order is SaveSequence, per quest row, checked when the rows are written below
+                // ("quest_superseded"); the bag SaveSeq orders only its bag.
                 SaveOrderRow storedOrder = await ReadSaveOrder(conn, tx, customerGUID, character.CharacterID, saveSeq);
-                if (SupersedingBag(storedOrder, ownerToken, saveSeq).HasValue || SupersedingProgress(storedOrder, ownerToken, saveSeq).HasValue)
+                if (SupersedingBag(storedOrder, ownerToken, saveSeq).HasValue
+                    || (!questOrder.Sequenced && SupersedingProgress(storedOrder, ownerToken, saveSeq).HasValue))
                 {
                     await tx.RollbackAsync();
                     return CharacterDataFail("superseded");

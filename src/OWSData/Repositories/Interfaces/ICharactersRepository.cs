@@ -82,7 +82,7 @@ namespace OWSData.Repositories.Interfaces
         // otherwise written and the saveSeq stored with its owner. A bag-only save never moves that order, so
         // a combined save it superseded still writes its quests and stats. Neither does a reward claim, but the quest
         // rows it wrote keep its saveSeq (CharQuests.ClaimSaveSeq / ClaimSaveSeqOwner), and a combined save that claim
-        // outranks skips those rows only.
+        // outranks skips those rows only (not for a token with sequencedSaves, whose quests follow SaveSequence alone).
         // saveOrder orders the quests and stats per key as in UpdateCharacterStats, after that check: a save it lets
         // through still leaves alone a key that a newer save (a standalone one, say) already wrote. A token without
         // sequencedSaves orders its combined saves and reward claims among themselves by saveSeq, not by receipt, so
@@ -95,7 +95,8 @@ namespace OWSData.Repositories.Interfaces
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null, SaveOrder saveOrder = null);
         // A dialogue reward claim: the whole bag, quest rows and one custom data field in one transaction, all or
         // nothing. expectedRevision is required and every bag refusal (revision_required, superseded, stale_revision)
-        // refuses the whole claim. It is also "superseded" when a newer combined save already wrote its quests and stats.
+        // refuses the whole claim. For a token without sequencedSaves it is also "superseded" when a newer combined save
+        // already wrote its quests and stats; a token with sequencedSaves orders the quest rows by SaveSequence only.
         // operationId makes a retry safe: a committed claim replays its stored result.
         // saveOrder orders the quest rows as in UpdateCharacterQuests; "save_sequence_required" refuses the whole claim,
         // and so does "quest_superseded" when a newer save of the token already wrote one of the claim's quest rows. That
