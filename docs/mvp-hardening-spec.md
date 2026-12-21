@@ -105,7 +105,10 @@ bag it holds; that is not built yet. Each transfer carries `guild_storage_transf
 receipt commits with it, so a retried request returns success without moving the items twice. The
 receipt belongs to the account: the same ID sent after the session switched characters is refused
 with `transfer_id_reused`. A withdrawal is refused with `bag_displaced` while the bag has rows outside
-its slots, since the zone server moves those into free slots when it next loads the bag.
+its slots, since the zone server moves those into free slots when it next loads the bag. A
+transfer for a character with more than one `CharInventory` row is refused with
+`multiple_inventories`, as the whole-bag saves refuse it: the bag loads every row's items, and a
+transfer works on one row, so it could fill a slot another row already uses.
 The owner row stays locked from the lease check to the commit, so a `CheckOwners` renewal cannot
 land in between; it waits and then reports the token as stale. The bag is the zone server's 100
 slots (`BagLayout`), not `CharInventory.InventorySize`, which still holds a legacy 16. A character

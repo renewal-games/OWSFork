@@ -669,6 +669,33 @@ namespace OWSTests.Database
         }
 
         /// <summary>
+        /// The bag loads the items of every CharInventory row the character has, and the whole-bag saves refuse a character
+        /// with more than one (#366). A transfer into or out of only the first row could fill a slot the other row already
+        /// uses, so both directions are refused and nothing moves.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Transfer_ForACharacterWithTwoCharInventoryRows_IsRejected_AndNothingMoves(bool deposit)
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 5, slot: 1);
+            await world.Store(Potion, 10);
+            await world.Execute(@"WITH second AS (
+                    INSERT INTO CharInventory (CustomerGUID, CharacterID, InventoryName, InventorySize)
+                    VALUES (@Customer, @CharacterID, 'Storage', 16) RETURNING CharInventoryID)
+                INSERT INTO CharInventoryItems (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData)
+                SELECT @Customer, CharInventoryID, 'Item.Herb', 1, 0, '' FROM second", null, "A");
+            var bagBefore = await world.Bag("A");
+
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit, Potion, 1));
+
+            Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
+            Assert.Equal(10, await world.Stored(Potion));
+            Assert.Equal(bagBefore, await world.Bag("A"));
+        }
+
+        /// <summary>
         /// The Postgres schema has none of the routines the legacy guild messages call, so creating a guild, adding a
         /// member and adding abilities all fail. A failed change is announced to nobody, whoever the request names.
         /// </summary>

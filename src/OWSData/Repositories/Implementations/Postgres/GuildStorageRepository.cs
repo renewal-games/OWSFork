@@ -55,12 +55,13 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         // The bag is slots 0 to BagLayout.BagSlots - 1, as the zone server lays it out; rows outside it (equipped items
         // at BagLayout.EquipmentSlotBase and up) are never taken or filled here. CharInventory.InventorySize is not read:
-        // character creation seeds it with a legacy 16 that the zone server ignores.
+        // character creation seeds it with a legacy 16 that the zone server ignores. Every row is read: the bag loads the
+        // items of all of a character's CharInventory rows, so with more than one a free slot in the first row may be
+        // taken in another, and the transfer is refused as the whole-bag saves refuse it.
         private const string GetInventory = @"SELECT CharInventoryID, @BagSlots AS InventorySize
                 FROM CharInventory
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
-                ORDER BY CharInventoryID
-                LIMIT 1";
+                ORDER BY CharInventoryID";
 
         private const string GetBagStacks = @"SELECT InSlotNumber, Quantity, InstanceId
                 FROM CharInventoryItems
@@ -288,14 +289,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return Fail("not_member");
                 }
 
-                InventoryRow bag = await conn.QuerySingleOrDefaultAsync<InventoryRow>(GetInventory,
+                List<InventoryRow> bags = (await conn.QueryAsync<InventoryRow>(GetInventory,
                     new { CustomerGUID = customerGUID, CharacterID = characterID.Value, BagLayout.BagSlots },
-                    transaction: tx, commandType: CommandType.Text);
-                if (bag == null)
+                    transaction: tx, commandType: CommandType.Text)).AsList();
+                if (bags.Count != 1)
                 {
                     await tx.RollbackAsync();
-                    return Fail("no_inventory");
+                    return Fail(bags.Count == 0 ? "no_inventory" : "multiple_inventories");
                 }
+                InventoryRow bag = bags[0];
 
                 // A withdrawal could take the slot a displaced row needs. The backend cannot tell how many slots that is,
                 // so it waits until the zone server has loaded the bag and saved every row inside it. A deposit only

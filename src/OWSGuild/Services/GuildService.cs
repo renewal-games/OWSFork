@@ -300,6 +300,8 @@ namespace OWSGuild.Service
                     "bag_displaced" => new Status(StatusCode.FailedPrecondition,
                         "Your inventory has items outside its slots. Enter the world once to sort them, then withdraw again."),
                     "no_inventory" => new Status(StatusCode.FailedPrecondition, "Your character has no inventory."),
+                    "multiple_inventories" => new Status(StatusCode.FailedPrecondition,
+                        "Your character has more than one inventory, which guild storage does not support."),
                     _ => new Status(StatusCode.Internal, "Guild storage transfer failed.")
                 });
             }

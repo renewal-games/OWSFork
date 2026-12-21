@@ -68,6 +68,7 @@ namespace OWSData.Models.Composites
         /// instance, or it sent a position in the last minute),
         /// "not_member" (the character is not in the named guild),
         /// "no_inventory" (the character has no bag row),
+        /// "multiple_inventories" (the character has more than one CharInventory row, which the bag saves refuse too),
         /// "insufficient_items" (deposit: the bag holds less than asked),
         /// "insufficient_storage" (withdraw: guild storage holds less than asked),
         /// "inventory_full" (withdraw: not enough empty slots among the BagLayout.BagSlots bag slots for the withdrawn stacks),
