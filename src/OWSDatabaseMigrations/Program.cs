@@ -186,6 +186,12 @@ namespace OWSDatabaseMigrations
                 "        AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat', 'highestsavesequence')) " +
                 "    OR (table_name = 'characterowners' AND column_name IN ('sequencedsaves', 'previousownersequencedsaves')))",
 
+            // With a SaveSeq, every reward claim writes these columns and UpdateCharacterData reads them; without them
+            // each one fails.
+            ["SamsaraUpdates/AddQuestClaimSaveSeq_2026-12-20.sql"] =
+                "SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' " +
+                "    AND table_name = 'charquests' AND column_name IN ('claimsaveseq', 'claimsaveseqowner')) = 2",
+
             // Every UpdateCharacterData that sends a SaveSeq reads these columns; without them each one fails.
             ["SamsaraUpdates/AddProgressSaveSeq_2026-12-15.sql"] =
                 "SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' " +

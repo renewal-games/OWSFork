@@ -29,6 +29,8 @@ namespace OWSData.Health
             ("characters", "inventorysaveseqowner"),
             ("characters", "progresssaveseq"),      // AddProgressSaveSeq_2026-12-15.sql, read by every UpdateCharacterData that sends a SaveSeq
             ("characters", "progresssaveseqowner"),
+            ("charquests", "claimsaveseq"),         // AddQuestClaimSaveSeq_2026-12-20.sql, used by UpdateCharacterData and CommitRewardClaim with a SaveSeq
+            ("charquests", "claimsaveseqowner"),
             ("partymutationreceipt", (string)null),
             ("partymutationregistration", (string)null),
             ("partyformcreateintent", (string)null),

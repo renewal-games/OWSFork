@@ -80,7 +80,9 @@ namespace OWSData.Repositories.Interfaces
         // Characters.ProgressSaveSeq / ProgressSaveSeqOwner with the same owner rules: they are skipped together
         // when the same owner already wrote them with a higher saveSeq (the same saveSeq again is written), and
         // otherwise written and the saveSeq stored with its owner. A bag-only save never moves that order, so
-        // a combined save it superseded still writes its quests and stats.
+        // a combined save it superseded still writes its quests and stats. Neither does a reward claim, but the quest
+        // rows it wrote keep its saveSeq (CharQuests.ClaimSaveSeq / ClaimSaveSeqOwner), and a combined save that claim
+        // outranks skips those rows only.
         // saveOrder orders the quests and stats per key as in UpdateCharacterStats, after that check: a save it lets
         // through still leaves alone a key that a newer save (a standalone one, say) already wrote. A token without
         // sequencedSaves orders its combined saves and reward claims among themselves by saveSeq, not by receipt, so
@@ -93,7 +95,8 @@ namespace OWSData.Repositories.Interfaces
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null, SaveOrder saveOrder = null);
         // A dialogue reward claim: the whole bag, quest rows and one custom data field in one transaction, all or
         // nothing. expectedRevision is required and every bag refusal (revision_required, superseded, stale_revision)
-        // refuses the whole claim. operationId makes a retry safe: a committed claim replays its stored result.
+        // refuses the whole claim. It is also "superseded" when a newer combined save already wrote its quests and stats.
+        // operationId makes a retry safe: a committed claim replays its stored result.
         // saveOrder orders the quest rows as in UpdateCharacterQuests; "save_sequence_required" refuses the whole claim,
         // and so does "quest_superseded" when a newer save of the token already wrote one of the claim's quest rows. That
         // refusal is recorded under operationId and replayed to a retry, which would otherwise be received after the save

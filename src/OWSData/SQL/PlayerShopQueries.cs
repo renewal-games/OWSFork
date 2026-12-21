@@ -48,8 +48,7 @@ namespace OWSData.SQL
         public static readonly string GetCharInventoryIDByCharacterID = @"SELECT CI.CharInventoryID
                 FROM CharInventory CI
                 WHERE CI.CharacterID = @CharacterID
-                  AND CI.CustomerGUID = @CustomerGUID
-                LIMIT 1";
+                  AND CI.CustomerGUID = @CustomerGUID";
 
         public static readonly string DeleteInventoryItemsByInventoryID = @"DELETE FROM CharInventoryItems
                 WHERE CharInventoryID = @CharInventoryID AND CustomerGUID = @CustomerGUID";
