@@ -67,6 +67,11 @@ namespace OWSData.SQL
                 (OperationId, CustomerGUID, OpType, State, ResultJson)
                 VALUES (@OperationId, @CustomerGUID, @OpType, 'committed', @ResultJson)";
 
+        // A final refusal that a retry of the same OperationId must get again, such as a reward claim's "quest_superseded".
+        public static readonly string InsertRefusedOperation = @"INSERT INTO PlayerShopOperations
+                (OperationId, CustomerGUID, OpType, State, ResultJson)
+                VALUES (@OperationId, @CustomerGUID, @OpType, 'refused', @ResultJson)";
+
         // Tombstone for an operation whose reply the zone lost: every operation records its OperationId as the
         // last statement of its transaction, so once this row exists a late commit fails on the primary key.
         // No row returned = the OperationId is already taken (the operation committed).

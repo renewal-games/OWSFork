@@ -17,7 +17,10 @@
         // (see UpdateCharacterInventoryResponse), so the bag was skipped. Quests and stats are ordered on their
         // own (Characters.ProgressSaveSeq): they are skipped, whatever this code says, when this owner already
         // saved them with a higher SaveSeq (or the owner that replaced this one saved them), and saved otherwise,
-        // except for a quest a newer reward claim wrote (CharQuests.ClaimSaveSeq), which keeps the claim's journal.
+        // except for a quest a newer reward claim wrote (CharQuests.ClaimSaveSeq), which keeps the claim's journal,
+        // and a single quest or stat that a newer save already wrote (ICharactersRepository.UpdateCharacterStats).
+        // A token claimed with SequencedSaves has only the last of these, by SaveSequence, for its quests and stats.
+        // "save_sequence_required" when a token claimed with SequencedSaves sent no SaveSequence (nothing was written).
         public string ReasonCode { get; set; } = "";
 
         // As UpdateCharacterInventoryResponse.InventorySaveSeq, for the bag half.

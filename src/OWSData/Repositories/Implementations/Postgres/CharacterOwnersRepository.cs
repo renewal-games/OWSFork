@@ -34,21 +34,25 @@ namespace OWSData.Repositories.Implementations.Postgres
         internal const string LockCharacterSql = @"SELECT CharacterID FROM Characters
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID FOR UPDATE";
 
-        private const string CurrentOwnerSql = @"SELECT OwnerToken,
+        private const string CurrentOwnerSql = @"SELECT OwnerToken, SequencedSaves,
                     COALESCE(LastConfirmedAt > NOW() - make_interval(secs => @LeaseSeconds), false) AS IsLive,
                     COALESCE(PreviousOwnerUntil > NOW(), false) AS IsHandingOver
                 FROM CharacterOwners
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID FOR UPDATE";
 
-        // The new owner counts as confirmed from its claim, so a later claim hands over from it too.
+        // The new owner counts as confirmed from its claim, so a later claim hands over from it too. A token's save mode
+        // (SequencedSaves) is set by its claim and moves with it to PreviousOwnerSequencedSaves when it is replaced, so it
+        // never changes while the token can still save (issue #247).
         private const string SetOwnerSql = @"INSERT INTO CharacterOwners (CustomerGUID, CharacterID, OwnerToken, MapInstanceID, ClaimKind, ClaimedAt,
-                    LastConfirmedAt, PreviousOwnerToken, PreviousOwnerUntil)
+                    LastConfirmedAt, PreviousOwnerToken, PreviousOwnerUntil, SequencedSaves, PreviousOwnerSequencedSaves)
                 VALUES (@CustomerGUID, @CharacterID, @OwnerToken, @MapInstanceID, @ClaimKind, NOW(), NOW(), @PreviousOwnerToken,
-                    CASE WHEN @PreviousOwnerToken::uuid IS NULL THEN NULL ELSE NOW() + make_interval(secs => @HandoverSeconds) END)
+                    CASE WHEN @PreviousOwnerToken::uuid IS NULL THEN NULL ELSE NOW() + make_interval(secs => @HandoverSeconds) END,
+                    @SequencedSaves, @PreviousOwnerSequencedSaves)
                 ON CONFLICT (CustomerGUID, CharacterID) DO UPDATE SET OwnerToken = EXCLUDED.OwnerToken,
                     MapInstanceID = EXCLUDED.MapInstanceID, ClaimKind = EXCLUDED.ClaimKind, ClaimedAt = EXCLUDED.ClaimedAt,
                     LastConfirmedAt = EXCLUDED.LastConfirmedAt, PreviousOwnerToken = EXCLUDED.PreviousOwnerToken,
-                    PreviousOwnerUntil = EXCLUDED.PreviousOwnerUntil";
+                    PreviousOwnerUntil = EXCLUDED.PreviousOwnerUntil, SequencedSaves = EXCLUDED.SequencedSaves,
+                    PreviousOwnerSequencedSaves = EXCLUDED.PreviousOwnerSequencedSaves";
 
         private const string CancelTicketSql = @"UPDATE JoinTickets SET CancelledAt = NOW()
                 WHERE TicketGUID = @TicketGUID AND CustomerGUID = @CustomerGUID AND ClaimedAt IS NULL AND CancelledAt IS NULL
@@ -94,7 +98,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // Restore runs this under the character row lock, as a claim does. The row must stay: with none, the owner check
         // passes any token. The next claim replaces the unheld token at once, since nothing is left live to hand over from.
         internal const string RevokeOwnerSql = @"UPDATE CharacterOwners SET OwnerToken = @UnheldToken, LastConfirmedAt = NULL,
-                    PreviousOwnerToken = NULL, PreviousOwnerUntil = NULL
+                    PreviousOwnerToken = NULL, PreviousOwnerUntil = NULL, SequencedSaves = FALSE, PreviousOwnerSequencedSaves = FALSE
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
 
         private sealed class ClaimedTicketRow
@@ -114,6 +118,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         private sealed class OwnerRow
         {
             public Guid OwnerToken { get; set; }
+            public bool SequencedSaves { get; set; }
             public bool IsLive { get; set; }
             public bool IsHandingOver { get; set; }
         }
@@ -130,7 +135,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             return new NpgsqlConnection(PostgresConnectionString.WithPoolDefaults(_storageOptions.Value.OWSDBConnectionString));
         }
 
-        public async Task<ClaimCharacterResult> ClaimWithTicket(Guid customerGUID, Guid ticketGUID, int mapInstanceID)
+        public async Task<ClaimCharacterResult> ClaimWithTicket(Guid customerGUID, Guid ticketGUID, int mapInstanceID, bool sequencedSaves = false)
         {
             await using DbConnection connection = CreateConnection();
             await connection.OpenAsync();
@@ -152,7 +157,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 ? CharacterClaimKind.Login
                 : CharacterClaimKind.Travel;
             ClaimCharacterResult result = await SetOwner(connection, transaction, customerGUID, ticket.CharacterID,
-                ticket.CharacterName, mapInstanceID, kind, ticket.HandoffOwnerToken);
+                ticket.CharacterName, mapInstanceID, kind, ticket.HandoffOwnerToken, sequencedSaves);
             if (result.Success)
             {
                 await transaction.CommitAsync();
@@ -160,7 +165,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             return result;
         }
 
-        public async Task<ClaimCharacterResult> ClaimByName(Guid customerGUID, string characterName, int mapInstanceID)
+        public async Task<ClaimCharacterResult> ClaimByName(Guid customerGUID, string characterName, int mapInstanceID, bool sequencedSaves = false)
         {
             await using DbConnection connection = CreateConnection();
             await connection.OpenAsync();
@@ -177,7 +182,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
 
             ClaimCharacterResult result = await SetOwner(connection, transaction, customerGUID, character.CharacterID,
-                character.CharacterName, mapInstanceID, CharacterClaimKind.Login, null);
+                character.CharacterName, mapInstanceID, CharacterClaimKind.Login, null, sequencedSaves);
             if (result.Success)
             {
                 await transaction.CommitAsync();
@@ -186,7 +191,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         }
 
         private static async Task<ClaimCharacterResult> SetOwner(DbConnection connection, DbTransaction transaction, Guid customerGUID,
-            int characterID, string characterName, int mapInstanceID, CharacterClaimKind kind, Guid? handoffOwnerToken)
+            int characterID, string characterName, int mapInstanceID, CharacterClaimKind kind, Guid? handoffOwnerToken, bool sequencedSaves)
         {
             await connection.ExecuteAsync(LockCharacterSql, new { CustomerGUID = customerGUID, CharacterID = characterID }, transaction);
             OwnerRow current = await connection.QuerySingleOrDefaultAsync<OwnerRow>(CurrentOwnerSql, new
@@ -212,7 +217,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                 MapInstanceID = mapInstanceID,
                 ClaimKind = (short)kind,
                 PreviousOwnerToken = handOver ? current.OwnerToken : (Guid?)null,
-                HandoverSeconds
+                HandoverSeconds,
+                SequencedSaves = sequencedSaves,
+                PreviousOwnerSequencedSaves = handOver && current.SequencedSaves
             }, transaction);
 
             return new ClaimCharacterResult
@@ -222,7 +229,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                 CharacterName = characterName,
                 OwnerToken = ownerToken,
                 ReplacedOwnerToken = current?.OwnerToken,
-                HandoverSeconds = handOver ? HandoverSeconds : 0
+                HandoverSeconds = handOver ? HandoverSeconds : 0,
+                SequencedSaves = sequencedSaves
             };
         }
 

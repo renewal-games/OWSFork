@@ -194,7 +194,73 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
             ActualAbilityLevel = EXCLUDED.ActualAbilityLevel,
             CustomData = EXCLUDED.CustomData";
 
-        public const string UpsertCharacterAbilitiesJson = @"
+        // Save order for the per-key stat, quest and ability upserts (issue #247). The character row lock orders these
+        // saves but not their snapshots, so a save built first that reached the lock last used to put back older values.
+        // Each row keeps the version of the save that last wrote it (owner token, the caller's SaveSequence if it sent
+        // one, and when CharacterPersistence received the save), and a save writes a key only if:
+        //  - it has no owner token (only possible while the character has no owner at all: last write wins), or
+        //  - the row has no version yet, or
+        //  - the row was written by the same token and this save is newer (below), or
+        //  - the row was written by another token that is not the current owner. The current owner's save wins over the
+        //    replaced owner's; a replaced owner's late save during the handover cannot undo a key the new owner wrote.
+        //    A new token is a new count, so a zone server that restarts (and claims again) starts its sequence afresh.
+        // Each save runs this with the character row locked, which claims take too, so the current owner cannot change
+        // between this check and the write. The version parameters are all null without an owner token, and
+        // @SaveSequence is null when the caller sent none. For a token claimed without SequencedSaves it is the SaveSeq of
+        // a combined save or reward claim instead, and null for every other save (SaveOrderForTokenUnderLock).
+        //
+        // Newer, within one token. SaveSequence is the number of the save that last wrote the row, null if it had none;
+        // HighestSaveSequence is the highest number that ever wrote it, which a save without one leaves alone:
+        //  - a number below the highest is older, also when a save without a number has written the row since;
+        //  - a number above the last writer's is newer, whatever the receipt times;
+        //  - the highest number again is that save sent again. For a SequencedSaves token (@SaveSequenced) its values are
+        //    already stored, and a changed snapshot needs a new number. For any other token it writes again, as
+        //    Characters.ProgressSaveSeq lets it, if it was received later and no unnumbered save has written the row since;
+        //  - anything else has a save without a number on one side, and is ordered by receipt.
+        private static string SaveOrderSet(string row) => $@"
+            SaveOwnerToken = CASE WHEN EXCLUDED.SaveOwnerToken IS NULL THEN {row}.SaveOwnerToken ELSE EXCLUDED.SaveOwnerToken END,
+            SaveSequence   = CASE WHEN EXCLUDED.SaveOwnerToken IS NULL THEN {row}.SaveSequence ELSE EXCLUDED.SaveSequence END,
+            SaveReceivedAt = CASE WHEN EXCLUDED.SaveOwnerToken IS NULL THEN {row}.SaveReceivedAt ELSE EXCLUDED.SaveReceivedAt END,
+            HighestSaveSequence = CASE WHEN EXCLUDED.SaveOwnerToken IS NULL THEN {row}.HighestSaveSequence
+                                       WHEN {row}.SaveOwnerToken = EXCLUDED.SaveOwnerToken
+                                       THEN GREATEST({row}.HighestSaveSequence, EXCLUDED.HighestSaveSequence)
+                                       ELSE EXCLUDED.HighestSaveSequence END
+        WHERE EXCLUDED.SaveOwnerToken IS NULL
+           OR {row}.SaveOwnerToken IS NULL
+           OR ({row}.SaveOwnerToken = EXCLUDED.SaveOwnerToken
+               AND CASE WHEN EXCLUDED.SaveSequence < {row}.HighestSaveSequence THEN false
+                        WHEN EXCLUDED.SaveSequence > {row}.SaveSequence THEN true
+                        WHEN EXCLUDED.SaveSequence = {row}.HighestSaveSequence
+                            AND (@SaveSequenced::boolean OR {row}.SaveSequence IS NULL) THEN false
+                        ELSE COALESCE({row}.SaveReceivedAt < EXCLUDED.SaveReceivedAt, true) END)
+           OR ({row}.SaveOwnerToken <> EXCLUDED.SaveOwnerToken
+               AND {row}.SaveOwnerToken IS DISTINCT FROM (SELECT CO.OwnerToken FROM CharacterOwners CO
+                   WHERE CO.CustomerGUID = {row}.CustomerGUID AND CO.CharacterID = {row}.CharacterID))";
+
+        // Whether this owner token was claimed with SequencedSaves: its saves are then ordered by SaveSequence, and one
+        // without a number is refused ("save_sequence_required"). The replaced owner of a handover keeps the mode it was
+        // claimed with. False for any other token, and for a character nobody has claimed. Run under the character row
+        // lock, which claims take before changing either column.
+        public const string OwnerTokenHasSequencedSaves = @"
+        SELECT COALESCE((SELECT CASE WHEN CO.OwnerToken = @SaveOwnerToken::uuid THEN CO.SequencedSaves
+                                     WHEN CO.PreviousOwnerToken = @SaveOwnerToken::uuid THEN CO.PreviousOwnerSequencedSaves
+                                     ELSE FALSE END
+                         FROM CharacterOwners CO
+                         WHERE CO.CustomerGUID = @CustomerGUID AND CO.CharacterID = @CharacterID), FALSE)";
+
+        // The supplied stats only; omitted ones are kept. Ordered as SaveOrderSet describes.
+        public static readonly string UpsertManyCharacterStatsOrdered = @"
+        INSERT INTO CharStats AS T (CustomerGUID, CharacterID, StatIdentifier, Value, SaveOwnerToken, SaveSequence, SaveReceivedAt,
+            HighestSaveSequence)
+        SELECT @CustomerGUID::uuid, @CharacterID, S.StatIdentifier, S.StatValue, @SaveOwnerToken::uuid, @SaveSequence::bigint,
+               @SaveReceivedAt::timestamptz, @SaveSequence::bigint
+        FROM unnest(@StatIdentifiers::varchar[], @StatValues::int[]) AS S(StatIdentifier, StatValue)
+        ON CONFLICT (CustomerGUID, CharacterID, StatIdentifier)
+        DO UPDATE SET
+            Value = EXCLUDED.Value," + SaveOrderSet("T");
+
+        // The supplied abilities only; omitted ones are kept. Ordered as SaveOrderSet describes.
+        public static readonly string UpsertCharacterAbilitiesJson = @"
         WITH abil AS (
             SELECT
                 @CustomerGUID                             ::uuid   AS customerguid,
@@ -202,26 +268,34 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
                 J->>'abilityIdTag'                                  AS abilityidtag,
                 (J->>'currentAbilityLevel')::int4                   AS currentabilitylevel,
                 (J->>'actualAbilityLevel') ::int4                   AS actualabilitylevel,
-                COALESCE(J->>'customData','')                       AS customdata
+                COALESCE(J->>'customData','')                       AS customdata,
+                @SaveOwnerToken                           ::uuid   AS saveownertoken,
+                @SaveSequence                             ::bigint AS savesequence,
+                @SaveReceivedAt                      ::timestamptz AS savereceivedat,
+                @SaveSequence                             ::bigint AS highestsavesequence
             FROM   jsonb_array_elements(@AbilitiesJson::jsonb) J
             JOIN   characters C
                    ON  C.customerguid = @CustomerGUID
                    AND C.charname     = @CharName
         )
-        INSERT INTO charabilities
+        INSERT INTO charabilities AS T
                (customerguid,
                 characterid,
                 abilityidtag,
                 currentabilitylevel,
                 actualabilitylevel,
-                customdata)
+                customdata,
+                saveownertoken,
+                savesequence,
+                savereceivedat,
+                highestsavesequence)
         SELECT  *
         FROM   abil
         ON CONFLICT (customerguid, characterid, abilityidtag)
         DO UPDATE
            SET currentabilitylevel = EXCLUDED.currentabilitylevel,
                actualabilitylevel  = EXCLUDED.actualabilitylevel,
-               customdata          = EXCLUDED.customdata;";
+               customdata          = EXCLUDED.customdata," + SaveOrderSet("T");
 
         public static readonly string AddQuestToDatabase = @"
         INSERT INTO Quest (
@@ -247,28 +321,36 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 
         // Postgres form of GenericQueries.UpdateCharacterQuest, which is T-SQL (IF EXISTS / UPDATE alias
         // FROM) and errors out here. Upserts on the CharQuests primary key, so repeat saves cannot
-        // duplicate rows.
+        // duplicate rows. Ordered as SaveOrderSet describes.
         public static readonly string UpdateCharacterQuest = @"
-        INSERT INTO CharQuests (
+        INSERT INTO CharQuests AS T (
             CustomerGUID,
             CharacterID,
             QuestIDTag,
             QuestJournalTagContainer,
-            CustomData
+            CustomData,
+            SaveOwnerToken,
+            SaveSequence,
+            SaveReceivedAt,
+            HighestSaveSequence
         )
         SELECT
             @CustomerGUID::UUID,
             C.CharacterID,
             @QuestIDTag,
             @QuestJournalTagContainer,
-            @CustomData
+            @CustomData,
+            @SaveOwnerToken::uuid,
+            @SaveSequence::bigint,
+            @SaveReceivedAt::timestamptz,
+            @SaveSequence::bigint
         FROM Characters C
         WHERE C.CharName = @CharName
         AND C.CustomerGUID = @CustomerGUID::UUID
         ON CONFLICT (CustomerGUID, CharacterID, QuestIDTag)
         DO UPDATE SET
             QuestJournalTagContainer = EXCLUDED.QuestJournalTagContainer,
-            CustomData               = EXCLUDED.CustomData";
+            CustomData               = EXCLUDED.CustomData," + SaveOrderSet("T");
 
         #endregion
 

@@ -33,12 +33,23 @@ namespace OWSCharacterPersistence.Requests.Characters
         // reply is Success with ReasonCode "superseded"; CharQuests and CharStats are skipped only when a newer
         // save of them through this request is stored (this owner's with a higher SaveSeq, or the owner's that
         // replaced this one), so a newer bag-only save does not hold them back. A newer CommitRewardClaim holds back
-        // only the quests it wrote.
+        // only the quests it wrote. For a token claimed with SequencedSaves SaveSeq orders only the bag: each quest and
+        // stat, a reward claim's quests included, is ordered by SaveSequence, and an older save still writes the ones no
+        // newer save carried.
         public long? SaveSeq { get; set; }
 
         // MapInstanceID of the zone server sending this save. The backend refuses the write if the
         // character has since been handed to a different instance. Omit for legacy callers.
         public int? ZoneInstanceID { get; set; }
+
+        // Orders CharQuests and CharStats against the token's other stat, quest and ability saves, per key; same
+        // contract as UpdateCharacterStatsRequest.SaveSequence. CharInventory is not affected: SaveSeq and ExpectedRevision
+        // guard it. Sent again after a refused bag, a save keeps its SaveSeq; it keeps its SaveSequence only if CharQuests
+        // and CharStats are unchanged, since a number already stored writes nothing. A "save_sequence_required" refusal (a SequencedSaves token sent none) writes none of the three sections.
+        public long? SaveSequence { get; set; }
+
+        // As in UpdateCharacterStatsRequest: when model binding built this request; no body can set it.
+        private readonly DateTime receivedAt = SaveClock.Next();
 
         private Guid customerGUID;
         private ICharactersRepository charactersRepository;
@@ -65,7 +76,8 @@ namespace OWSCharacterPersistence.Requests.Characters
                 long? expectedRevision = ExpectedRevision >= 0 ? ExpectedRevision : null;
                 long? saveSeq = SaveSeq > 0 ? SaveSeq : null;
                 UpdateCharacterDataResponse result = await charactersRepository.UpdateCharacterData(customerGUID, CharacterName,
-                    CharQuests, CharInventory, CharStats, OwnerToken, ZoneInstanceID, expectedRevision, economyOptions.RequireExpectedRevision, saveSeq);
+                    CharQuests, CharInventory, CharStats, OwnerToken, ZoneInstanceID, expectedRevision, economyOptions.RequireExpectedRevision,
+                    saveSeq, new SaveOrder(SaveSequence, receivedAt));
 
                 successAndErrorMessage.NewEconomyRevision = result.NewEconomyRevision;
                 successAndErrorMessage.InventorySaveSeq = result.InventorySaveSeq;
