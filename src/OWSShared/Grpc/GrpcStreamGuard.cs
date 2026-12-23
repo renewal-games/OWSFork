@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using Grpc.Core;
 using Microsoft.Extensions.Logging;
@@ -142,13 +144,34 @@ namespace OWSShared.Grpc
         /// Logs a refused stream as grpc_session_rejected, which a Grafana alert counts by Service and Reason.
         /// Reason: no_credentials, the client sent no session (a client bug); invalid_session, the session is unknown,
         /// expired, or another character's. Method is the gRPC method, and Cause says which check refused the call
-        /// (see <see cref="RejectCause"/>), or "unclassified" when the caller does not say.
+        /// (see <see cref="RejectCause"/>), or "unclassified" when the caller does not say. Session is
+        /// <see cref="SessionTag"/>, so one client retrying with a dead session can be told apart from many players.
         /// </summary>
         public static void LogRejected(ServerCallContext context, string service, RejectCause? cause = null)
         {
             string reason = TryReadCredentials(context, out _, out _) ? "invalid_session" : "no_credentials";
-            Log.Warning("grpc_session_rejected {Service} {Reason} {Method} {Cause}",
-                service, reason, context.Method, cause.HasValue ? CauseLabel(cause.Value) : "unclassified");
+            Log.Warning("grpc_session_rejected {Service} {Reason} {Method} {Cause} {Session}",
+                service, reason, context.Method, cause.HasValue ? CauseLabel(cause.Value) : "unclassified", SessionTag(context));
+        }
+
+        /// <summary>No usable usersessionguid metadata, so there is no session to tag.</summary>
+        public const string NoSessionTag = "none";
+
+        /// <summary>
+        /// A stable, non-reversible tag for the call's usersessionguid: the first 8 hex characters of the SHA-256 of
+        /// the GUID's "D" form. The same session always gets the same tag, and the session GUID (a bearer credential)
+        /// never reaches the logs. <see cref="NoSessionTag"/> when the header is missing or not a GUID.
+        /// </summary>
+        public static string SessionTag(ServerCallContext context)
+        {
+            Guid userSessionGuid = ReadGuid(context, UserSessionGuidHeader);
+            if (userSessionGuid == Guid.Empty)
+            {
+                return NoSessionTag;
+            }
+
+            byte[] digest = SHA256.HashData(Encoding.ASCII.GetBytes(userSessionGuid.ToString("D")));
+            return Convert.ToHexString(digest, 0, 4).ToLowerInvariant();
         }
 
         /// <summary>Which session check refused a call. Logged as the Cause of grpc_session_rejected.</summary>
@@ -160,10 +183,15 @@ namespace OWSShared.Grpc
             CustomerMismatch,
             /// <summary>No session matches the metadata: it never existed, was logged out, or has expired.</summary>
             SessionMissingOrExpired,
-            /// <summary>The session is live but its selected character is not the one the request names.</summary>
+            /// <summary>
+            /// The session is live but its selected character is not the one the request names, or (chat, mid-stream)
+            /// no longer the one the stream speaks as.
+            /// </summary>
             CharacterMismatch,
             /// <summary>The request body names no acting character (for example a leader action with no party_leader).</summary>
-            NoActor
+            NoActor,
+            /// <summary>The session is live but has no character selected, so chat has no name to speak as.</summary>
+            NoSelectedCharacter
         }
 
         public static string CauseLabel(RejectCause cause) => cause switch
@@ -173,6 +201,7 @@ namespace OWSShared.Grpc
             RejectCause.SessionMissingOrExpired => "session_missing_or_expired",
             RejectCause.CharacterMismatch => "character_mismatch",
             RejectCause.NoActor => "no_actor",
+            RejectCause.NoSelectedCharacter => "no_selected_character",
             _ => "unclassified"
         };
 

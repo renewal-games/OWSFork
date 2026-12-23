@@ -10,6 +10,7 @@ using Grpc.Core;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
+using OWSShared;
 using OWSShared.Grpc;
 
 namespace OWSChat.Service
@@ -93,22 +94,34 @@ namespace OWSChat.Service
             var me = new Client();
             if (GrpcSessionAuth.IsRequired)
             {
-                if (GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
+                GrpcSessionAuth.RejectCause? cause = null;
+                if (!GrpcSessionAuth.TryReadCredentials(context, out Guid customerGuid, out Guid userSessionGuid))
+                {
+                    cause = GrpcSessionAuth.RejectCause.NoCredentials;
+                }
+                else
                 {
                     var session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid);
                     me.Name = session?.SelectedCharacterName?.Trim();
                     me.UserGuid = session?.UserGuid;
                     me.CustomerGuid = customerGuid;
                     me.UserSessionGuid = userSessionGuid;
+
+                    if (!me.UserGuid.HasValue)
+                        cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
+                    else if (string.IsNullOrEmpty(me.Name))
+                        cause = GrpcSessionAuth.RejectCause.NoSelectedCharacter;
                 }
 
-                if (!me.UserGuid.HasValue || string.IsNullOrEmpty(me.Name))
-                    throw RejectSession(context);
+                if (cause.HasValue)
+                    throw RejectSession(context, cause.Value);
             }
 
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
-            Task<bool> sessionCheck = me.UserSessionGuid.HasValue ? CheckSessionLifetime(me, lifetime) : Task.FromResult(false);
-            bool invalidSession;
+            Task<GrpcSessionAuth.RejectCause?> sessionCheck = me.UserSessionGuid.HasValue
+                ? CheckSessionLifetime(me, lifetime)
+                : Task.FromResult<GrpcSessionAuth.RejectCause?>(null);
+            GrpcSessionAuth.RejectCause? invalidSession;
             try
             {
                 await RouteChat(requestStream, responseStream, me, context.CancellationToken, lifetime.Token);
@@ -123,8 +136,8 @@ namespace OWSChat.Service
                 invalidSession = await sessionCheck;
             }
 
-            if (invalidSession)
-                throw RejectSession(context);
+            if (invalidSession.HasValue)
+                throw RejectSession(context, invalidSession.Value);
         }
 
         private async Task RouteChat(IAsyncStreamReader<ClientMessage> requestStream,
@@ -182,7 +195,11 @@ namespace OWSChat.Service
             }
         }
 
-        private async Task<bool> CheckSessionLifetime(Client client, CancellationTokenSource lifetime)
+        /// <summary>
+        /// Re-reads the stream's session every SessionRecheckInterval. Returns why the session stopped matching the
+        /// stream after cancelling it, or null when the stream ended first.
+        /// </summary>
+        private async Task<GrpcSessionAuth.RejectCause?> CheckSessionLifetime(Client client, CancellationTokenSource lifetime)
         {
             CancellationToken cancellationToken = lifetime.Token;
             try
@@ -205,23 +222,27 @@ namespace OWSChat.Service
                     }
 
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (session != null && session.UserGuid == client.UserGuid &&
-                        string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+                    GrpcSessionAuth.RejectCause cause;
+                    if (session == null || session.UserGuid != client.UserGuid)
+                        cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
+                    else if (!string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+                        cause = GrpcSessionAuth.RejectCause.CharacterMismatch;
+                    else
                         continue;
 
                     lifetime.Cancel();
-                    return true;
+                    return cause;
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                return false;
+                return null;
             }
         }
 
-        private static RpcException RejectSession(ServerCallContext context)
+        private static RpcException RejectSession(ServerCallContext context, GrpcSessionAuth.RejectCause cause)
         {
-            GrpcSessionAuth.LogRejected(context, "chat");
+            GrpcSessionAuth.LogRejected(context, "chat", cause);
             return new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
         }
 
@@ -259,6 +280,20 @@ namespace OWSChat.Service
 
             var messageType = incoming.MesssageType;
             var recipientName = incoming.Chat.RecipientName?.Trim();
+
+            // proto3 enums are open: a crafted frame can carry any integer. Unreal clients narrow the type to
+            // uint8 (260 arrives as 4, Whisper), so an undeclared value would reach everyone styled as another
+            // channel. Only route declared channels.
+            if (!Enum.IsDefined(messageType))
+            {
+                sender.Outbox.Writer.TryWrite(new ServerMessage
+                {
+                    MessageType = ChatType.MessageTypeGeneral,
+                    PlayerName = "[Server]",
+                    Chat = new ServerMessageChat { Now = DateTime.UtcNow.ToString("O"), Text = "Unknown chat channel." }
+                });
+                return;
+            }
 
             if (messageType == ChatType.MessageTypeWhisper && string.IsNullOrWhiteSpace(recipientName))
                 return;
@@ -351,19 +386,21 @@ namespace OWSChat.Service
 
             foreach (var client in _clients.Values)
             {
-                if (groupMembers != null && (client.CustomerGuid != sender.CustomerGuid || !groupMembers.Contains(client.Name)))
-                    continue;
-
-                if (messageType == ChatType.MessageTypeWhisper)
+                // Every channel names its audience; a channel without a case here reaches no one.
+                bool deliver = messageType switch
                 {
-                    bool toSender = string.Equals(client.Name, sender.Name, StringComparison.Ordinal);
-                    bool toTarget = string.Equals(client.Name, recipientName, StringComparison.Ordinal);
+                    ChatType.MessageTypeGeneral or ChatType.MessageTypeTrade => true,
+                    ChatType.MessageTypeParty or ChatType.MessageTypeGuild =>
+                        client.CustomerGuid == sender.CustomerGuid && groupMembers.Contains(client.Name),
+                    ChatType.MessageTypeWhisper =>
+                        client.CustomerGuid == sender.CustomerGuid
+                        && (string.Equals(client.Name, sender.Name, StringComparison.Ordinal)
+                            || string.Equals(client.Name, recipientName, StringComparison.Ordinal)),
+                    _ => false
+                };
 
-                    if (!toSender && !toTarget)
-                        continue;
-                }
-
-                client.Outbox.Writer.TryWrite(outgoing);
+                if (deliver)
+                    client.Outbox.Writer.TryWrite(outgoing);
             }
         }
 
@@ -387,7 +424,7 @@ namespace OWSChat.Service
                 SenderName = sender.Name,
                 SenderUserGUID = sender.UserGuid,
                 TargetName = messageType == ChatType.MessageTypeWhisper ? recipientName : null,
-                Message = text.Length > 2000 ? text.Substring(0, 2000) : text,
+                Message = TextTruncation.Truncate(text, 2000),
                 Dropped = dropped
             });
         }

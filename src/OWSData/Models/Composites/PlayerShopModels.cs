@@ -90,8 +90,11 @@ namespace OWSData.Models.Composites
         public int CharacterID { get; set; }
         public long ExpectedRevision { get; set; }
         public Guid? OwnerToken { get; set; }
-        // Juri this side hands to the other; the backend computes both new balances from the locked rows.
+        // Juri this side hands to the other.
         public int JuriGiven { get; set; }
+        // The zone's live wallet before the trade, which may hold changes not saved yet. When set, the new balance is
+        // computed from it instead of the stored gold; ExpectedRevision proves no other write landed since the zone's.
+        public long? CurrentGold { get; set; }
         public List<UpdateCharacterInventory> PostTradeInventory { get; set; } = new List<UpdateCharacterInventory>();
     }
 

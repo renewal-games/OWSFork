@@ -718,9 +718,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                     p.Add("@LastName", lastName);
                     p.Add("@Email", email);
 
-                    await Connection.ExecuteAsync(GenericQueries.UpdateUser,
+                    int rowsAffected = await Connection.ExecuteAsync(GenericQueries.UpdateUser,
                         p,
                         commandType: CommandType.Text);
+
+                    if (rowsAffected < 1)
+                    {
+                        outputObject.Success = false;
+                        outputObject.ErrorMessage = "User not found.";
+
+                        return outputObject;
+                    }
                 }
 
                 outputObject.Success = true;

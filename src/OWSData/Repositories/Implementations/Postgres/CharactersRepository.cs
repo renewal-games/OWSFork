@@ -1061,17 +1061,29 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<CharacterSaveData> GetSaveDataByCharName(Guid customerGUID, string characterName)
         {
-            CharacterSaveData outputCharacter = new CharacterSaveData();
-
             using (Connection)
             {
                 var parameters = new DynamicParameters();
                 parameters.Add("@CustomerGUID", customerGUID);
                 parameters.Add("@CharName", characterName);
 
-                outputCharacter.CharGuid = await Connection.QuerySingleOrDefaultAsync<string>(GenericQueries.GetCharGuidByCharName,
+                // CharGuid is nullable, so check for a row even when its GUID is null.
+                var outputCharacter = await Connection.QuerySingleOrDefaultAsync<CharacterSaveData>(PostgresQueries.GetCharGuidByCharName,
                     parameters,
                     commandType: CommandType.Text);
+
+                if (outputCharacter == null)
+                {
+                    return new CharacterSaveData
+                    {
+                        Success = false,
+                        ErrorMessage = "Character not found.",
+                        CharStats = Array.Empty<CharacterStat>(),
+                        CharQuests = Array.Empty<CharacterQuest>(),
+                        CharInventory = Array.Empty<CharacterInventory>(),
+                        CharCurrency = Array.Empty<CharacterCurrency>()
+                    };
+                }
 
                 outputCharacter.CharStats = await Connection.QueryAsync<CharacterStat>(GenericQueries.GetCharStatsByCharName,
                     parameters,
@@ -1088,9 +1100,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                 outputCharacter.CharCurrency = await Connection.QueryAsync<CharacterCurrency>(GenericQueries.GetCharCurrencyByCharName,
                     parameters,
                     commandType: CommandType.Text);
-            }
 
-            return outputCharacter;
+                outputCharacter.Success = true;
+                return outputCharacter;
+            }
         }
 
         public async Task<IEnumerable<GetCharStatsByCharName>> GetCharStatsByCharName(Guid customerGUID, string characterName)
@@ -1235,20 +1248,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return InventoryFail("stale_revision", character.EconomyRevision);
                 }
 
-                IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
-                    parameters,
-                    transaction: tx, commandType: CommandType.Text);
-
                 // Character creation always inserts a CharInventory row, so a missing one means the
                 // character is malformed. Reported rather than silently succeeding — a save that
-                // writes nothing and claims success is how bag loss stays invisible.
-                if (!inventoryIDs.Any())
+                // writes nothing and claims success is how bag loss stays invisible. A second row is
+                // refused too: see SingleCharInventoryID.
+                (int charInventoryID, string inventoryRefusal) = await SingleCharInventoryID(conn, tx, parameters);
+                if (inventoryRefusal != null)
                 {
                     await tx.RollbackAsync();
-                    return InventoryFail("no_inventory", character.EconomyRevision);
+                    return InventoryFail(inventoryRefusal, character.EconomyRevision);
                 }
 
-                int charInventoryID = inventoryIDs.First();
                 parameters.Add("@CharInventoryID", charInventoryID);
 
                 await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
@@ -1294,50 +1304,135 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         private sealed class SaveOrderRow
         {
-            public long SaveSeq { get; set; }
-            public Guid? SeqOwner { get; set; }
+            public long InventorySaveSeq { get; set; }
+            public Guid? InventorySaveSeqOwner { get; set; }
+            public long ProgressSaveSeq { get; set; }
+            public Guid? ProgressSaveSeqOwner { get; set; }
             public Guid? CurrentOwner { get; set; }
         }
 
-        // Null when the save may write the bag, otherwise the stored Characters.InventorySaveSeq that outranks it.
-        // Call after the stale-owner check, with the Characters row locked, so no save or claim can change the stored
-        // order before this one commits. A save without a SaveSeq does not read it at all and stays last-write-wins.
-        //
-        // A SaveSeq orders the saves of one owner token only. Two owners are never compared by SaveSeq: each zone
-        // server numbers its saves from its own counter and clock, so a new owner whose numbers start below the last
-        // owner's would otherwise have every save thrown away as "superseded" until it caught up. Owners are ordered
-        // by their claim instead:
-        // - same owner as the stored SaveSeq: superseded when this SaveSeq is not above it (equal = the same save
-        //   sent again);
-        // - the stored SaveSeq is the current owner's and this save is not: it is the replaced owner of a running
-        //   handover (the stale-owner check let nobody else through), and the owner that replaced it has already
-        //   saved a bag, so this one is older whatever its SaveSeq;
-        // - anything else is this owner's first numbered save over another owner's: it is written and starts the order.
-        private static async Task<long?> SupersedingSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
-            Guid? ownerToken, long? saveSeq)
+        // The stored save order, or null for a save without a SaveSeq, which does not read it at all and stays
+        // last-write-wins. Call after the stale-owner check, with the Characters row locked, so no save or claim can
+        // change the stored order before this one commits.
+        private static async Task<SaveOrderRow> ReadSaveOrder(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            long? saveSeq)
         {
             if (!saveSeq.HasValue)
             {
                 return null;
             }
 
-            SaveOrderRow stored = await conn.QuerySingleAsync<SaveOrderRow>(PostgresQueries.GetInventorySaveOrder,
+            return await conn.QuerySingleAsync<SaveOrderRow>(PostgresQueries.GetSaveOrder,
+                new { CustomerGUID = customerGUID, CharacterID = characterID },
+                transaction: tx, commandType: CommandType.Text);
+        }
+
+        // Null when the save may write the part of the character one stored (SaveSeq, owner) pair orders, otherwise
+        // the stored SaveSeq that outranks it. Characters.InventorySaveSeq orders bags; ProgressSaveSeq orders the
+        // quests and stats of UpdateCharacterData. Null too when order is null (the save sent no SaveSeq).
+        //
+        // A SaveSeq orders the saves of one owner token only. Two owners are never compared by SaveSeq: each zone
+        // server numbers its saves from its own counter and clock, so a new owner whose numbers start below the last
+        // owner's would otherwise have every save thrown away as "superseded" until it caught up. Owners are ordered
+        // by their claim instead:
+        // - same owner as the stored SaveSeq: superseded when this SaveSeq is below it, and also when equal if
+        //   resendSupersedes (for the bag, equal = the same save sent again);
+        // - the stored SaveSeq is the current owner's and this save is not: it is the replaced owner of a running
+        //   handover (the stale-owner check let nobody else through), and the owner that replaced it has already
+        //   saved this part, so this one is older whatever its SaveSeq;
+        // - anything else is this owner's first numbered save over another owner's: it is written and starts the order.
+        private static long? Superseding(SaveOrderRow order, Guid? ownerToken, long? saveSeq, long storedSeq, Guid? storedOwner,
+            bool resendSupersedes)
+        {
+            if (order == null || !saveSeq.HasValue)
+            {
+                return null;
+            }
+
+            if (storedOwner == ownerToken)
+            {
+                bool older = resendSupersedes ? saveSeq.Value <= storedSeq : saveSeq.Value < storedSeq;
+                return older ? storedSeq : null;
+            }
+
+            bool replacedOwnerAfterCurrentOwnerSaved = storedOwner.HasValue && storedOwner == order.CurrentOwner;
+            return replacedOwnerAfterCurrentOwnerSaved ? storedSeq : null;
+        }
+
+        private static long? SupersedingBag(SaveOrderRow order, Guid? ownerToken, long? saveSeq) =>
+            Superseding(order, ownerToken, saveSeq, order?.InventorySaveSeq ?? 0, order?.InventorySaveSeqOwner, resendSupersedes: true);
+
+        // Quests and stats are upserts, so the same SaveSeq sent again (a resend after a refused bag) writes the same
+        // values and is let through.
+        private static long? SupersedingProgress(SaveOrderRow order, Guid? ownerToken, long? saveSeq) =>
+            Superseding(order, ownerToken, saveSeq, order?.ProgressSaveSeq ?? 0, order?.ProgressSaveSeqOwner, resendSupersedes: false);
+
+        private sealed class QuestClaimOrderRow
+        {
+            public string QuestIDTag { get; set; }
+            public long ClaimSaveSeq { get; set; }
+            public Guid? ClaimSaveSeqOwner { get; set; }
+        }
+
+        // The quests a reward claim wrote that outrank this combined save, so it must not put their journals back. An
+        // equal SaveSeq is outranked too, as for the bag the claim wrote: a combined save is never a claim's resend.
+        private static async Task<HashSet<string>> QuestsClaimedAfter(DbConnection conn, DbTransaction tx, Guid customerGUID,
+            int characterID, SaveOrderRow order, Guid? ownerToken, long? saveSeq)
+        {
+            if (order == null)
+            {
+                return new HashSet<string>();
+            }
+
+            IEnumerable<QuestClaimOrderRow> claimed = await conn.QueryAsync<QuestClaimOrderRow>(PostgresQueries.GetQuestClaimOrders,
                 new { CustomerGUID = customerGUID, CharacterID = characterID },
                 transaction: tx, commandType: CommandType.Text);
 
-            if (stored.SeqOwner == ownerToken)
+            return claimed
+                .Where(row => Superseding(order, ownerToken, saveSeq, row.ClaimSaveSeq, row.ClaimSaveSeqOwner, resendSupersedes: true).HasValue)
+                .Select(row => row.QuestIDTag)
+                .ToHashSet();
+        }
+
+        // Records a claim's SaveSeq and owner on the quest rows it just wrote.
+        private static async Task StoreQuestClaimSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq, IEnumerable<UpdateCharacterQuest> quests)
+        {
+            if (!saveSeq.HasValue)
             {
-                return saveSeq.Value <= stored.SaveSeq ? stored.SaveSeq : null;
+                return;
             }
 
-            bool replacedOwnerAfterCurrentOwnerSaved = stored.SeqOwner.HasValue && stored.SeqOwner == stored.CurrentOwner;
-            return replacedOwnerAfterCurrentOwnerSaved ? stored.SaveSeq : null;
+            await conn.ExecuteAsync(PostgresQueries.SetQuestClaimOrder,
+                new
+                {
+                    CustomerGUID = customerGUID,
+                    CharacterID = characterID,
+                    OwnerToken = ownerToken,
+                    SaveSeq = saveSeq.Value,
+                    QuestIDTags = quests.Select(quest => quest.QuestIDTag).ToArray()
+                },
+                transaction: tx, commandType: CommandType.Text);
         }
+
+        // Null when the save may write the bag, otherwise the stored Characters.InventorySaveSeq that outranks it.
+        private static async Task<long?> SupersedingSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq) =>
+            SupersedingBag(await ReadSaveOrder(conn, tx, customerGUID, characterID, saveSeq), ownerToken, saveSeq);
 
         // Records the SaveSeq of a bag that was just written and the owner that sent it, in the same transaction: a
         // save that rolls back or whose bag is refused leaves the stored order alone, so the caller can send that
         // SaveSeq again.
-        private static async Task StoreSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+        private static Task StoreSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq) =>
+            StoreSaveOrder(PostgresQueries.SetInventorySaveOrder, conn, tx, customerGUID, characterID, ownerToken, saveSeq);
+
+        // As StoreSaveSeq, for quests and stats UpdateCharacterData just wrote.
+        private static Task StoreProgressSaveSeq(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, long? saveSeq) =>
+            StoreSaveOrder(PostgresQueries.SetProgressSaveOrder, conn, tx, customerGUID, characterID, ownerToken, saveSeq);
+
+        private static async Task StoreSaveOrder(string sql, DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
             Guid? ownerToken, long? saveSeq)
         {
             if (!saveSeq.HasValue)
@@ -1345,7 +1440,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 return;
             }
 
-            await conn.ExecuteAsync(PostgresQueries.SetInventorySaveOrder,
+            await conn.ExecuteAsync(sql,
                 new { CustomerGUID = customerGUID, CharacterID = characterID, OwnerToken = ownerToken, SaveSeq = saveSeq.Value },
                 transaction: tx, commandType: CommandType.Text);
         }
@@ -1398,9 +1493,10 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             // One transaction for all three sections. These used to be three separate saves (quests
             // auto-committing one row at a time), so a failure part-way left a mix of old and new state.
-            // The one deliberate exception is the economy revision guard: a stale or revision-less bag
-            // is skipped while quests and stats still commit, as when the bag was its own save, so a
-            // shop transaction racing the autosave does not also cost the player their progress.
+            // The deliberate exceptions: a stale or revision-less bag is skipped while quests and stats
+            // still commit, as when the bag was its own save, so a shop transaction racing the autosave
+            // does not also cost the player their progress; and with a SaveSeq the bag and the quests and
+            // stats are each skipped when a newer save already wrote them (see below).
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
             using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -1445,11 +1541,18 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
-                // A superseded bag (see UpdateCharacterInventory) is skipped like a refused one, and for the
-                // same reason quests and stats still commit: InventorySaveSeq orders bags only, and the save
-                // that moved it past this one may have been a bag-only save that carried no quests or stats.
-                // It is not a failure, so Success stays true. revision_required is decided first, as the
-                // request layer does for UpdateCharacterInventory.
+                // The bag and the quests and stats are ordered separately. A superseded bag (see
+                // UpdateCharacterInventory) is skipped like a refused one; it is not a failure, so Success stays
+                // true. Quests and stats follow Characters.ProgressSaveSeq instead of InventorySaveSeq: the save
+                // that moved InventorySaveSeq past this one may have been a bag-only save that carried no quests
+                // or stats, and this save's are then still the newest. When a newer combined save has already
+                // written them, this one's are skipped too, or level, stats and quest state would go back to this
+                // older snapshot. revision_required is decided first, as the request layer does for
+                // UpdateCharacterInventory.
+                SaveOrderRow saveOrder = await ReadSaveOrder(conn, tx, customerGUID, character.CharacterID, saveSeq);
+                long? progressSupersededBy = SupersedingProgress(saveOrder, ownerToken, saveSeq);
+                bool writeProgress = !progressSupersededBy.HasValue;
+
                 string bagRefusal = null;
                 long? supersededBy = null;
                 if (expectedRevision == null && requireExpectedRevision)
@@ -1458,7 +1561,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
                 else
                 {
-                    supersededBy = await SupersedingSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                    supersededBy = SupersedingBag(saveOrder, ownerToken, saveSeq);
                     if (!supersededBy.HasValue && expectedRevision.HasValue && expectedRevision.Value != character.EconomyRevision)
                     {
                         bagRefusal = "stale_revision";
@@ -1466,32 +1569,35 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
                 bool writeBag = bagRefusal == null && !supersededBy.HasValue;
 
-                foreach (UpdateCharacterQuest quest in updateCharacterQuests)
+                if (writeProgress)
                 {
-                    var p = new DynamicParameters();
-                    p.Add("@CustomerGUID", customerGUID);
-                    p.Add("@CharName", characterName);
-                    p.Add("@QuestIDTag", quest.QuestIDTag);
-                    p.Add("@QuestJournalTagContainer", quest.QuestJournalTagContainer);
-                    p.Add("@CustomData", quest.CustomData);
+                    // A newer reward claim wrote only its own quests, so it holds back those rows and nothing else.
+                    HashSet<string> claimedQuests = await QuestsClaimedAfter(conn, tx, customerGUID, character.CharacterID,
+                        saveOrder, ownerToken, saveSeq);
 
-                    await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text);
+                    foreach (UpdateCharacterQuest quest in updateCharacterQuests.Where(q => !claimedQuests.Contains(q.QuestIDTag)))
+                    {
+                        var p = new DynamicParameters();
+                        p.Add("@CustomerGUID", customerGUID);
+                        p.Add("@CharName", characterName);
+                        p.Add("@QuestIDTag", quest.QuestIDTag);
+                        p.Add("@QuestJournalTagContainer", quest.QuestJournalTagContainer);
+                        p.Add("@CustomData", quest.CustomData);
+
+                        await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text);
+                    }
                 }
 
                 long newRevision = character.EconomyRevision;
                 if (writeBag)
                 {
-                    IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
-                        parameters,
-                        transaction: tx, commandType: CommandType.Text);
-
-                    if (!inventoryIDs.Any())
+                    (int charInventoryID, string inventoryRefusal) = await SingleCharInventoryID(conn, tx, parameters);
+                    if (inventoryRefusal != null)
                     {
                         await tx.RollbackAsync();
-                        return CharacterDataFail("no_inventory");
+                        return CharacterDataFail(inventoryRefusal);
                     }
 
-                    int charInventoryID = inventoryIDs.First();
                     parameters.Add("@CharInventoryID", charInventoryID);
 
                     await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
@@ -1510,13 +1616,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                     }
                 }
 
-                var statParameters = new DynamicParameters();
-                statParameters.Add("@CustomerGUID", customerGUID);
-                statParameters.Add("@CharName", characterName);
-                statParameters.Add("@StatIdentifiers", updateCharacterStats.Select(s => s.StatIdentifier).ToArray(), dbType: DbType.Object, direction: ParameterDirection.Input);
-                statParameters.Add("@StatValues", updateCharacterStats.Select(s => s.Value).ToArray(), dbType: DbType.Object, direction: ParameterDirection.Input);
+                if (writeProgress)
+                {
+                    var statParameters = new DynamicParameters();
+                    statParameters.Add("@CustomerGUID", customerGUID);
+                    statParameters.Add("@CharName", characterName);
+                    statParameters.Add("@StatIdentifiers", updateCharacterStats.Select(s => s.StatIdentifier).ToArray(), dbType: DbType.Object, direction: ParameterDirection.Input);
+                    statParameters.Add("@StatValues", updateCharacterStats.Select(s => s.Value).ToArray(), dbType: DbType.Object, direction: ParameterDirection.Input);
 
-                await conn.ExecuteAsync(GenericQueries.UpsertManyCharacterStats, statParameters, transaction: tx, commandType: CommandType.Text);
+                    await conn.ExecuteAsync(GenericQueries.UpsertManyCharacterStats, statParameters, transaction: tx, commandType: CommandType.Text);
+                    await StoreProgressSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
+                }
 
                 await tx.CommitAsync();
                 return new UpdateCharacterDataResponse
@@ -1590,7 +1700,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return CharacterDataFail("revision_required");
                 }
 
-                if (await SupersedingSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq) != null)
+                // The quests have their own order: a newer combined save whose bag was refused has stored its quests
+                // but not its bag, so the bag order alone would let this claim put them back.
+                SaveOrderRow saveOrder = await ReadSaveOrder(conn, tx, customerGUID, character.CharacterID, saveSeq);
+                if (SupersedingBag(saveOrder, ownerToken, saveSeq).HasValue || SupersedingProgress(saveOrder, ownerToken, saveSeq).HasValue)
                 {
                     await tx.RollbackAsync();
                     return CharacterDataFail("superseded");
@@ -1604,20 +1717,18 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return stale;
                 }
 
-                IEnumerable<int> inventoryIDs = await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
-                    parameters,
-                    transaction: tx, commandType: CommandType.Text);
-                if (!inventoryIDs.Any())
+                (int charInventoryID, string inventoryRefusal) = await SingleCharInventoryID(conn, tx, parameters);
+                if (inventoryRefusal != null)
                 {
                     await tx.RollbackAsync();
-                    return CharacterDataFail("no_inventory");
+                    return CharacterDataFail(inventoryRefusal);
                 }
 
-                parameters.Add("@CharInventoryID", inventoryIDs.First());
+                parameters.Add("@CharInventoryID", charInventoryID);
                 await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
                     parameters,
                     transaction: tx, commandType: CommandType.Text);
-                await InsertInventoryItems(conn, tx, customerGUID, inventoryIDs.First(), updateCharacterInventory);
+                await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
                 await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
                 long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevisionByName,
                     parameters,
@@ -1633,6 +1744,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     p.Add("@CustomData", quest.CustomData);
                     await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text);
                 }
+                await StoreQuestClaimSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq, updateCharacterQuests);
 
                 await conn.ExecuteAsync(PostgresQueries.AddOrUpdateCharacterCustomDataField,
                     new
@@ -1673,6 +1785,27 @@ namespace OWSData.Repositories.Implementations.Postgres
         }
 
         private const string RewardClaimOpType = "RewardClaim";
+
+        // The CharInventory row a whole-bag save may replace, or the reason code for refusing the save.
+        // The bag is loaded (PostgresQueries.GetCharInventoryByCharName) from the items of every CharInventory
+        // row the character has, but a save deletes and re-inserts one row's items. With two rows, the save
+        // would write both rows' items into one and keep the other row's originals, so they would load twice
+        // at the next login. Until load and save are scoped per CharInventoryID (a storage inventory, for
+        // example), a character with more than one row is refused.
+        private static async Task<(int CharInventoryID, string Refusal)> SingleCharInventoryID(DbConnection conn, DbTransaction tx,
+            DynamicParameters charNameParameters)
+        {
+            List<int> inventoryIDs = (await conn.QueryAsync<int>(GenericQueries.GetCharInventoryIDByCharName,
+                charNameParameters,
+                transaction: tx, commandType: CommandType.Text)).AsList();
+
+            return inventoryIDs.Count switch
+            {
+                0 => (0, "no_inventory"),
+                1 => (inventoryIDs[0], null),
+                _ => (0, "multiple_inventories")
+            };
+        }
 
         private static UpdateCharacterDataResponse CharacterDataFail(string reasonCode) =>
             new UpdateCharacterDataResponse

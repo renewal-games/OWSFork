@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,8 +14,6 @@ using OWSShared.Grpc;
 using OWSTests.Grpc;
 using OWSShared.Implementations;
 using PartyServiceApp.Protos;
-using Serilog;
-using Serilog.Core;
 using Serilog.Events;
 using Xunit;
 
@@ -287,9 +286,9 @@ namespace OWSTests.Party
             Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
             log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", expectedCause);
 
-            // Traffic that had already reached the closed registration is dropped, not written to its stream.
-            await staleClient.WriteAsync(Ask(asker, name)).WaitAsync(timeout);
-            await staleClient.WriteAsync(Ask(asker, name), rosterUpdate: true).WaitAsync(timeout);
+            // Traffic that had already reached the closed registration is refused, not written to its stream.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => staleClient.WriteAsync(Ask(asker, name)).WaitAsync(timeout));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => staleClient.WriteAsync(Ask(asker, name), rosterUpdate: true).WaitAsync(timeout));
             Assert.Single(staleWriter.Written);
 
             // The stale stream's cleanup leaves the replacement registered and receiving.
@@ -385,8 +384,11 @@ namespace OWSTests.Party
             string name = "Refresh-" + Guid.NewGuid().ToString("N");
             Guid user = Guid.NewGuid();
             Guid session = Guid.NewGuid();
+            string asker = "Asker-" + Guid.NewGuid().ToString("N");
+            Guid askerSession = Guid.NewGuid();
             ConcurrentDictionary<Guid, GetUserSession> sessions = new ConcurrentDictionary<Guid, GetUserSession>();
             sessions[session] = new GetUserSession { UserGuid = user, SelectedCharacterName = name };
+            sessions[askerSession] = new GetUserSession { UserGuid = Guid.NewGuid(), SelectedCharacterName = asker };
 
             int reads = 0;
             TaskCompletionSource refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -426,7 +428,7 @@ namespace OWSTests.Party
             TestServerCallContext context = RegisterContext(session);
             context.Headers.Add("party-snapshot-v1", "1");
             Task call = service.RegisterParty(Register(name), writer, context);
-            ClientInfo client = await WaitForRegistration(name, writer, timeout);
+            await WaitForRegistration(name, writer, timeout);
             DateTime deadline = DateTime.UtcNow + timeout;
             while (writer.Written.Count == 0)
             {
@@ -444,7 +446,7 @@ namespace OWSTests.Party
             Task refreshing = PartyService.BroadcastPartyUpdate(update.PartyMembers, update);
             await refreshStarted.Task.WaitAsync(timeout);
             Task queued = PartyService.BroadcastPartyUpdate(update.PartyMembers, update);
-            Task queuedAsk = client.WriteAsync(Ask("Asker", name));
+            Task queuedAsk = service.SendPartyMsg(Ask(asker, name), SessionContext(askerSession));
             await Task.Delay(100);
             Assert.False(queued.IsCompleted);
             Assert.False(queuedAsk.IsCompleted);
@@ -456,12 +458,12 @@ namespace OWSTests.Party
             log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", "session_missing_or_expired");
             await refreshCancelled.Task.WaitAsync(timeout);
 
-            // The queued broadcasts finish while the cancelled roster read is still exiting.
-            await Task.WhenAll(queued, queuedAsk).WaitAsync(timeout);
-            Assert.False(refreshing.IsCompleted);
+            // Every waiting sender finishes while the cancelled roster read is still exiting, and the ask is
+            // dropped like one to a character with no stream rather than failing the asker's action.
+            await Task.WhenAll(refreshing, queued, queuedAsk).WaitAsync(timeout);
 
             refreshExits.SetResult();
-            await refreshing.WaitAsync(timeout);
+            await Task.Delay(100);
             Assert.Single(writer.Written);
         }
 
@@ -541,6 +543,45 @@ namespace OWSTests.Party
             Assert.Empty(log.Rejections);
         }
 
+        // A zone retrying with one dead session must read as one actor, and two dead sessions as two, so the
+        // alert can count distinct sessions instead of raw refusals.
+        [Fact]
+        public async Task SessionAuthOn_Rejections_CarryAStableSessionTagPerSession()
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            (PartyService service, _) = CreateService();
+            Guid deadSession = Guid.NewGuid();
+            Guid otherDeadSession = Guid.NewGuid();
+            PartyRegister register = new PartyRegister { CustomerGuid = CustomerGuid.ToString(), UserId = "1", UserName = LeaderName };
+
+            foreach (Guid session in new[] { deadSession, deadSession, otherDeadSession })
+            {
+                TestServerCallContext context = SessionContext(session);
+                context.MethodName = "/party.PartyApp/RegisterParty";
+                await Assert.ThrowsAsync<RpcException>(() => service.RegisterParty(register, null, context));
+            }
+            await Assert.ThrowsAsync<RpcException>(() => service.SendPartyMsg(LeaderRequest(PartyAction.MessageTypeKick), SessionContext(deadSession)));
+            await Assert.ThrowsAsync<RpcException>(() => service.SendPartyMsg(LeaderRequest(PartyAction.MessageTypeKick), new TestServerCallContext()));
+
+            List<string> tags = log.Rejections.Select(e => (string)RejectionLog.Property(e, "Session")).ToList();
+            Assert.Equal(5, tags.Count);
+            Assert.Matches("^[0-9a-f]{8}$", tags[0]);
+            Assert.Equal(tags[0], tags[1]);
+            Assert.NotEqual(tags[0], tags[2]);
+            Assert.Equal(tags[0], tags[3]);
+            Assert.Equal(GrpcSessionAuth.NoSessionTag, tags[4]);
+            Assert.Equal(GrpcSessionAuth.SessionTag(SessionContext(deadSession)), tags[0]);
+
+            // The tag stands in for the session GUID, a bearer credential, which must not reach the log.
+            foreach (LogEvent rejection in log.Rejections)
+            {
+                string rendered = rejection.RenderMessage() + string.Join(" ", rejection.Properties.Values);
+                Assert.DoesNotContain(deadSession.ToString("N")[..8], rendered, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain(otherDeadSession.ToString("N")[..8], rendered, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
         private static PartyToSend LeaderRequest(PartyAction action)
         {
             PartyToSend request = new PartyToSend
@@ -594,61 +635,6 @@ namespace OWSTests.Party
 
             PartyService service = new PartyService(characters, users, new HeaderCustomerGUID(), NullLogger<PartyService>.Instance);
             return (service, repositoryCalls);
-        }
-
-        /// <summary>
-        /// Captures grpc_session_rejected events from the static Serilog logger GrpcSessionAuth.LogRejected writes to.
-        /// Safe only inside the non-parallel session-auth collection.
-        /// </summary>
-        private sealed class RejectionLog : ILogEventSink, IDisposable
-        {
-            private readonly Serilog.ILogger _previous = Log.Logger;
-            private readonly List<LogEvent> _events = new List<LogEvent>();
-
-            public RejectionLog()
-            {
-                Log.Logger = new LoggerConfiguration().MinimumLevel.Verbose().WriteTo.Sink(this).CreateLogger();
-            }
-
-            public IReadOnlyList<LogEvent> Rejections
-            {
-                get
-                {
-                    lock (_events)
-                    {
-                        return _events.FindAll(e => e.MessageTemplate.Text.StartsWith("grpc_session_rejected", StringComparison.Ordinal));
-                    }
-                }
-            }
-
-            public void Emit(LogEvent logEvent)
-            {
-                lock (_events)
-                {
-                    _events.Add(logEvent);
-                }
-            }
-
-            public void AssertSingle(string service, string reason, string method, string cause)
-            {
-                LogEvent rejection = Assert.Single(Rejections);
-                Assert.Equal(LogEventLevel.Warning, rejection.Level);
-                Assert.Equal(service, Property(rejection, "Service"));
-                Assert.Equal(reason, Property(rejection, "Reason"));
-                Assert.Equal(method, Property(rejection, "Method"));
-                Assert.Equal(cause, Property(rejection, "Cause"));
-            }
-
-            private static object Property(LogEvent logEvent, string name)
-            {
-                Assert.True(logEvent.Properties.TryGetValue(name, out LogEventPropertyValue value), $"Missing log property {name}.");
-                return Assert.IsType<ScalarValue>(value).Value;
-            }
-
-            public void Dispose()
-            {
-                Log.Logger = _previous;
-            }
         }
 
         internal sealed class SessionAuthFlag : IDisposable

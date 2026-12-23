@@ -28,9 +28,12 @@ namespace OWSCharacterPersistence.Requests.Characters
         // write most likely to land a stale bag over a shop transaction that just committed.
         public long? ExpectedRevision { get; set; }
 
-        // Order of this caller's bag saves; same contract and same counter as
-        // UpdateCharacterInventoryRequest.SaveSeq. A superseded save skips only CharInventory: quests and
-        // stats are still saved, and the reply is Success with ReasonCode "superseded".
+        // Order of this caller's saves; same contract and same counter as UpdateCharacterInventoryRequest.SaveSeq.
+        // The bag and the quests and stats are ordered separately: a superseded bag skips CharInventory and the
+        // reply is Success with ReasonCode "superseded"; CharQuests and CharStats are skipped only when a newer
+        // save of them through this request is stored (this owner's with a higher SaveSeq, or the owner's that
+        // replaced this one), so a newer bag-only save does not hold them back. A newer CommitRewardClaim holds back
+        // only the quests it wrote.
         public long? SaveSeq { get; set; }
 
         // MapInstanceID of the zone server sending this save. The backend refuses the write if the

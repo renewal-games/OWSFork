@@ -107,7 +107,8 @@ namespace OWSData.SQL
                 FROM Characters C INNER JOIN CharStats CS
                 ON C.CharName = @CharName
                   AND C.CustomerGUID = @CustomerGUID
-                WHERE CS.CharacterID = C.CharacterID";
+                WHERE CS.CharacterID = C.CharacterID
+                AND CS.CustomerGUID = @CustomerGUID";
 
         // LEFT JOIN, not INNER: Samsara keeps quest definitions in a UE DataTable, so the Quest
         // registry table is empty and an inner join returned no saved quests for anyone - the journal
@@ -120,7 +121,8 @@ namespace OWSData.SQL
                 LEFT JOIN Quest Q
                 ON Q.CustomerGUID = @CustomerGUID
                 AND Q.QuestIDTag = CQ.QuestIDTag
-                WHERE CQ.CharacterID = C.CharacterID";
+                WHERE CQ.CharacterID = C.CharacterID
+                AND CQ.CustomerGUID = @CustomerGUID";
 
         public static readonly string GetCharInventoryIDByCharName = @"SELECT CI.CharInventoryID
                 FROM Characters C INNER JOIN CharInventory CI

@@ -201,7 +201,11 @@ namespace OWSTests.Database
             public Task<GetUserSession> TryGetUserSession(Guid customerGuid, Guid userSessionGuid) =>
                 Task.FromResult(Entries.GetValueOrDefault((customerGuid, userSessionGuid)));
 
-            public Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive)
+            public Task<UserSessionGeneration> TryGetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid) => Task.FromResult(new UserSessionGeneration("current", "current"));
+
+            public Task<UserSessionGeneration> StartUserSessionGeneration(Guid customerGuid, Guid userSessionGuid, Guid? userGuid) => Task.FromResult(new UserSessionGeneration("current", "current"));
+
+            public Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive, UserSessionGeneration generation)
             {
                 Entries[(customerGuid, userSessionGuid)] = userSession;
                 LastTtl = timeToLive;

@@ -8,6 +8,7 @@ using Microsoft.Extensions.Options;
 using Npgsql;
 using OWSData.Models.Composites;
 using OWSData.Repositories.Interfaces;
+using OWSShared;
 using OWSShared.Options;
 
 namespace OWSData.Repositories.Implementations.Postgres
@@ -38,10 +39,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                     CustomerGUIDs = entries.Select(e => e.CustomerGUID).ToArray(),
                     CreateDates = entries.Select(e => DateTime.SpecifyKind(e.CreateDate, DateTimeKind.Utc)).ToArray(),
                     Channels = entries.Select(e => e.Channel).ToArray(),
-                    SenderNames = entries.Select(e => Truncate(e.SenderName, 50)).ToArray(),
+                    SenderNames = entries.Select(e => TextTruncation.Truncate(RemoveNuls(e.SenderName), 50)).ToArray(),
                     SenderUserGUIDs = entries.Select(e => e.SenderUserGUID).ToArray(),
-                    TargetNames = entries.Select(e => Truncate(e.TargetName, 50)).ToArray(),
-                    Messages = entries.Select(e => e.Message).ToArray(),
+                    TargetNames = entries.Select(e => TextTruncation.Truncate(RemoveNuls(e.TargetName), 50)).ToArray(),
+                    Messages = entries.Select(e => RemoveNuls(e.Message)).ToArray(),
                     Dropped = entries.Select(e => e.Dropped).ToArray()
                 });
         }
@@ -68,9 +69,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 });
         }
 
-        private static string Truncate(string value, int maxLength)
-        {
-            return value == null || value.Length <= maxLength ? value : value.Substring(0, maxLength);
-        }
+        // PostgreSQL rejects the entire batch if any text value contains U+0000.
+        private static string RemoveNuls(string value) => value?.Replace("\0", string.Empty);
     }
 }
