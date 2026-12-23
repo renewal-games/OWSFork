@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Grpc.Core;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -20,6 +21,85 @@ namespace OWSTests.Party
     public class PartyBroadcastFailureTests
     {
         private static readonly Guid CustomerGuid = Guid.NewGuid();
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Kick_SnapshotReadFails_RetriesOrEndsRegistration(bool persistentFailure)
+        {
+            using PartySessionAuthTests.SessionAuthFlag flag = new PartySessionAuthTests.SessionAuthFlag(false);
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
+            string removedName = "Removed" + Guid.NewGuid().ToString("N");
+            PartyToSend kick = new PartyToSend
+            {
+                CustomerGuid = CustomerGuid.ToString(),
+                PartyAction = PartyAction.MessageTypeKick,
+                PartyInfo = new PartyInfo { PartyGuid = Guid.NewGuid().ToString() }
+            };
+            kick.PartyMembers.Add(new PartyMemberInfo { CharName = "Leader" + Guid.NewGuid().ToString("N"), PartyLeader = true });
+            kick.PartyMembers.Add(new PartyMemberInfo { CharName = removedName });
+
+            int reads = 0;
+            ICharactersRepository characters = FakeRepository.Create<ICharactersRepository>((method, args) =>
+            {
+                if (method.Name == nameof(ICharactersRepository.LeaveParty))
+                {
+                    PartyToSend remaining = kick.Clone();
+                    remaining.PartyMembers.RemoveAt(1);
+                    return Task.FromResult(remaining);
+                }
+                Assert.Equal(nameof(ICharactersRepository.GetInitialPartySettings), method.Name);
+                if (++reads == 1)
+                {
+                    return Task.FromResult(kick.Clone());
+                }
+                if (reads == 2 || persistentFailure)
+                {
+                    throw new TimeoutException("Roster read failed.");
+                }
+                return Task.FromResult(new PartyToSend());
+            });
+            PartyService service = new PartyService(characters, null, new HeaderCustomerGUID(), NullLogger<PartyService>.Instance);
+            RecordingStreamWriter stream = new RecordingStreamWriter();
+            var context = new RegistrationContext(cancellation.Token);
+            context.Headers.Add("party-snapshot-v1", "1");
+            Task registration = service.RegisterParty(new PartyRegister { CustomerGuid = kick.CustomerGuid, UserName = removedName }, stream, context);
+
+            try
+            {
+                ClientInfo client = PartyService._partyClients[removedName];
+                Assert.NotNull(client.Roster);
+                Assert.Equal(PartyAction.MessageTypeInitialRestore, Assert.Single(stream.Messages).PartyAction);
+                stream.Messages.Clear();
+
+                await service.SendPartyMsg(kick, new TestServerCallContext());
+
+                if (persistentFailure)
+                {
+                    await registration.WaitAsync(TimeSpan.FromSeconds(2));
+                    Assert.False(PartyService._partyClients.ContainsKey(removedName));
+                    Assert.Empty(stream.Messages);
+                    Assert.Equal(4, reads);
+                }
+                else
+                {
+                    Assert.Equal(PartyAction.MessageTypeLeave, Assert.Single(stream.Messages).PartyAction);
+                    Assert.False(registration.IsCompleted);
+                    Assert.Equal(3, reads);
+                }
+                Assert.Null(client.Roster);
+            }
+            finally
+            {
+                cancellation.Cancel();
+                await registration;
+            }
+        }
+
+        private sealed class RegistrationContext(CancellationToken token) : TestServerCallContext
+        {
+            protected override CancellationToken CancellationTokenCore => token;
+        }
 
         [Theory]
         [InlineData(PartyAction.MessageTypeKick)]
