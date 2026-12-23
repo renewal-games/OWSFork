@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Claims;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
@@ -148,6 +149,18 @@ namespace OWSManagement.Controllers
             public string CharacterName { get; set; }
         }
 
+        private async Task<IActionResult> ValidateSanctionTarget(Guid userGuid)
+        {
+            // The role in the console cookie may predate a change to the caller's account.
+            if (Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out Guid caller) && caller == userGuid)
+                return BadRequest(Refused("You cannot manage sanctions on your own account."));
+
+            ConsoleAccountRow account = await _queries.GetAccount(CustomerGUID, userGuid);
+            if (account == null) return NotFound();
+            if (UserRoles.Rank(account.Role) >= ConsoleAuth.Rank(User)) return BadRequest(Refused("You can only sanction accounts below your own role."));
+            return null;
+        }
+
         [HttpPost]
         [Route("Account/{userGuid:guid}/Sanctions")]
         public async Task<IActionResult> AddSanction(Guid userGuid, [FromBody] SanctionInput input)
@@ -158,16 +171,28 @@ namespace OWSManagement.Controllers
             if (string.IsNullOrWhiteSpace(input.Reason)) return BadRequest(Refused("A reason is required."));
             if (input.Minutes < 0) return BadRequest(Refused("Minutes cannot be negative."));
 
-            ConsoleAccountRow account = await _queries.GetAccount(CustomerGUID, userGuid);
-            if (account == null) return NotFound();
-            if (UserRoles.Rank(account.Role) >= ConsoleAuth.Rank(User)) return BadRequest(Refused("You can only sanction accounts below your own role."));
+            IActionResult refusal = await ValidateSanctionTarget(userGuid);
+            if (refusal != null) return refusal;
+
+            List<string> online = null;
+            string offlineRecipient = null;
+            if (kind == SanctionKinds.Warn && !string.IsNullOrWhiteSpace(input.CharacterName))
+            {
+                online = (await _queries.GetOnlineCharacterNames(CustomerGUID, userGuid)).ToList();
+                if (online.Count == 0)
+                {
+                    if (await _sanctions.GetUserForCharacter(CustomerGUID, input.CharacterName) != userGuid)
+                        return BadRequest(Refused("The character does not belong to this account."));
+                    offlineRecipient = input.CharacterName;
+                }
+            }
 
             string actor = ConsoleAuth.Actor(User);
             DateTime? expiresAt = SanctionKinds.HasDuration(kind) && input.Minutes > 0 ? DateTime.UtcNow.AddMinutes(input.Minutes) : null;
             long sanctionId = await _sanctions.Add(CustomerGUID, userGuid, kind, input.Reason, input.CharacterName, expiresAt, actor, "console");
 
             Sanction issued = new Sanction { Kind = kind, Reason = input.Reason, ExpiresAt = expiresAt };
-            List<string> online = (await _queries.GetOnlineCharacterNames(CustomerGUID, userGuid)).ToList();
+            online ??= (await _queries.GetOnlineCharacterNames(CustomerGUID, userGuid)).ToList();
             int queued = 0;
             foreach (string character in online)
             {
@@ -191,9 +216,9 @@ namespace OWSManagement.Controllers
             }
 
             // An offline player sees a warning at their next login, on the character it was issued against.
-            if (kind == SanctionKinds.Warn && online.Count == 0 && !string.IsNullOrWhiteSpace(input.CharacterName))
+            if (offlineRecipient != null)
             {
-                await _zoneOps.AddCommand(CustomerGUID, null, input.CharacterName, ZoneCommandNames.Warn, Args(new { reason = input.Reason.Trim() }), actor, NextLoginLifetime);
+                await _zoneOps.AddCommand(CustomerGUID, null, offlineRecipient, ZoneCommandNames.Warn, Args(new { reason = input.Reason.Trim() }), actor, NextLoginLifetime);
                 queued++;
             }
 
@@ -207,6 +232,9 @@ namespace OWSManagement.Controllers
             Sanction sanction = await _sanctions.GetById(CustomerGUID, userGuid, sanctionId);
             if (sanction == null) return NotFound();
             if (sanction.Kind == SanctionKinds.Ban && !ConsoleAuth.HasRole(User, ConsoleAuth.Admin)) return Forbid();
+
+            IActionResult refusal = await ValidateSanctionTarget(userGuid);
+            if (refusal != null) return refusal;
 
             string actor = ConsoleAuth.Actor(User);
             if (!await _sanctions.Revoke(CustomerGUID, sanctionId, actor))
