@@ -59,6 +59,24 @@ namespace OWSTests.PublicAPI
             Assert.Equal(123, calls.TicketStart.X);
         }
 
+        // The instance was ready on the last poll but a shutdown deleted it before the handoff: the join fails normally,
+        // only the destination reservation goes, the ready instance is not treated as unstarted, and no ticket is issued.
+        [Fact]
+        public async Task HandoffRefusedByTheDestination_ReleasesTheReservationAndFailsTheJoin()
+        {
+            var (request, calls) = CreateRequest("ZoneA", callerIsZoneServer: false, role: "Player", handoffSucceeds: false);
+
+            JoinMapByCharName result = Assert.IsType<JoinMapByCharName>(Assert.IsType<OkObjectResult>(await request.Handle()).Value);
+
+            Assert.False(result.Success);
+            Assert.Equal("GetServerToConnectTo: The zone server stopped accepting players before the character joined it.", result.ErrorMessage);
+            Assert.Equal(42, calls.HandedOffInstance);
+            Assert.Equal(42, calls.ReleasedInstance);
+            Assert.Null(calls.RemovedUnstartedInstance);
+            Assert.Null(calls.TicketStart);
+            Assert.Equal(Guid.Empty, result.JoinTicket);
+        }
+
         // 503: SpinUpServerInstance found no launcher queue to take the command. 4xx: refused before publishing.
         [Theory]
         [InlineData(HttpStatusCode.ServiceUnavailable)]
@@ -146,7 +164,8 @@ namespace OWSTests.PublicAPI
         }
 
         private static (GetServerToConnectToRequest Request, Calls Calls) CreateRequest(string zoneName, bool callerIsZoneServer, string role,
-            bool needToStartupMap = false, int mapInstanceStatus = 2, Func<HttpRequestMessage, HttpResponseMessage> spinUp = null)
+            bool needToStartupMap = false, int mapInstanceStatus = 2, Func<HttpRequestMessage, HttpResponseMessage> spinUp = null,
+            bool handoffSucceeds = true)
         {
             var calls = new Calls();
             var customerGuid = Guid.NewGuid();
@@ -171,7 +190,11 @@ namespace OWSTests.PublicAPI
                         NeedToStartupMap = needToStartupMap, MapNameToStart = "ZoneA", Port = 7778
                     });
                 },
-                [nameof(ICharactersRepository.AddCharacterToMapInstanceByCharName)] = _ => Task.CompletedTask,
+                [nameof(ICharactersRepository.AddCharacterToMapInstanceByCharName)] = args =>
+                {
+                    calls.HandedOffInstance = (int)args[2];
+                    return Task.FromResult(handoffSucceeds);
+                },
                 [nameof(ICharactersRepository.CheckMapInstanceStatus)] = _ => Task.FromResult(new OWSData.Models.Tables.MapInstances { Status = 1 }),
                 [nameof(ICharactersRepository.ReleaseCharacterMapReservation)] = args =>
                 {
@@ -231,6 +254,7 @@ namespace OWSTests.PublicAPI
             public JoinTicketStart TicketStart;
             public int? ReleasedInstance;
             public int? RemovedUnstartedInstance;
+            public int? HandedOffInstance;
         }
 
         private sealed class Responder : HttpMessageHandler
