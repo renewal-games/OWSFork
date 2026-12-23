@@ -715,6 +715,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                 await conn.ExecuteAsync(PlayerShopQueries.MoveRemainingToPendingReturn,
                     new { PlayerShopID = playerShopID },
                     transaction: tx, commandType: CommandType.Text);
+                await conn.ExecuteAsync(PlayerShopQueries.UnsettleShopStillOwing,
+                    new { PlayerShopID = playerShopID, CustomerGUID = customerGUID },
+                    transaction: tx, commandType: CommandType.Text);
 
                 PlayerShopResult result = new PlayerShopResult { Success = true, PlayerShopID = playerShopID };
                 await RecordOperation(conn, tx, customerGUID, operationId, "CloseShop", result);
@@ -777,6 +780,11 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
                 if (shop == null || shop.OwnerCharacterID != input.OwnerCharacterID)
                 { await tx.RollbackAsync(); return new ClaimEscrowResult { Success = false, ReasonCode = "bad_request" }; }
+                // GetPendingClaims never lists an open shop, so this claim comes from a list read before a refund
+                // put the shop back on sale. The settlement below does not count for-sale stock: it would mark the
+                // shop 'claimed' and hide everything it owes the owner later. Not 'stale_revision': the owner's
+                // revision is current, and that code makes the zone resync it.
+                if (shop.SaleStatus == "open") { await tx.RollbackAsync(); return ClaimEscrowFail("stale"); }
 
                 CharLockRow owner = await conn.QuerySingleOrDefaultAsync<CharLockRow>(
                     PlayerShopQueries.LockCharacterForUpdate,
