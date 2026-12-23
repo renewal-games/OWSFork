@@ -91,16 +91,13 @@ namespace OWSDatabaseMigrations
 
         private static int Upgrade(string connectionString, List<SqlScript> scripts)
         {
-            // A database that predates this runner has the migrations applied but no journal.
-            // Running the manifest against it would re-execute everything, so refuse and ask
-            // for an explicit baseline. A freshly seeded database (base schema only, from
-            // .docker/postgres/setup.sql) must still migrate normally, so the sentinel is a
-            // table created by the newest fork migration, not one from the base schema.
+            // Early manifest scripts drop and recreate Characters. Refuse replay before
+            // DbUp creates a journal on an existing database.
             if (HasExistingSchemaWithoutJournal(connectionString))
             {
                 Console.Error.WriteLine(
                     "This database already has an OWS schema but no schemaversions journal. " +
-                    "Run once with --baseline (or OWS_MIGRATIONS_BASELINE=true) to adopt it, then re-run normally.");
+                    "Verify the schema is up to date before adopting it with --baseline (or OWS_MIGRATIONS_BASELINE=true).");
                 return 1;
             }
 
@@ -229,12 +226,17 @@ namespace OWSDatabaseMigrations
             using var connection = new NpgsqlConnection(connectionString);
             connection.Open();
 
-            // playershops is created by the newest migration in the manifest; keep this
-            // sentinel current when the manifest grows so the check stays meaningful.
-            using var command = new NpgsqlCommand(
-                "SELECT to_regclass('public.playershops') IS NOT NULL AND to_regclass('public.schemaversions') IS NULL",
-                connection);
-            return (bool)command.ExecuteScalar();
+            if (IsInPlace(connection, "SELECT to_regclass('public.schemaversions') IS NOT NULL"))
+            {
+                return false;
+            }
+
+            // PlayerShops indicates prior migrations. Older databases may have characters
+            // already, while setup.sql creates an empty Characters table. Check for the
+            // table separately so Postgres never tries to resolve a missing relation.
+            return IsInPlace(connection, "SELECT to_regclass('public.playershops') IS NOT NULL")
+                || (IsInPlace(connection, "SELECT to_regclass('public.characters') IS NOT NULL")
+                    && IsInPlace(connection, "SELECT EXISTS (SELECT 1 FROM public.characters)"));
         }
 
         private static string GetArg(string[] args, string name)
