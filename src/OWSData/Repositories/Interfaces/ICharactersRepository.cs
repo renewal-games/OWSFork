@@ -117,10 +117,12 @@ namespace OWSData.Repositories.Interfaces
         Task<PartyToSend> UpdatePartyExpDistribution(Guid customerGUID, Guid partyGuid, string actorCharName, string actorCharGuid, int expDistributionMode);
         Task<PartyToSend> UpdatePartyLootDistribution(Guid customerGUID, Guid partyGuid, string actorCharName, string actorCharGuid, int lootDistributionMode);
 
+        // The guild as stored, its GuildMembers read back from the database; null when the write or the read failed.
         Task<GuildToSend> CreateGuildOrAddMember(Guid customerGUID, GuildToSend guildRequest);
 
         Task<GuildToSend> GetInitialGuildSettings(Guid customerGUID, string charName);
 
+        // As CreateGuildOrAddMember: GuildMembers are the guild's own, never the request's; null when it failed.
         Task<GuildToSend> AddGuildAbilities(Guid customerGUID, GuildToSend guildInfo);
         Task<IEnumerable<CharacterAbilityDto>> GetCharacterAbilities(Guid customerGUID, string characterName);
 

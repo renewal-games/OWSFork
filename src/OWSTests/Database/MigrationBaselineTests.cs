@@ -26,6 +26,7 @@ namespace OWSTests.Database
         private const string TicketsScript = "SamsaraUpdates/AddJoinTickets_2026-10-21.sql";
         private const string OwnersScript = "SamsaraUpdates/AddCharacterOwners_2026-10-22.sql";
         private const string HandoverScript = "SamsaraUpdates/AddCharacterOwnerHandover_2026-10-22.sql";
+        private const string GuildStorageScript = "SamsaraUpdates/GuildStorageTransfers_2026-11-28.sql";
 
         private readonly PostgresTestDatabases _databases;
 
@@ -127,6 +128,36 @@ namespace OWSTests.Database
             await RunMigrations(connectionString, "--baseline");
 
             Assert.Equal(PostgresTestDatabases.ManifestScripts().OrderBy(s => s), (await Journal(connectionString)).OrderBy(s => s));
+        }
+
+        /// <summary>
+        /// Guild storage and character restores read what GuildStorageTransfers_2026-11-28.sql adds (code issue #188), and
+        /// SchemaVersionCheck requires it, so adopting a database without it must leave the script for the next run.
+        /// </summary>
+        [PostgresFact]
+        public async Task Baseline_LeavesGuildStorageScriptPending_WhenItsChangesAreMissing_AndUpgradeAppliesIt()
+        {
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            // The receipts as the script's unmerged draft made them, keyed by character: the script replaces that table.
+            await Execute(connectionString, @"
+                DROP TABLE GuildStorageTransferReceipts;
+                CREATE TABLE GuildStorageTransferReceipts (CustomerGUID UUID, CharacterID INT, TransferID UUID, RequestDigest TEXT);
+                ALTER TABLE Characters DROP COLUMN GuildStorageTransferSeq;
+                ALTER TABLE Guild DROP COLUMN StorageVersion;
+                ALTER TABLE GuildStorage DROP COLUMN GuildStorageID, DROP COLUMN InstanceId, DROP COLUMN SourceStackQuantity;");
+
+            await RunMigrations(connectionString, "--baseline");
+
+            Assert.Equal(PostgresTestDatabases.ManifestScripts().Where(s => s != GuildStorageScript).OrderBy(s => s),
+                (await Journal(connectionString)).OrderBy(s => s));
+
+            string upgrade = await RunMigrations(connectionString);
+
+            Assert.Contains("Applied 1 script(s).", upgrade);
+            Assert.Contains(GuildStorageScript, await Journal(connectionString));
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            Assert.Null(await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None));
         }
 
         /// <summary>The Steam first-login lock is in, and neither login function deletes the account's sessions.</summary>

@@ -2983,8 +2983,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
             }
-            catch (Exception ex)
+            catch (Exception)
             {
+                // Nothing to announce: guildRequest may still hold the members the caller named.
+                return null;
             }
             return guildRequest;
         }
@@ -3060,14 +3062,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                     p.Add("@CustomerGUID", customerGUID);
                     p.Add("@GuildGuid", Guid.Parse(guildInfo.GuildInfo.GuildGuid));
 
+                    guildInfo.GuildMembers.Clear();
                     guildInfo.GuildMembers.Add(await Connection.QueryAsync<GuildMemberInfo>("GetGuildMembers",
                    p,
                    commandType: CommandType.StoredProcedure));
                 }
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-
+                return null;
             }
             return guildInfo;
         }
