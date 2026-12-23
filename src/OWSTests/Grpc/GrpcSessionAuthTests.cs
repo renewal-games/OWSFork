@@ -123,7 +123,7 @@ namespace OWSTests.Grpc
             var client = new ClientInfo
             {
                 ServerStreamWriter = writer,
-                ReadCurrentRoster = () => Task.FromResult<PartyToSend>(null)
+                ReadCurrentRoster = _ => Task.FromResult<PartyToSend>(null)
             };
             await writer.WriteAsync(new PartyToSend { PartyAction = PartyAction.MessageTypeMutationCommitted });
             Assert.True(client.TryFinishSnapshot());

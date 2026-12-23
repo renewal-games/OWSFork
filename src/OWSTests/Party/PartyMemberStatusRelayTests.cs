@@ -150,7 +150,7 @@ namespace OWSTests.Party
                 Id = "A",
                 UserName = "A",
                 ServerStreamWriter = new RecordingStreamWriter(),
-                ReadCurrentRoster = () => Task.FromResult(current?.Clone())
+                ReadCurrentRoster = _ => Task.FromResult(current?.Clone())
             };
             Assert.True(client.TryFinishSnapshot());
             client.ReleaseSnapshotWriter();
