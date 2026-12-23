@@ -62,6 +62,9 @@ else
 container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Transient);
 container.Register<IChatMembershipRepository, OWSData.Repositories.Implementations.Postgres.ChatMembershipRepository>(Lifestyle.Transient);
 container.Register<IChatLogRepository, OWSData.Repositories.Implementations.Postgres.ChatLogRepository>(Lifestyle.Singleton);
+// Every repository above shares one Npgsql pool (OWS_DB_MAX_POOL_SIZE); keep chat's session lookups inside it.
+ChatService.UseDatabasePool(builder.Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName)
+    .GetValue<string>(nameof(OWSShared.Options.StorageOptions.OWSDBConnectionString)));
 
 builder.WebHost.ConfigureKestrel(options =>
 {

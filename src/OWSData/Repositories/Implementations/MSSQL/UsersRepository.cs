@@ -245,7 +245,8 @@ namespace OWSData.Repositories.Implementations.MSSQL
             return outputObject;
         }
 
-        public async Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID)
+        // Not a deployment target: the cancellation token is accepted only to keep the interface compiling.
+        public async Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID, System.Threading.CancellationToken cancellationToken = default)
         {
             GetUserSession outputObject = new GetUserSession();
 
