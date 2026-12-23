@@ -105,9 +105,10 @@ namespace OWSParty.Service
                 Id = id,
                 UserName = userName,
                 ServerStreamWriter = responseStream,
-                RegistrationCancellation = context.CancellationToken,
                 ReadCurrentRoster = usesSnapshots ? () => _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName) : null
             };
+            using var cancellation = context.CancellationToken.Register(clientInfo.EndRegistration);
+            CancellationToken ended = clientInfo.RegistrationEnded;
             context.CancellationToken.ThrowIfCancellationRequested();
             ClientInfo active = _partyClients.AddOrUpdate(userName, clientInfo, (_, current) =>
                 registrationOrder != 0 && current.RegistrationOrder > registrationOrder ? current : clientInfo);
@@ -121,15 +122,15 @@ namespace OWSParty.Service
                 PartyAction snapshotAction = PartyAction.MessageTypeInitialRestore;
                 if (mutationId.HasValue)
                 {
-                    bool committed = await _charactersRepository.ResolvePartyMutation(parsedCustomerGuid, mutationId.Value, userName);
+                    bool committed = await _charactersRepository.ResolvePartyMutation(parsedCustomerGuid, mutationId.Value, userName).WaitAsync(ended);
                     snapshotAction = committed ? PartyAction.MessageTypeMutationCommitted : PartyAction.MessageTypeMutationCanceled;
                 }
 
                 PartyToSend party;
                 do
                 {
-                    context.CancellationToken.ThrowIfCancellationRequested();
-                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName);
+                    ended.ThrowIfCancellationRequested();
+                    party = await _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName).WaitAsync(ended);
                 }
                 while (!clientInfo.TryFinishSnapshot());
 
@@ -138,37 +139,37 @@ namespace OWSParty.Service
                 {
                     party ??= new PartyToSend { CustomerGuid = parsedCustomerGuid.ToString() };
                     party.PartyAction = snapshotAction;
-                    await responseStream.WriteAsync(party);
+                    await responseStream.WriteAsync(party).WaitAsync(ended);
                 }
                 else if (party != null && party.PartyMembers.Count != 0)
                 {
-                    await responseStream.WriteAsync(party);
+                    await responseStream.WriteAsync(party).WaitAsync(ended);
                 }
 
                 if (recoversForms)
                 {
                     foreach (Guid canceled in await _charactersRepository.GetCanceledPartyFormCreates(
-                        parsedCustomerGuid, userName, registration.Value))
+                        parsedCustomerGuid, userName, registration.Value).WaitAsync(ended))
                     {
                         await responseStream.WriteAsync(new PartyToSend
                         {
                             CustomerGuid = parsedCustomerGuid.ToString(),
                             PartyAction = PartyAction.MessageTypeFormCanceled,
                             PartyInfo = new PartyInfo { PartyGuid = canceled.ToString() }
-                        });
+                        }).WaitAsync(ended);
                     }
                 }
 
                 clientInfo.ReleaseSnapshotWriter();
-                await clientInfo.RosterRefreshFailed.WaitAsync(context.CancellationToken);
+                await Task.Delay(Timeout.Infinite, ended);
             }
-            catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (ended.IsCancellationRequested)
             {
             }
             finally
             {
                 ((ICollection<KeyValuePair<string, ClientInfo>>)_partyClients).Remove(new(userName, clientInfo));
-                clientInfo.ReleaseSnapshotWriter();
+                clientInfo.EndRegistration();
             }
         }
 
@@ -399,8 +400,8 @@ namespace OWSParty.Service
 
             // Removed members go first and the authoritative roster last: the database resolves a kick target
             // by GUID or name, so a request's target name can still be a survivor, and a stream without
-            // snapshot support forwards both messages as sent. A failed write is logged in
-            // BroadcastPartyUpdate rather than thrown, so the survivor broadcast always runs.
+            // snapshot support forwards both messages as sent. Each delivery is bounded and
+            // BroadcastPartyUpdate logs failures so a stalled stream cannot block the survivors.
             await BroadcastToMembers(removedPartyMembers, removedParty);
 
             if (request.PartyAction == PartyAction.MessageTypeDismiss)
@@ -866,14 +867,15 @@ namespace OWSParty.Service
         public string UserName { get; set; }
         public IServerStreamWriter<PartyToSend> ServerStreamWriter { get; set; }
         public Func<Task<PartyToSend>> ReadCurrentRoster { get; init; }
-        internal CancellationToken RegistrationCancellation { get; init; }
-        internal Task RosterRefreshFailed => _rosterRefreshFailed.Task;
+        private static readonly TimeSpan DeliveryTimeout = TimeSpan.FromSeconds(5);
+        private readonly CancellationTokenSource _registrationEnded = new();
+        internal CancellationToken RegistrationEnded => _registrationEnded.Token;
+        internal void EndRegistration() => _registrationEnded.Cancel();
 
         // The roster this stream last received; member status relays go to these members only.
-        public PartyToSend Roster => _roster;
+        public PartyToSend Roster => RegistrationEnded.IsCancellationRequested ? null : _roster;
 
         private volatile PartyToSend _roster;
-        private readonly TaskCompletionSource _rosterRefreshFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly SemaphoreSlim _writer = new SemaphoreSlim(0, 1);
         private readonly object _snapshotLock = new object();
         private bool _snapshotDirty;
@@ -908,24 +910,24 @@ namespace OWSParty.Service
         }
 
         // Keep the writer across retries so a later broadcast cannot overtake this refresh.
-        private async Task<PartyToSend> ReadRosterWithRetry()
+        private async Task<PartyToSend> ReadRosterWithRetry(CancellationToken cancellation)
         {
             const int maxAttempts = 3;
             for (int attempt = 1; ; attempt++)
             {
                 try
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     return await ReadCurrentRoster();
                 }
-                catch (Exception) when (attempt < maxAttempts)
+                catch (Exception) when (attempt < maxAttempts && !cancellation.IsCancellationRequested)
                 {
-                    await Task.Delay(50 * attempt, RegistrationCancellation);
+                    await Task.Delay(50 * attempt, cancellation);
                 }
                 catch
                 {
                     // Stop relaying from the stale roster and end this stream so the client re-registers.
-                    SetRoster(null);
-                    _rosterRefreshFailed.TrySetResult();
+                    EndRegistration();
                     throw;
                 }
             }
@@ -942,18 +944,43 @@ namespace OWSParty.Service
                 }
             }
 
-            await _writer.WaitAsync(RegistrationCancellation);
+            // One deadline includes queueing, roster retries and the transport write. The read
+            // and write APIs cannot be cancelled, so bound the caller's wait independently.
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(RegistrationEnded);
+            budget.CancelAfter(DeliveryTimeout);
+            Task delivery = DeliverAsync(message, rosterUpdate, budget.Token);
             try
             {
-                if (RosterRefreshFailed.IsCompleted)
+                await delivery.WaitAsync(budget.Token);
+            }
+            catch (OperationCanceledException ex) when (budget.IsCancellationRequested)
+            {
+                _ = ObserveCompletionAsync(delivery);
+                if (RegistrationEnded.IsCancellationRequested)
                 {
-                    return;
+                    throw;
                 }
 
+                EndRegistration();
+                throw new TimeoutException($"Party stream delivery exceeded {DeliveryTimeout}.", ex);
+            }
+        }
+
+        private static async Task ObserveCompletionAsync(Task delivery)
+        {
+            // The transport may fault later as gRPC tears down the expired registration.
+            await delivery.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        private async Task DeliverAsync(PartyToSend message, bool rosterUpdate, CancellationToken cancellation)
+        {
+            await _writer.WaitAsync(cancellation);
+            try
+            {
                 // Party writes commit in database order, but their broadcasts can arrive out of order.
                 if (rosterUpdate && ReadCurrentRoster != null)
                 {
-                    PartyToSend current = await ReadRosterWithRetry();
+                    PartyToSend current = await ReadRosterWithRetry(cancellation);
                     if (current == null || current.PartyMembers.Count == 0)
                     {
                         message = new PartyToSend { CustomerGuid = message.CustomerGuid, PartyAction = PartyAction.MessageTypeLeave };
@@ -972,7 +999,9 @@ namespace OWSParty.Service
                     }
                 }
 
+                cancellation.ThrowIfCancellationRequested();
                 await ServerStreamWriter.WriteAsync(message);
+                cancellation.ThrowIfCancellationRequested();
                 if (rosterUpdate && ReadCurrentRoster != null)
                 {
                     SetRoster(message.PartyAction == PartyAction.MessageTypeLeave ? null : message);
@@ -980,6 +1009,7 @@ namespace OWSParty.Service
             }
             finally
             {
+                // Only the actual delivery releases the writer, even if its caller timed out.
                 _writer.Release();
             }
         }

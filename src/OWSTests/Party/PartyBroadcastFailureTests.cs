@@ -102,11 +102,14 @@ namespace OWSTests.Party
         }
 
         [Theory]
-        [InlineData(PartyAction.MessageTypeKick)]
-        [InlineData(PartyAction.MessageTypeLeave)]
-        public async Task RemovedMembersStreamFails_SurvivorsStillReceiveRoster(PartyAction action)
+        [InlineData(PartyAction.MessageTypeKick, false)]
+        [InlineData(PartyAction.MessageTypeLeave, false)]
+        [InlineData(PartyAction.MessageTypeKick, true)]
+        [InlineData(PartyAction.MessageTypeLeave, true)]
+        public async Task RemovedMembersStreamFailsOrStalls_SurvivorsStillReceiveRoster(PartyAction action, bool stalls)
         {
             using PartySessionAuthTests.SessionAuthFlag flag = new PartySessionAuthTests.SessionAuthFlag(false);
+            using CancellationTokenSource cancellation = new CancellationTokenSource();
             string suffix = Guid.NewGuid().ToString("N");
             string leaderName = "Leader" + suffix;
             string survivorName = "Survivor" + suffix;
@@ -123,6 +126,11 @@ namespace OWSTests.Party
 
             ICharactersRepository characters = FakeRepository.Create<ICharactersRepository>((method, args) =>
             {
+                if (method.Name == nameof(ICharactersRepository.GetInitialPartySettings))
+                {
+                    // No initial write on a legacy stream, so the removal is the first write.
+                    return Task.FromResult(new PartyToSend());
+                }
                 Assert.Equal(nameof(ICharactersRepository.LeaveParty), method.Name);
                 return Task.FromResult(remaining.Clone());
             });
@@ -133,7 +141,10 @@ namespace OWSTests.Party
             RecordingStreamWriter survivorStream = new RecordingStreamWriter();
             ClientInfo leader = Register(leaderName, leaderStream);
             ClientInfo survivor = Register(survivorName, survivorStream);
-            ClientInfo removed = Register(removedName, new FailingStreamWriter());
+            FailingStreamWriter removedStream = new FailingStreamWriter(stalls);
+            Task registration = service.RegisterParty(
+                new PartyRegister { CustomerGuid = CustomerGuid.ToString(), UserName = removedName },
+                removedStream, new RegistrationContext(cancellation.Token));
 
             PartyToSend request = new PartyToSend
             {
@@ -149,7 +160,7 @@ namespace OWSTests.Party
 
             try
             {
-                await service.SendPartyMsg(request, new TestServerCallContext());
+                await service.SendPartyMsg(request, new TestServerCallContext()).WaitAsync(TimeSpan.FromSeconds(8));
 
                 foreach (RecordingStreamWriter stream in new[] { leaderStream, survivorStream })
                 {
@@ -157,12 +168,68 @@ namespace OWSTests.Party
                     Assert.Equal(partyGuid, update.PartyInfo.PartyGuid);
                     Assert.Equal(new[] { leaderName, survivorName }, Names(update));
                 }
+                Assert.Equal(action, Assert.Single(removedStream.Messages).PartyAction);
+                if (stalls)
+                {
+                    await registration.WaitAsync(TimeSpan.FromSeconds(2));
+                    Assert.False(PartyService._partyClients.ContainsKey(removedName));
+                }
             }
             finally
             {
                 Unregister(leaderName, leader);
                 Unregister(survivorName, survivor);
-                Unregister(removedName, removed);
+                cancellation.Cancel();
+                await registration.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        [Fact]
+        public async Task Broadcast_WaitingForSnapshotOrRosterRead_EndsStalledRegistrations()
+        {
+            using PartySessionAuthTests.SessionAuthFlag flag = new PartySessionAuthTests.SessionAuthFlag(false);
+            using CancellationTokenSource cancellation = new();
+            string snapshotName = "Snapshot" + Guid.NewGuid().ToString("N");
+            string refreshName = "Refresh" + Guid.NewGuid().ToString("N");
+            int refreshReads = 0;
+            ICharactersRepository characters = FakeRepository.Create<ICharactersRepository>((method, args) =>
+            {
+                Assert.Equal(nameof(ICharactersRepository.GetInitialPartySettings), method.Name);
+                if ((string)args[1] == refreshName && ++refreshReads > 1)
+                {
+                    return new TaskCompletionSource<PartyToSend>().Task;
+                }
+                return Task.FromResult(new PartyToSend());
+            });
+            PartyService service = new PartyService(characters, null, new HeaderCustomerGUID(), NullLogger<PartyService>.Instance);
+            Task RegisterSnapshot(string name, IServerStreamWriter<PartyToSend> stream)
+            {
+                var context = new RegistrationContext(cancellation.Token);
+                context.Headers.Add("party-snapshot-v1", "1");
+                return service.RegisterParty(new PartyRegister { CustomerGuid = CustomerGuid.ToString(), UserName = name }, stream, context);
+            }
+
+            FailingStreamWriter snapshot = new(stalls: true);
+            RecordingStreamWriter refresh = new();
+            Task registrations = Task.WhenAll(RegisterSnapshot(snapshotName, snapshot), RegisterSnapshot(refreshName, refresh));
+            try
+            {
+                PartyToSend update = new() { CustomerGuid = CustomerGuid.ToString(), PartyAction = PartyAction.MessageTypeAdd };
+                update.PartyMembers.Add(new PartyMemberInfo { CharName = snapshotName });
+                update.PartyMembers.Add(new PartyMemberInfo { CharName = refreshName });
+                await PartyService.BroadcastPartyUpdate(update.PartyMembers, update).WaitAsync(TimeSpan.FromSeconds(8));
+                await registrations.WaitAsync(TimeSpan.FromSeconds(2));
+
+                Assert.Equal(PartyAction.MessageTypeInitialRestore, Assert.Single(snapshot.Messages).PartyAction);
+                Assert.Equal(PartyAction.MessageTypeInitialRestore, Assert.Single(refresh.Messages).PartyAction);
+                Assert.Equal(2, refreshReads);
+                Assert.False(PartyService._partyClients.ContainsKey(snapshotName));
+                Assert.False(PartyService._partyClients.ContainsKey(refreshName));
+            }
+            finally
+            {
+                cancellation.Cancel();
+                await registrations.WaitAsync(TimeSpan.FromSeconds(2));
             }
         }
 
@@ -261,14 +328,17 @@ namespace OWSTests.Party
             }
         }
 
-        // A stream whose call has ended: gRPC refuses the write.
-        private sealed class FailingStreamWriter : IServerStreamWriter<PartyToSend>
+        private sealed class FailingStreamWriter(bool stalls) : IServerStreamWriter<PartyToSend>
         {
+            public List<PartyToSend> Messages { get; } = new();
             public WriteOptions WriteOptions { get; set; }
 
             public Task WriteAsync(PartyToSend message)
             {
-                return Task.FromException(new InvalidOperationException("Can't write the message because the request is complete."));
+                Messages.Add(message);
+                return stalls
+                    ? new TaskCompletionSource().Task
+                    : Task.FromException(new InvalidOperationException("Can't write the message because the request is complete."));
             }
         }
     }
