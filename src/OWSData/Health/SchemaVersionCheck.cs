@@ -31,6 +31,15 @@ namespace OWSData.Health
             ("characters", "progresssaveseqowner"),
             ("charquests", "claimsaveseq"),         // AddQuestClaimSaveSeq_2026-12-20.sql, used by UpdateCharacterData and CommitRewardClaim with a SaveSeq
             ("charquests", "claimsaveseqowner"),
+            ("quest", (string)null),
+            ("jointickets", (string)null),
+            ("jointickets", "claimedat"),
+            ("jointickets", "cancelledat"),
+            ("jointickets", "handoffownertoken"),
+            ("characterowners", (string)null),
+            ("characterowners", "lastconfirmedat"),
+            ("characterowners", "previousownertoken"),
+            ("characterowners", "previousowneruntil"),
             ("partymutationreceipt", (string)null),
             ("partymutationregistration", (string)null),
             ("partyformcreateintent", (string)null)

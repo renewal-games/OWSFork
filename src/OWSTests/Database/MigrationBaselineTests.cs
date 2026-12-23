@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Dapper;
 using Npgsql;
+using OWSData.Health;
 using Xunit;
 
 namespace OWSTests.Database
@@ -21,12 +22,43 @@ namespace OWSTests.Database
     public class MigrationBaselineTests : IClassFixture<PostgresTestDatabases>
     {
         private const string LoginScript = "SamsaraUpdates/LoginLockAndSessionReplace_2026-11-01.sql";
+        private const string QuestScript = "SamsaraUpdates/AddQuestTable_2026-08-02.sql";
+        private const string TicketsScript = "SamsaraUpdates/AddJoinTickets_2026-10-21.sql";
+        private const string OwnersScript = "SamsaraUpdates/AddCharacterOwners_2026-10-22.sql";
+        private const string HandoverScript = "SamsaraUpdates/AddCharacterOwnerHandover_2026-10-22.sql";
 
         private readonly PostgresTestDatabases _databases;
 
         public MigrationBaselineTests(PostgresTestDatabases databases)
         {
             _databases = databases;
+        }
+
+        [PostgresTheory]
+        [InlineData("DROP TABLE Quest", "quest", QuestScript)]
+        [InlineData("DROP TABLE JoinTickets", "jointickets", TicketsScript, OwnersScript, HandoverScript)]
+        [InlineData("DROP TABLE CharacterOwners", "characterowners", OwnersScript, HandoverScript)]
+        [InlineData("ALTER TABLE JoinTickets DROP COLUMN CancelledAt", "jointickets.cancelledat", OwnersScript)]
+        [InlineData("ALTER TABLE JoinTickets DROP COLUMN HandoffOwnerToken", "jointickets.handoffownertoken", HandoverScript)]
+        [InlineData("ALTER TABLE CharacterOwners DROP COLUMN PreviousOwnerUntil", "characterowners.previousowneruntil", HandoverScript)]
+        public async Task Baseline_LeavesMissingChangesPending_AndUpgradeRestoresThem(
+            string dropSql, string missingObject, params string[] pending)
+        {
+            // The fixture applies the manifest directly, so there is no journal yet.
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            await Execute(connectionString, dropSql);
+
+            await RunMigrations(connectionString, "--baseline");
+
+            Assert.Equal(pending, PostgresTestDatabases.ManifestScripts().Except(await Journal(connectionString)));
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            Assert.Contains(missingObject, await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None));
+
+            await RunMigrations(connectionString);
+
+            Assert.Null(await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None));
+            Assert.Equal(PostgresTestDatabases.ManifestScripts().OrderBy(s => s), (await Journal(connectionString)).OrderBy(s => s));
         }
 
         [PostgresFact]
