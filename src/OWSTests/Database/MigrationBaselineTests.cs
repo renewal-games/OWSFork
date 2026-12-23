@@ -30,6 +30,34 @@ namespace OWSTests.Database
         }
 
         [PostgresFact]
+        public async Task Upgrade_RefusesPopulatedSetupDatabase_WithoutDroppingCharacters()
+        {
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.SetupSql);
+            await using var connection = new NpgsqlConnection(connectionString);
+            var customer = new { CustomerGUID = Guid.NewGuid() };
+            await connection.ExecuteAsync(
+                @"INSERT INTO Characters (CustomerGUID, Email, CharName, X, Y, Z, Perception, Acrobatics, Climb, Stealth, ClassID)
+                  VALUES (@CustomerGUID, '', 'Survivor', 0, 0, 0, 0, 0, 0, 0, 0)", customer);
+
+            var (exitCode, output) = await RunMigrationProcess(connectionString);
+
+            Assert.True(exitCode != 0, output);
+            Assert.Contains("--baseline", output);
+            Assert.True(await connection.ExecuteScalarAsync<bool>(
+                "SELECT EXISTS (SELECT 1 FROM Characters WHERE CustomerGUID = @CustomerGUID AND CharName = 'Survivor')", customer));
+        }
+
+        [PostgresFact]
+        public async Task Upgrade_AppliesManifest_WhenSetupDatabaseIsFresh()
+        {
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.SetupSql);
+
+            await RunMigrations(connectionString);
+
+            Assert.Equal(PostgresTestDatabases.ManifestScripts().OrderBy(s => s), (await Journal(connectionString)).OrderBy(s => s));
+        }
+
+        [PostgresFact]
         public async Task Baseline_LeavesLoginScriptPending_WhenFunctionsPredateIt_AndUpgradeAppliesIt()
         {
             string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
@@ -101,12 +129,20 @@ namespace OWSTests.Database
         /// <summary>Runs OWSDatabaseMigrations against the database, asserts it succeeded, and returns its output.</summary>
         private static async Task<string> RunMigrations(string connectionString, params string[] extraArgs)
         {
+            var (exitCode, output) = await RunMigrationProcess(connectionString, extraArgs);
+            Assert.True(exitCode == 0, $"OWSDatabaseMigrations {string.Join(" ", extraArgs)} exited {exitCode}:\n{output}");
+            return output;
+        }
+
+        private static async Task<(int ExitCode, string Output)> RunMigrationProcess(string connectionString, params string[] extraArgs)
+        {
             var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
+            start.Environment.Remove("OWS_MIGRATIONS_BASELINE");
             start.ArgumentList.Add(MigrationsAssembly());
             start.ArgumentList.Add("--connection-string");
             start.ArgumentList.Add(connectionString);
@@ -125,9 +161,7 @@ namespace OWSTests.Database
                 await process.WaitForExitAsync(timeout.Token);
             }
 
-            string output = await stdout + await stderr;
-            Assert.True(process.ExitCode == 0, $"OWSDatabaseMigrations {string.Join(" ", extraArgs)} exited {process.ExitCode}:\n{output}");
-            return output;
+            return (process.ExitCode, await stdout + await stderr);
         }
 
         /// <summary>OWSDatabaseMigrations.dll from the same configuration and framework as this test assembly.</summary>
