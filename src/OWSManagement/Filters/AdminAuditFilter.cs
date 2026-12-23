@@ -38,8 +38,12 @@ namespace OWSManagement.Filters
                 return;
             }
 
+            // ForbidResult carries no status code: the 403 is only written when the result runs, after this filter.
+            object value = (executed.Result as ObjectResult)?.Value;
             string outcome = executed.Exception != null && !executed.ExceptionHandled ? "error: " + executed.Exception.GetType().Name
-                : (executed.Result as ObjectResult)?.Value is SuccessAndErrorMessage message ? (message.Success ? "ok" : "refused: " + message.ErrorMessage)
+                : value is SuccessAndErrorMessage message ? (message.Success ? "ok" : "refused: " + message.ErrorMessage)
+                : value is PlayerShopResult shop ? (shop.Success ? "ok" : "refused: " + shop.ReasonCode)
+                : executed.Result is ForbidResult ? "http " + StatusCodes.Status403Forbidden
                 : executed.Result is IStatusCodeActionResult status && status.StatusCode >= 400 ? "http " + status.StatusCode
                 : "ok";
 
