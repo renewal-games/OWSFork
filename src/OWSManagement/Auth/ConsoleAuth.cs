@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Claims;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -123,7 +124,7 @@ namespace OWSManagement.Auth
 
     /// <summary>
     /// The one customer the console manages: OWSManagementOptions:CustomerGUID, else the only Customers row. Resolved
-    /// once, on first use.
+    /// on first use and then kept; a failed lookup is not kept, so the next read tries again.
     /// </summary>
     public class ConsoleCustomer
     {
@@ -142,7 +143,7 @@ namespace OWSManagement.Auth
                         $"Set OWSManagementOptions__CustomerGUID: the database has {customers.Count} customers, so the console cannot pick one.");
                 }
                 return customers[0];
-            });
+            }, LazyThreadSafetyMode.PublicationOnly); // The default mode would rethrow the first failure until a restart.
         }
 
         public Guid CustomerGUID => _customerGUID.Value;

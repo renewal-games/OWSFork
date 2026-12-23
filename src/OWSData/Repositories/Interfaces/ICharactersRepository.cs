@@ -63,14 +63,21 @@ namespace OWSData.Repositories.Interfaces
         // expectedRevision works as in UpdateCharacterInventory, and requireExpectedRevision refuses a
         // revision-less bag with "revision_required". Either revision refusal skips only the bag: quests
         // and stats still commit (together), and the response reports the refusal with Success = false.
-        // saveSeq works as in UpdateCharacterInventory and also skips only the bag: quests and stats still
-        // commit, and the response reports "superseded" with Success = true.
+        // saveSeq orders the bag as in UpdateCharacterInventory: a superseded bag is skipped and the response
+        // reports "superseded" with Success = true. It orders the quests and stats separately, against
+        // Characters.ProgressSaveSeq / ProgressSaveSeqOwner with the same owner rules: they are skipped together
+        // when the same owner already wrote them with a higher saveSeq (the same saveSeq again is written), and
+        // otherwise written and the saveSeq stored with its owner. A bag-only save never moves that order, so
+        // a combined save it superseded still writes its quests and stats. Neither does a reward claim, but the quest
+        // rows it wrote keep its saveSeq (CharQuests.ClaimSaveSeq / ClaimSaveSeqOwner), and a combined save that claim
+        // outranks skips those rows only.
         Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null);
         // A dialogue reward claim: the whole bag, quest rows and one custom data field in one transaction, all or
         // nothing. expectedRevision is required and every bag refusal (revision_required, superseded, stale_revision)
-        // refuses the whole claim. operationId makes a retry safe: a committed claim replays its stored result.
+        // refuses the whole claim. It is also "superseded" when a newer combined save already wrote its quests and stats.
+        // operationId makes a retry safe: a committed claim replays its stored result.
         Task<UpdateCharacterDataResponse> CommitRewardClaim(Guid customerGUID, string characterName, Guid operationId,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             string customFieldName, string fieldValue, Guid? ownerToken, long? expectedRevision, long? saveSeq);

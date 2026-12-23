@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Dapper;
 using Npgsql;
+using OWSData.Health;
 using Xunit;
 
 namespace OWSTests.Database
@@ -21,12 +22,71 @@ namespace OWSTests.Database
     public class MigrationBaselineTests : IClassFixture<PostgresTestDatabases>
     {
         private const string LoginScript = "SamsaraUpdates/LoginLockAndSessionReplace_2026-11-01.sql";
+        private const string QuestScript = "SamsaraUpdates/AddQuestTable_2026-08-02.sql";
+        private const string TicketsScript = "SamsaraUpdates/AddJoinTickets_2026-10-21.sql";
+        private const string OwnersScript = "SamsaraUpdates/AddCharacterOwners_2026-10-22.sql";
+        private const string HandoverScript = "SamsaraUpdates/AddCharacterOwnerHandover_2026-10-22.sql";
 
         private readonly PostgresTestDatabases _databases;
 
         public MigrationBaselineTests(PostgresTestDatabases databases)
         {
             _databases = databases;
+        }
+
+        [PostgresTheory]
+        [InlineData("DROP TABLE Quest", "quest", QuestScript)]
+        [InlineData("DROP TABLE JoinTickets", "jointickets", TicketsScript, OwnersScript, HandoverScript)]
+        [InlineData("DROP TABLE CharacterOwners", "characterowners", OwnersScript, HandoverScript)]
+        [InlineData("ALTER TABLE JoinTickets DROP COLUMN CancelledAt", "jointickets.cancelledat", OwnersScript)]
+        [InlineData("ALTER TABLE JoinTickets DROP COLUMN HandoffOwnerToken", "jointickets.handoffownertoken", HandoverScript)]
+        [InlineData("ALTER TABLE CharacterOwners DROP COLUMN PreviousOwnerUntil", "characterowners.previousowneruntil", HandoverScript)]
+        public async Task Baseline_LeavesMissingChangesPending_AndUpgradeRestoresThem(
+            string dropSql, string missingObject, params string[] pending)
+        {
+            // The fixture applies the manifest directly, so there is no journal yet.
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            await Execute(connectionString, dropSql);
+
+            await RunMigrations(connectionString, "--baseline");
+
+            Assert.Equal(pending, PostgresTestDatabases.ManifestScripts().Except(await Journal(connectionString)));
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            Assert.Contains(missingObject, await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None));
+
+            await RunMigrations(connectionString);
+
+            Assert.Null(await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None));
+            Assert.Equal(PostgresTestDatabases.ManifestScripts().OrderBy(s => s), (await Journal(connectionString)).OrderBy(s => s));
+        }
+
+        [PostgresFact]
+        public async Task Upgrade_RefusesPopulatedSetupDatabase_WithoutDroppingCharacters()
+        {
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.SetupSql);
+            await using var connection = new NpgsqlConnection(connectionString);
+            var customer = new { CustomerGUID = Guid.NewGuid() };
+            await connection.ExecuteAsync(
+                @"INSERT INTO Characters (CustomerGUID, Email, CharName, X, Y, Z, Perception, Acrobatics, Climb, Stealth, ClassID)
+                  VALUES (@CustomerGUID, '', 'Survivor', 0, 0, 0, 0, 0, 0, 0, 0)", customer);
+
+            var (exitCode, output) = await RunMigrationProcess(connectionString);
+
+            Assert.True(exitCode != 0, output);
+            Assert.Contains("--baseline", output);
+            Assert.True(await connection.ExecuteScalarAsync<bool>(
+                "SELECT EXISTS (SELECT 1 FROM Characters WHERE CustomerGUID = @CustomerGUID AND CharName = 'Survivor')", customer));
+        }
+
+        [PostgresFact]
+        public async Task Upgrade_AppliesManifest_WhenSetupDatabaseIsFresh()
+        {
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.SetupSql);
+
+            await RunMigrations(connectionString);
+
+            Assert.Equal(PostgresTestDatabases.ManifestScripts().OrderBy(s => s), (await Journal(connectionString)).OrderBy(s => s));
         }
 
         [PostgresFact]
@@ -101,12 +161,20 @@ namespace OWSTests.Database
         /// <summary>Runs OWSDatabaseMigrations against the database, asserts it succeeded, and returns its output.</summary>
         private static async Task<string> RunMigrations(string connectionString, params string[] extraArgs)
         {
+            var (exitCode, output) = await RunMigrationProcess(connectionString, extraArgs);
+            Assert.True(exitCode == 0, $"OWSDatabaseMigrations {string.Join(" ", extraArgs)} exited {exitCode}:\n{output}");
+            return output;
+        }
+
+        private static async Task<(int ExitCode, string Output)> RunMigrationProcess(string connectionString, params string[] extraArgs)
+        {
             var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
+            start.Environment.Remove("OWS_MIGRATIONS_BASELINE");
             start.ArgumentList.Add(MigrationsAssembly());
             start.ArgumentList.Add("--connection-string");
             start.ArgumentList.Add(connectionString);
@@ -125,9 +193,7 @@ namespace OWSTests.Database
                 await process.WaitForExitAsync(timeout.Token);
             }
 
-            string output = await stdout + await stderr;
-            Assert.True(process.ExitCode == 0, $"OWSDatabaseMigrations {string.Join(" ", extraArgs)} exited {process.ExitCode}:\n{output}");
-            return output;
+            return (process.ExitCode, await stdout + await stderr);
         }
 
         /// <summary>OWSDatabaseMigrations.dll from the same configuration and framework as this test assembly.</summary>

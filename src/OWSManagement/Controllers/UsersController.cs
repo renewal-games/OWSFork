@@ -11,6 +11,7 @@ using OWSManagement.Requests.Users;
 using OWSShared.Interfaces;
 using System;
 using System.Collections.Generic;
+using System.Security.Claims;
 using System.Threading.Tasks;
 
 namespace OWSManagement.Controllers
@@ -110,7 +111,8 @@ namespace OWSManagement.Controllers
         /// Edit a User
         /// </summary>
         /// <remarks>
-        /// Edit an existing user.  Don't allow editing of the password.
+        /// Edit an existing user.  Don't allow editing of the password.  An unknown Role, or any Role on
+        /// your own account, refuses the whole edit; leave Role out to edit your own name or email.
         /// </remarks>
         [Authorize(Policy = Auth.ConsoleAuth.Admin)]
         [HttpPut]
@@ -118,7 +120,9 @@ namespace OWSManagement.Controllers
         [Produces(typeof(SuccessAndErrorMessage))]
         public async Task<SuccessAndErrorMessage> Put([FromBody] EditUserDTO editUserDTO)
         {
-            EditUserRequest editUserRequest = new EditUserRequest(_customerGuid.CustomerGUID, editUserDTO, _usersRepository);
+            // Every console session carries its account's UserGUID (ConsoleAuth.CreatePrincipal).
+            Guid.TryParse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out Guid callerUserGuid);
+            EditUserRequest editUserRequest = new EditUserRequest(_customerGuid.CustomerGUID, callerUserGuid, editUserDTO, _usersRepository);
 
             return await editUserRequest.Handle();
         }

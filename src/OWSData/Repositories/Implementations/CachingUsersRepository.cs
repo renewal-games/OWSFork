@@ -52,7 +52,7 @@ namespace OWSData.Repositories.Implementations
 
             // Taken before the database read: an invalidation that commits after this read ends the
             // generation, so the row read here is not cached however long this request stalls.
-            string generation = await _cache.TryGetUserSessionGeneration(customerGUID, userSessionGUID);
+            UserSessionGeneration generation = await _cache.TryGetUserSessionGeneration(customerGUID, userSessionGUID);
             GetUserSession fromDb = await _inner.GetUserSession(customerGUID, userSessionGUID, cancellationToken);
 
             // Only cache valid sessions, so a not-yet-created or just-invalidated session is
@@ -67,7 +67,7 @@ namespace OWSData.Repositories.Implementations
             // without a generation, so it is read again under the new one before it is cached.
             if (generation == null)
             {
-                generation = await _cache.StartUserSessionGeneration(customerGUID, userSessionGUID);
+                generation = await _cache.StartUserSessionGeneration(customerGUID, userSessionGUID, fromDb.UserGuid);
                 if (generation == null)
                 {
                     return fromDb;
