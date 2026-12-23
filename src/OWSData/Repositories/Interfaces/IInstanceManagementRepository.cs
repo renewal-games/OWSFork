@@ -29,6 +29,10 @@ namespace OWSData.Repositories.Interfaces
         //Success is false when nothing changed.
         Task<SuccessAndErrorMessage> BeginZoneInstanceShutdown(Guid customerGUID, int zoneInstanceID, bool onlyIfIdle);
 
+        //Waits for, then holds, the lock that lets one ShutDownServerInstance at a time run for this customer's instance, across
+        //every Instance Management replica. Disposing the result releases it. Throws if the lock can't be taken.
+        Task<IAsyncDisposable> AcquireZoneInstanceShutdownLock(Guid customerGUID, int zoneInstanceID);
+
         Task<SuccessAndErrorMessage> CompleteZoneInstanceShutdown(Guid customerGUID, int zoneInstanceID);
         Task<SuccessAndErrorMessage> ShutDownWorldServer(Guid customerGUID, int worldServerID);
         Task<int> StartWorldServer(Guid customerGUID, string launcherGuid);

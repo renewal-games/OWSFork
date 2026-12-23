@@ -156,6 +156,11 @@ namespace OWSData.Repositories.Implementations.MSSQL
             return Task.FromResult(output);
         }
 
+        public Task<IAsyncDisposable> AcquireZoneInstanceShutdownLock(Guid customerGUID, int zoneInstanceID)
+        {
+            throw new NotSupportedException("AcquireZoneInstanceShutdownLock is only supported by the Postgres repository.");
+        }
+
         public Task<SuccessAndErrorMessage> CompleteZoneInstanceShutdown(Guid customerGUID, int zoneInstanceID)
         {
             SuccessAndErrorMessage output = new SuccessAndErrorMessage()
