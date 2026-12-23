@@ -518,14 +518,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                 await connection.OpenAsync();
                 using IDbTransaction transaction = connection.BeginTransaction();
 
-                async Task DeleteFromOptionalTable(string tableName, string whereClause, object parameters)
-                {
-                    bool tableExists = await connection.QuerySingleAsync<bool>(
+                Task<bool> TableExists(string tableName) =>
+                    connection.QuerySingleAsync<bool>(
                         "SELECT to_regclass(@TableName) IS NOT NULL",
                         new { TableName = $"public.{tableName.ToLowerInvariant()}" },
                         transaction);
 
-                    if (!tableExists)
+                async Task DeleteFromOptionalTable(string tableName, string whereClause, object parameters)
+                {
+                    if (!await TableExists(tableName))
                     {
                         return;
                     }
@@ -579,6 +580,37 @@ namespace OWSData.Repositories.Implementations.Postgres
                                 new { CustomerGUID = customerGUID, PartyIDs = unlockedPartyIds },
                                 transaction);
                             lockedPartyIds.UnionWith(unlockedPartyIds);
+                        }
+
+                        // CreateShop and Purchase lock this character before inserting. Read their committed
+                        // changes after the wait, without locking shop rows (Purchase locks the shop first).
+                        var character = new { CustomerGUID = customerGUID, CharacterID = characterId.Value };
+                        await connection.ExecuteAsync(
+                            @"SELECT CharacterID FROM Characters
+                            WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID FOR UPDATE",
+                            character, transaction);
+
+                        if (await TableExists("PlayerShops") && await connection.QuerySingleAsync<bool>(
+                            @"SELECT EXISTS (SELECT 1 FROM PlayerShops
+                                WHERE CustomerGUID = @CustomerGUID AND OwnerCharacterID = @CharacterID
+                                    AND (SaleStatus = 'open' OR SettlementStatus <> 'claimed'))",
+                            character, transaction))
+                        {
+                            transaction.Rollback();
+                            outputObject.Success = false;
+                            outputObject.ErrorMessage = "Close this character's shop and claim all items and proceeds before deleting the character.";
+                            return outputObject;
+                        }
+
+                        if (await TableExists("PlayerShopPurchases") && await connection.QuerySingleAsync<bool>(
+                            @"SELECT EXISTS (SELECT 1 FROM PlayerShopPurchases
+                                WHERE CustomerGUID = @CustomerGUID AND BuyerCharacterID = @CharacterID AND State = 'paid')",
+                            character, transaction))
+                        {
+                            transaction.Rollback();
+                            outputObject.Success = false;
+                            outputObject.ErrorMessage = "Wait for this character's shop purchase to be delivered or refunded before deleting the character.";
+                            return outputObject;
                         }
 
                         foreach (var membership in partyMemberships)
