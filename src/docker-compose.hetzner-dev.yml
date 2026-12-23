@@ -88,7 +88,8 @@ services:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-15432}:5432"
     mem_limit: "${DATABASE_MEM_LIMIT:-768m}"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      # The temporary server accepts socket connections during init. Migrations need TCP.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
       interval: 10s
       timeout: 5s
       retries: 10
