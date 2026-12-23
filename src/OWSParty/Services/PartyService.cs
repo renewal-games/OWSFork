@@ -105,6 +105,7 @@ namespace OWSParty.Service
                 Id = id,
                 UserName = userName,
                 ServerStreamWriter = responseStream,
+                RegistrationCancellation = context.CancellationToken,
                 ReadCurrentRoster = usesSnapshots ? () => _charactersRepository.GetInitialPartySettings(parsedCustomerGuid, userName) : null
             };
             context.CancellationToken.ThrowIfCancellationRequested();
@@ -159,7 +160,7 @@ namespace OWSParty.Service
                 }
 
                 clientInfo.ReleaseSnapshotWriter();
-                await Task.Delay(Timeout.Infinite, context.CancellationToken);
+                await clientInfo.RosterRefreshFailed.WaitAsync(context.CancellationToken);
             }
             catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested)
             {
@@ -865,11 +866,14 @@ namespace OWSParty.Service
         public string UserName { get; set; }
         public IServerStreamWriter<PartyToSend> ServerStreamWriter { get; set; }
         public Func<Task<PartyToSend>> ReadCurrentRoster { get; init; }
+        internal CancellationToken RegistrationCancellation { get; init; }
+        internal Task RosterRefreshFailed => _rosterRefreshFailed.Task;
 
         // The roster this stream last received; member status relays go to these members only.
         public PartyToSend Roster => _roster;
 
         private volatile PartyToSend _roster;
+        private readonly TaskCompletionSource _rosterRefreshFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly SemaphoreSlim _writer = new SemaphoreSlim(0, 1);
         private readonly object _snapshotLock = new object();
         private bool _snapshotDirty;
@@ -903,6 +907,30 @@ namespace OWSParty.Service
             }
         }
 
+        // Keep the writer across retries so a later broadcast cannot overtake this refresh.
+        private async Task<PartyToSend> ReadRosterWithRetry()
+        {
+            const int maxAttempts = 3;
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return await ReadCurrentRoster();
+                }
+                catch (Exception) when (attempt < maxAttempts)
+                {
+                    await Task.Delay(50 * attempt, RegistrationCancellation);
+                }
+                catch
+                {
+                    // Stop relaying from the stale roster and end this stream so the client re-registers.
+                    SetRoster(null);
+                    _rosterRefreshFailed.TrySetResult();
+                    throw;
+                }
+            }
+        }
+
         public async Task WriteAsync(PartyToSend message, bool rosterUpdate = false)
         {
             lock (_snapshotLock)
@@ -914,13 +942,18 @@ namespace OWSParty.Service
                 }
             }
 
-            await _writer.WaitAsync();
+            await _writer.WaitAsync(RegistrationCancellation);
             try
             {
+                if (RosterRefreshFailed.IsCompleted)
+                {
+                    return;
+                }
+
                 // Party writes commit in database order, but their broadcasts can arrive out of order.
                 if (rosterUpdate && ReadCurrentRoster != null)
                 {
-                    PartyToSend current = await ReadCurrentRoster();
+                    PartyToSend current = await ReadRosterWithRetry();
                     if (current == null || current.PartyMembers.Count == 0)
                     {
                         message = new PartyToSend { CustomerGuid = message.CustomerGuid, PartyAction = PartyAction.MessageTypeLeave };
