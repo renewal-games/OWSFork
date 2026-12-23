@@ -55,5 +55,39 @@ namespace OWSTests.Database
                 Message = text
             });
         }
+
+        // An emoji is two UTF-16 chars. Cutting between them leaves half a pair, which has no UTF-8 encoding.
+        [PostgresTheory]
+        [InlineData(49, "")]
+        [InlineData(48, "\U0001F600")]
+        public async Task EmojiAtTheNameLimitPreservesTheWholeBatch(int lettersBefore, string storedEmoji)
+        {
+            var options = new StorageOptions { OWSDBConnectionString = _databases.ConnectionString(SchemaSource.Migrated) };
+            var repository = new ChatLogRepository(Microsoft.Extensions.Options.Options.Create(options));
+            Guid customer = Guid.NewGuid();
+            string letters = new string('x', lettersBefore);
+
+            await repository.AddBatch(new[]
+            {
+                Line("Alice", null, "first"),
+                Line("Bob", letters + "\U0001F600", "middle"),
+                Line("Carol", null, "last")
+            });
+
+            // Search returns newest first.
+            ChatLogEntry[] rows = (await repository.Search(customer, "", "", 0, 10)).ToArray();
+            Assert.Equal(new[] { "last", "middle", "first" }, rows.Select(row => row.Message));
+            Assert.Equal(new[] { null, letters + storedEmoji, null }, rows.Select(row => row.TargetName));
+
+            ChatLogEntry Line(string sender, string target, string message) => new()
+            {
+                CustomerGUID = customer,
+                CreateDate = DateTime.UtcNow,
+                Channel = target == null ? "general" : "whisper",
+                SenderName = sender,
+                TargetName = target,
+                Message = message
+            };
+        }
     }
 }
