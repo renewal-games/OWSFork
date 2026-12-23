@@ -110,8 +110,82 @@ namespace OWSTests.Database
             await AssertShop(conn, s, "open", "pending", forSale: 3, pendingReturn: 0);
         }
 
+        // Issue #419: reopening the sold-out shop broke ux_playershops_open_per_account, and the whole refund rolled back.
+        [PostgresFact]
+        public async Task RefundOfASoldOutShop_WhenAnotherCharacterOnTheAccountOpenedAShop_ReturnsTheItemToTheOwner()
+        {
+            await using var conn = new NpgsqlConnection(_databases.ConnectionString(SchemaSource.Migrated));
+            Scenario s = await OpenShop(conn, quantity: 1);
+            Guid purchase = await Purchase(conn, s, 1);
+            await AssertShop(conn, s, "sold_out", "pending", forSale: 0, pendingReturn: 0);
+            int otherOwnerID = await SeedCharacter(conn, s.CustomerGUID, "RefundOther", 0, s.OwnerUserGUID);
+            PlayerShopResult otherShop = await CreateShop(s.Shops, s.CustomerGUID, otherOwnerID, quantity: 1);
+            Assert.True(otherShop.Success, otherShop.ReasonCode);
+
+            await Refund(conn, s, purchase);
+
+            await AssertRefundedToTheOwner(conn, s, purchase, otherShop.PlayerShopID);
+        }
+
+        // The other shop's insert commits while the refund is already reopening this one, after any check for it.
+        [PostgresFact]
+        public async Task RefundOfASoldOutShop_RacingAnotherShopOnTheAccount_ReturnsTheItemToTheOwner()
+        {
+            await using var conn = new NpgsqlConnection(_databases.ConnectionString(SchemaSource.Migrated));
+            Scenario s = await OpenShop(conn, quantity: 1);
+            Guid purchase = await Purchase(conn, s, 1);
+            int otherOwnerID = await SeedCharacter(conn, s.CustomerGUID, "RefundOther", 0, s.OwnerUserGUID);
+
+            await using var otherConn = new NpgsqlConnection(_databases.ConnectionString(SchemaSource.Migrated));
+            await otherConn.OpenAsync();
+            await using NpgsqlTransaction otherTx = await otherConn.BeginTransactionAsync();
+            long otherShopID = await otherConn.ExecuteScalarAsync<long>(@"INSERT INTO PlayerShops
+                (CustomerGUID, OwnerCharacterID, OwnerUserGUID, OwnerCharName, ShopName, ZoneName)
+                VALUES (@CustomerGUID, @OtherOwnerID, @OwnerUserGUID, 'RefundOther', 'Other Shop', 'TestMap')
+                RETURNING PlayerShopID",
+                new { s.CustomerGUID, OtherOwnerID = otherOwnerID, s.OwnerUserGUID }, otherTx);
+
+            Task refund = Refund(conn, s, purchase);
+            await WaitUntilBlockedBy(otherConn.ProcessID, refund);
+            await otherTx.CommitAsync();
+            await refund;
+
+            await AssertRefundedToTheOwner(conn, s, purchase, otherShopID);
+        }
+
+        private static async Task AssertRefundedToTheOwner(NpgsqlConnection conn, Scenario s, Guid purchase, long otherShopID)
+        {
+            Assert.Equal("restocked", await conn.ExecuteScalarAsync<string>(
+                "SELECT State FROM PlayerShopPurchases WHERE OperationId = @purchase", new { purchase }));
+            Assert.Equal("open", await conn.ExecuteScalarAsync<string>(
+                "SELECT SaleStatus FROM PlayerShops WHERE PlayerShopID = @otherShopID", new { otherShopID }));
+            await AssertShop(conn, s, "sold_out", "pending", forSale: 0, pendingReturn: 1);
+
+            ClaimEscrowResult claim = await ClaimEverythingListed(conn, s, expectedItems: 1);
+            Assert.Equal("claimed", claim.SettlementStatus);
+            Assert.Equal(0, claim.GoldClaimed);
+            await AssertShop(conn, s, "sold_out", "claimed", forSale: 0, pendingReturn: 0, returned: 1);
+        }
+
+        private async Task WaitUntilBlockedBy(int processID, Task blocked)
+        {
+            await using var monitor = new NpgsqlConnection(_databases.ConnectionString(SchemaSource.Migrated));
+            for (int attempt = 0; attempt < 200; attempt++)
+            {
+                if (await monitor.ExecuteScalarAsync<bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE @processID = ANY(pg_blocking_pids(pid)))", new { processID }))
+                {
+                    return;
+                }
+                Assert.False(blocked.IsCompleted, "The refund finished without waiting for the other shop's insert.");
+                await Task.Delay(50);
+            }
+            Assert.Fail("The refund never waited for the other shop's insert.");
+        }
+
         private sealed class Scenario
         {
+            public Guid OwnerUserGUID;
             public PlayerShopsRepository Shops;
             public Guid CustomerGUID;
             public int OwnerID;
@@ -127,10 +201,25 @@ namespace OWSTests.Database
                 OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(SchemaSource.Migrated)
             }));
             Guid customerGUID = Guid.NewGuid();
-            int ownerID = await SeedCharacter(conn, customerGUID, "RefundOwner", 0);
-            int buyerID = await SeedCharacter(conn, customerGUID, "RefundBuyer", BuyerStartingGold);
+            Guid ownerUserGUID = await SeedUser(conn, customerGUID);
+            int ownerID = await SeedCharacter(conn, customerGUID, "RefundOwner", 0, ownerUserGUID);
+            int buyerID = await SeedCharacter(conn, customerGUID, "RefundBuyer", BuyerStartingGold, await SeedUser(conn, customerGUID));
 
-            PlayerShopResult created = await shops.CreateShop(customerGUID, new CreateShopInput
+            PlayerShopResult created = await CreateShop(shops, customerGUID, ownerID, quantity);
+            Assert.True(created.Success, created.ReasonCode);
+
+            return new Scenario
+            {
+                Shops = shops, CustomerGUID = customerGUID, OwnerUserGUID = ownerUserGUID, OwnerID = ownerID, BuyerID = buyerID,
+                PlayerShopID = created.PlayerShopID,
+                PlayerShopItemID = await conn.ExecuteScalarAsync<long>(
+                    "SELECT PlayerShopItemID FROM PlayerShopItems WHERE PlayerShopID = @PlayerShopID",
+                    new { created.PlayerShopID })
+            };
+        }
+
+        private static Task<PlayerShopResult> CreateShop(PlayerShopsRepository shops, Guid customerGUID, int ownerID, int quantity) =>
+            shops.CreateShop(customerGUID, new CreateShopInput
             {
                 OperationId = Guid.NewGuid(), OwnerCharacterID = ownerID, ShopName = "Refund Shop",
                 ZoneName = "TestMap", ExpectedRevision = 0, OpeningFeeGold = 0,
@@ -140,17 +229,6 @@ namespace OWSTests.Database
                 },
                 PostEscrowInventory = new List<UpdateCharacterInventory>()
             });
-            Assert.True(created.Success, created.ReasonCode);
-
-            return new Scenario
-            {
-                Shops = shops, CustomerGUID = customerGUID, OwnerID = ownerID, BuyerID = buyerID,
-                PlayerShopID = created.PlayerShopID,
-                PlayerShopItemID = await conn.ExecuteScalarAsync<long>(
-                    "SELECT PlayerShopItemID FROM PlayerShopItems WHERE PlayerShopID = @PlayerShopID",
-                    new { created.PlayerShopID })
-            };
-        }
 
         private static async Task<Guid> Purchase(NpgsqlConnection conn, Scenario s, int quantity)
         {
@@ -213,13 +291,18 @@ namespace OWSTests.Database
             Assert.Equal((saleStatus, settlementStatus, forSale, pendingReturn, returned), row);
         }
 
-        private static async Task<int> SeedCharacter(NpgsqlConnection conn, Guid customerGUID, string name, int gold)
+        private static async Task<Guid> SeedUser(NpgsqlConnection conn, Guid customerGUID)
         {
             Guid userGUID = Guid.NewGuid();
             await conn.ExecuteAsync(@"INSERT INTO Users
                 (UserGUID, CustomerGUID, FirstName, LastName, Email, PasswordHash, Role)
                 VALUES (@UserGUID, @CustomerGUID, 'Test', 'User', @Email, 'x', 'Player')",
                 new { UserGUID = userGUID, CustomerGUID = customerGUID, Email = $"{userGUID:N}@example.com" });
+            return userGUID;
+        }
+
+        private static async Task<int> SeedCharacter(NpgsqlConnection conn, Guid customerGUID, string name, int gold, Guid userGUID)
+        {
             int classID = await conn.ExecuteScalarAsync<int>(@"INSERT INTO Class (CustomerGUID, ClassName, StartingMapName, X, Y, Z)
                 VALUES (@CustomerGUID, @ClassName, 'TestMap', 0, 0, 0) RETURNING ClassID",
                 new { CustomerGUID = customerGUID, ClassName = "Class" + name });
