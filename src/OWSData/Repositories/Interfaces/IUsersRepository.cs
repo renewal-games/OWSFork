@@ -30,9 +30,11 @@ namespace OWSData.Repositories.Interfaces
         /// <summary>
         /// Ends the sessions of this session's account that started before it, and returns them. The login functions
         /// leave earlier sessions alone so a login that LoginGate refuses does not kick the account's live session; the
-        /// API calls this once the gate admits the new session, so an account still keeps one session.
+        /// API calls this once the gate admits the new session, so an account still keeps one session. It ends nothing
+        /// and reports the kept session not live when a newer login has already ended it; the check and the delete are
+        /// one statement, so no later read can turn a committed replacement into a refused login.
         /// </summary>
-        Task<IReadOnlyList<Guid>> EndEarlierSessions(Guid customerGUID, Guid userSessionGUID);
+        Task<EarlierSessionsEnded> EndEarlierSessions(Guid customerGUID, Guid userSessionGUID);
 
         Task<SuccessAndErrorMessage> Logout(Guid customerGuid, Guid userSessionGuid);
         Task<SuccessAndErrorMessage> UserSessionSetSelectedCharacter(Guid customerGUID, Guid userSessionGUID, string selectedCharacterName);

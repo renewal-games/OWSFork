@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
+using OWSData.Repositories.Implementations;
 using OWSData.Repositories.Implementations.Postgres;
 using OWSData.Repositories.Interfaces;
 using OWSPublicAPI.Requests.Users;
@@ -96,12 +97,143 @@ namespace OWSTests.Database
             Assert.Equal(new[] { first, second, third }, await env.SessionsOf(userGUID));
 
             // A slower request for the second login must not end the newer third session.
-            Assert.Equal(new[] { first }, await env.Users.EndEarlierSessions(env.CustomerGUID, second));
-            Assert.Equal(new[] { second }, await env.Users.EndEarlierSessions(env.CustomerGUID, third));
+            EarlierSessionsEnded afterSecond = await env.Users.EndEarlierSessions(env.CustomerGUID, second);
+            Assert.True(afterSecond.KeptSessionLive);
+            Assert.Equal(new[] { first }, afterSecond.Ended);
+            EarlierSessionsEnded afterThird = await env.Users.EndEarlierSessions(env.CustomerGUID, third);
+            Assert.True(afterThird.KeptSessionLive);
+            Assert.Equal(new[] { second }, afterThird.Ended);
 
             Assert.Equal(new[] { third }, await env.SessionsOf(userGUID));
             Assert.Equal(new[] { other }, await env.SessionsOf(await env.UserOf(other)));
-            Assert.Empty(await env.Users.EndEarlierSessions(env.CustomerGUID, Guid.NewGuid()));
+
+            // A kept session that no longer exists ends nothing.
+            EarlierSessionsEnded unknown = await env.Users.EndEarlierSessions(env.CustomerGUID, Guid.NewGuid());
+            Assert.False(unknown.KeptSessionLive);
+            Assert.Empty(unknown.Ended);
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task EndEarlierSessions_WhileANewerLoginIsEndingTheKeptSession_WaitsForIt_AndEndsNothing(SchemaSource source)
+        {
+            var env = new Env(_databases.ConnectionString(source));
+            Assert.True((await env.Users.RegisterUser(env.CustomerGUID, "player@example.com", "pw", "P", "L")).Success);
+
+            Guid oldest = await env.RawLogin("player@example.com");
+            Guid older = await env.RawLogin("player@example.com");
+            Guid newer = await env.RawLogin("player@example.com");
+            Guid userGUID = await env.UserOf(older);
+
+            // The newer login's admission is deleting the older session and has not committed yet.
+            await using var newerLogin = await env.OpenConnection();
+            await using var newerAdmission = await newerLogin.BeginTransactionAsync();
+            await newerLogin.ExecuteAsync("DELETE FROM UserSessions WHERE UserSessionGUID = @Older", new { Older = older }, newerAdmission);
+
+            // The older login's admission starts now. It must wait for the newer one rather than check a row that is
+            // about to go, or it would end the oldest session and be admitted with a dead GUID.
+            Task<EarlierSessionsEnded> olderAdmission = env.Users.EndEarlierSessions(env.CustomerGUID, older);
+            await env.UntilALockWaitOrDone(olderAdmission);
+            await newerAdmission.CommitAsync();
+
+            EarlierSessionsEnded result = await olderAdmission;
+            Assert.False(result.KeptSessionLive);
+            Assert.Empty(result.Ended);
+            Assert.Equal(new[] { oldest, newer }, await env.SessionsOf(userGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task AdmissionFailingBeforeItCommits_KeepsTheEarlierSession(SchemaSource source)
+        {
+            var env = new Env(_databases.ConnectionString(source));
+            Assert.True((await env.Users.RegisterUser(env.CustomerGUID, "player@example.com", "pw", "P", "L")).Success);
+
+            Guid older = await env.RawLogin("player@example.com");
+            Guid newer = await env.RawLogin("player@example.com");
+            Guid userGUID = await env.UserOf(older);
+
+            // Deleting the older row fails, after the newer session has been checked and locked in the same statement.
+            await env.Execute(@"CREATE FUNCTION TestFailSessionDelete() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'simulated failure ending an earlier session'; END $$");
+            await env.Execute(@"CREATE TRIGGER TestFailSessionDelete BEFORE DELETE ON UserSessions FOR EACH ROW
+                WHEN (OLD.UserSessionGUID = '" + older.ToString("D") + "'::UUID) EXECUTE FUNCTION TestFailSessionDelete()");
+            try
+            {
+                Assert.Equal(("unavailable", LoginGate.UnavailableMessage), await env.Admit(newer));
+            }
+            finally
+            {
+                await env.Execute("DROP TRIGGER TestFailSessionDelete ON UserSessions");
+                await env.Execute("DROP FUNCTION TestFailSessionDelete()");
+            }
+
+            // Nothing the statement did is kept: the older session stays, and the refused newer one is logged out.
+            Assert.Equal(new[] { older }, await env.SessionsOf(userGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task OverlappingLogins_TheOlderAdmittedLast_IsRefusedAsReplaced(SchemaSource source)
+        {
+            var env = new Env(_databases.ConnectionString(source));
+            Assert.True((await env.Users.RegisterUser(env.CustomerGUID, "player@example.com", "pw", "P", "L")).Success);
+
+            // Two logins on one account; the newer one's request is admitted first and ends the older session.
+            Guid older = await env.RawLogin("player@example.com");
+            Guid newer = await env.RawLogin("player@example.com");
+            Guid userGUID = await env.UserOf(older);
+            Assert.Null((await env.Admit(newer)).Result);
+
+            // Without the check, this was admitted and its login answered with a session that no longer resolves.
+            Assert.Equal(("session_replaced", LoginGate.ReplacedMessage), await env.Admit(older));
+
+            Assert.Null(await env.Users.GetUserSession(env.CustomerGUID, older));
+            Assert.Equal(new[] { newer }, await env.SessionsOf(userGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task OverlappingLogins_StaleCachedCopyOfTheEndedSession_IsStillRefusedAsReplaced(SchemaSource source)
+        {
+            var env = new Env(_databases.ConnectionString(source));
+            Assert.True((await env.Users.RegisterUser(env.CustomerGUID, "player@example.com", "pw", "P", "L")).Success);
+
+            Guid older = await env.RawLogin("player@example.com");
+            Guid newer = await env.RawLogin("player@example.com");
+            Guid userGUID = await env.UserOf(older);
+
+            // The session cache in front of the database, holding a copy of the older session. It is a fake of its own
+            // rather than UserSessionRepository, whose circuit breaker is static and is tripped on purpose by the cache
+            // tests running in parallel: a tripped breaker here would skip the cache and hide the stale copy.
+            GetUserSession staleCopy = await env.Users.GetUserSession(env.CustomerGUID, older);
+            Assert.NotNull(staleCopy);
+            (IUserSessionRepository cache, Fake<IUserSessionRepository> cacheFake) = Fake<IUserSessionRepository>.Create();
+            cacheFake.Handlers["TryGetUserSession"] = args => Task.FromResult((Guid)args[1] == older ? staleCopy : null);
+            cacheFake.Handlers["TryGetUserSessionGeneration"] = _ => Task.FromResult<string>(null);
+            cacheFake.Handlers["StartUserSessionGeneration"] = _ => Task.FromResult<string>(null);
+            cacheFake.Handlers["SetUserSession"] = _ => Task.CompletedTask;
+            cacheFake.Handlers["RemoveUserSession"] = _ => Task.CompletedTask;
+            cacheFake.Handlers["RevokeUserSession"] = _ => Task.CompletedTask;
+            var cacheOptions = Microsoft.Extensions.Options.Options.Create(new UserSessionCacheOptions { Enabled = true, SessionTtlSeconds = 60 });
+            var cachedUsers = new CachingUsersRepository(env.Users, cache, cacheOptions);
+
+            // The newer login's admission deletes the older row in PostgreSQL. Its eviction from the cache comes after
+            // the delete, and a failed one is only logged; here it has not happened, so the cached copy stays.
+            Assert.Equal(new[] { older }, (await env.Users.EndEarlierSessions(env.CustomerGUID, newer)).Ended);
+            Assert.NotNull(await cachedUsers.GetUserSession(env.CustomerGUID, older));
+
+            // The older login's request reaches the gate now.
+            PlayerLoginAndCreateSession login = await env.PasswordLoginOf(older, cachedUsers);
+
+            Assert.False(login.Authenticated);
+            Assert.Equal(Guid.Empty, login.UserSessionGuid);
+            Assert.Equal(LoginGate.ReplacedMessage, login.ErrorMessage);
+            Assert.Equal(new[] { newer }, await env.SessionsOf(userGUID));
         }
 
         private static Guid Admitted(PlayerLoginAndCreateSession login)
@@ -116,6 +248,8 @@ namespace OWSTests.Database
             private readonly string _connectionString;
             private readonly IAuditRepository _audit;
             private readonly LoginGate _gate;
+            private readonly ISanctionsRepository _sanctions;
+            private readonly IConsoleSettingsRepository _settings;
             private readonly IHeaderCustomerGUID _customer;
             private readonly Fake<ISteamAuthService> _steamFake;
             private readonly ISteamAuthService _steam;
@@ -127,14 +261,14 @@ namespace OWSTests.Database
                 Users = new UsersRepository(storage, Microsoft.Extensions.Logging.Abstractions.NullLogger<UsersRepository>.Instance);
                 _customer = new CustomerHeader { CustomerGUID = Guid.NewGuid() };
 
-                (ISanctionsRepository sanctions, Fake<ISanctionsRepository> sanctionsFake) = Fake<ISanctionsRepository>.Create();
+                (_sanctions, Fake<ISanctionsRepository> sanctionsFake) = Fake<ISanctionsRepository>.Create();
                 sanctionsFake.Handlers["GetActive"] = _ => Task.FromResult(new ActiveSanctions
                 {
                     Ban = Banned ? new Sanction { Kind = SanctionKinds.Ban, Active = true, Reason = "test" } : null
                 });
 
                 // ConsoleSettings is one table for the whole database behind a static cache, so maintenance stays a fake.
-                (IConsoleSettingsRepository settings, Fake<IConsoleSettingsRepository> settingsFake) = Fake<IConsoleSettingsRepository>.Create();
+                (_settings, Fake<IConsoleSettingsRepository> settingsFake) = Fake<IConsoleSettingsRepository>.Create();
                 settingsFake.Handlers["GetAll"] = _ => Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
 
                 (_audit, Fake<IAuditRepository> auditFake) = Fake<IAuditRepository>.Create();
@@ -143,7 +277,7 @@ namespace OWSTests.Database
                 (_steam, _steamFake) = Fake<ISteamAuthService>.Create();
                 _steamFake.Handlers["GetPersonaName"] = _ => Task.FromResult("Persona");
 
-                _gate = new LoginGate(sanctions, settings, Users);
+                _gate = new LoginGate(_sanctions, _settings, Users);
             }
 
             public UsersRepository Users { get; }
@@ -168,11 +302,57 @@ namespace OWSTests.Database
             /// <summary>The login function alone, without LoginGate or EndEarlierSessions.</summary>
             public async Task<Guid> RawLogin(string email) => Admitted(await Users.LoginAndCreateSession(CustomerGUID, email, "pw"));
 
+            public Task<(string Result, string Message)> Admit(Guid userSessionGUID) => _gate.AdmitNewSession(CustomerGUID, userSessionGUID);
+
+            /// <summary>
+            /// The password handler for a login whose login function created userSessionGUID, admitted by a LoginGate
+            /// over gateUsers.
+            /// </summary>
+            public async Task<PlayerLoginAndCreateSession> PasswordLoginOf(Guid userSessionGUID, IUsersRepository gateUsers)
+            {
+                (IUsersRepository login, Fake<IUsersRepository> loginFake) = Fake<IUsersRepository>.Create();
+                loginFake.Handlers["LoginAndCreateSession"] = _ => Task.FromResult(
+                    new PlayerLoginAndCreateSession { Authenticated = true, UserSessionGuid = userSessionGUID, ErrorMessage = "" });
+                var request = new LoginAndCreateSessionRequest { Email = "player@example.com", Password = "pw" };
+                request.SetData(login, _customer, _audit, new LoginGate(_sanctions, _settings, gateUsers));
+                return Body(await request.Handle());
+            }
+
             public async Task<Guid> UserOf(Guid userSessionGUID)
             {
                 GetUserSession session = await Users.GetUserSession(CustomerGUID, userSessionGUID);
                 Assert.NotNull(session);
                 return session.UserGuid.Value;
+            }
+
+            public async Task<NpgsqlConnection> OpenConnection()
+            {
+                var connection = new NpgsqlConnection(_connectionString);
+                await connection.OpenAsync();
+                return connection;
+            }
+
+            public async Task Execute(string sql)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                await connection.ExecuteAsync(sql);
+            }
+
+            /// <summary>Returns once a backend in this database waits on a lock, or pending finishes, or 10 s pass.</summary>
+            public async Task UntilALockWaitOrDone(Task pending)
+            {
+                await using var connection = await OpenConnection();
+                DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+                while (!pending.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    int waiting = await connection.ExecuteScalarAsync<int>(
+                        "SELECT COUNT(*)::INT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'");
+                    if (waiting > 0)
+                    {
+                        return;
+                    }
+                    await Task.Delay(20);
+                }
             }
 
             /// <summary>The account's sessions, oldest first.</summary>
