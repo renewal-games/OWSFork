@@ -191,6 +191,47 @@ namespace OWSTests.Database
             Assert.Equal("Party member character was not found.", rejected.Message);
         }
 
+        // A bot leads a party with one real member, who leaves while the purge is held after reading the bots' parties.
+        // Before the fix the leave committed with the bot still in the party, so it kept the Party row, and the purge had
+        // already passed the party over as one with a real member: it removed the bot and left an empty party behind. With
+        // it the leave waits on the party lock, then takes out the last member and the party with it.
+        [PostgresFact]
+        public async Task LastRealMemberLeavesDuringPurge_LeavesNoEmptyParty()
+        {
+            Guid customer = Guid.NewGuid();
+            await RegisterBot(Users(), customer, 1);
+            int classId = await SeedClass(customer);
+            await SeedCharacter(customer, BotEmail(1), "SSBot1", classId);
+            await SeedCharacter(customer, null, "Real", classId);
+            Guid partyGuid = await CreateParty(customer, "SSBot1", "Real");
+            await PutOnMap(customer, "SSBot1");
+            await AssertReadCommitted();
+
+            await using var gate = new NpgsqlConnection(Db);
+            await gate.OpenAsync();
+            await using NpgsqlTransaction gateTx = await gate.BeginTransactionAsync();
+            await LockMapRow(gate, gateTx, customer, "SSBot1");
+
+            // Parked at its CharOnMapInstance step, before the leader handover and the party delete.
+            Task<List<(string What, long Removed)>> purge = Purge();
+            await WaitForLockWaiters(1, purge);
+
+            Task<PartyToSend> leave = Characters().LeaveParty(customer, new PartyToSend
+            {
+                PartyAction = PartyAction.MessageTypeLeave,
+                PartyInfo = new PartyInfo { PartyGuid = partyGuid.ToString() },
+                PartyMembers = { new PartyMemberInfo { CharName = "Real" } }
+            });
+            await WaitForFinishOrSecondWaiter(leave);
+            await gateTx.CommitAsync();
+            await purge;
+            await leave;
+
+            Assert.Equal(0, await Scalar<int>("SELECT COUNT(*)::INT FROM PartyMember WHERE CustomerGUID = @Customer", new { Customer = customer }));
+            Assert.Equal(0, await Scalar<int>("SELECT COUNT(*)::INT FROM Party WHERE CustomerGUID = @Customer", new { Customer = customer }));
+            Assert.Equal("Real", await Scalar<string>("SELECT CharName FROM Characters WHERE CustomerGUID = @Customer", new { Customer = customer }));
+        }
+
         // A bot's shop is claimed while the purge runs. ClaimEscrow locks the shop, then its owner's Characters row. The
         // gate holds the shop, so the claim queues on it first and the purge, at its PlayerShops step, queues behind it.
         // A purge that locked the bots' Characters rows at its start held the owner's row there: once the gate opened,
