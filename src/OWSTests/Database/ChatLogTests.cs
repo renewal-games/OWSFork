@@ -1,6 +1,6 @@
 using System;
-using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using OWSChat.Service;
 using OWSData.Models.Composites;
@@ -32,14 +32,11 @@ namespace OWSTests.Database
             Enqueue(prefix + sender, prefix + target, message);
             Enqueue("Carol", null, "last");
 
-            // The writer flushes asynchronously. Search returns newest first.
-            var timer = Stopwatch.StartNew();
-            ChatLogEntry[] rows;
-            do
-            {
-                await Task.Delay(200);
-                rows = (await repository.Search(customer, "", "", 0, 3)).ToArray();
-            } while (rows.Length < 3 && timer.Elapsed < TimeSpan.FromSeconds(10));
+            // Queued before the writer starts, so all three share a batch. Stopping it writes them. Search returns newest
+            // first.
+            await writer.StartAsync(CancellationToken.None);
+            await writer.StopAsync(CancellationToken.None);
+            ChatLogEntry[] rows = (await repository.Search(customer, "", "", 0, 3)).ToArray();
 
             Assert.Equal(new[] { "Carol", prefix + "Bob", "Alice" }, rows.Select(row => row.SenderName));
             Assert.Equal(new[] { "last", "hello", "first" }, rows.Select(row => row.Message));
