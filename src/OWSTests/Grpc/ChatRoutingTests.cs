@@ -222,12 +222,72 @@ namespace OWSTests.Grpc
             using var settings = new Settings(("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", "1"),
                 ("OWS_GRPC_MAX_CONNECTIONS", "1"), ("OWS_CHAT_MAX_STREAMS_PER_USER", "1"), ("OWS_CHAT_MAX_STREAMS_PER_IP", "1"));
             await using var chat = new ChatHarness();
-            var user = Guid.NewGuid();
-            var idle = chat.Start("A", user: user, firstFrame: false);
+            var idle = chat.Start("A", firstFrame: false);
             idle.ExpectedFailure = true;
             var error = await Assert.ThrowsAsync<RpcException>(() => idle.Running.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(StatusCode.DeadlineExceeded, error.StatusCode);
-            await chat.Connect("A", user: user);
+            // Another account: A itself could get in by inheriting slots that had leaked.
+            await chat.Connect("B");
+        }
+
+        [Fact]
+        public async Task ReplacedAndDroppedStreams_KeepTheAccountsQuerySlotUntilTheirQueryEnds()
+        {
+            using var settings = new Settings(("OWS_GRPC_RATE_WINDOW_SECONDS", "1"));
+            await using var chat = new ChatHarness();
+            var user = Guid.NewGuid();
+            // A database that ignores the cancel: the query runs on after its stream has ended.
+            var stall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            chat.Membership.Stall = stall.Task;
+            chat.Membership.Set(ChatType.MessageTypeParty, chat.Customer, "A", "A");
+            try
+            {
+                var oldest = await chat.Connect("A", user: user);
+                oldest.ExpectedFailure = true;
+                _ = oldest.Queue(PartyMessage("oldest"));
+                CancellationToken query = await chat.Membership.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                using var drop = new CancellationTokenSource();
+                var others = new[]
+                {
+                    await chat.Connect("A", user: user, call: drop.Token),
+                    await chat.Connect("A", user: user, call: drop.Token)
+                };
+                await Assert.ThrowsAsync<RpcException>(() => oldest.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.True(query.IsCancellationRequested); // the replacement asked the repository to stop
+
+                // The account's other streams wait for that query rather than starting their own.
+                foreach (var other in others)
+                    _ = other.Queue(PartyMessage("other"));
+                await Task.Delay(200);
+                Assert.Equal(1, chat.Membership.Running);
+
+                // Closing every stream and waiting out the retained budget doesn't free the slot either.
+                drop.Cancel();
+                await Task.WhenAll(others.Select(o => o.Running)).WaitAsync(TimeSpan.FromSeconds(5));
+                await Task.Delay(1200);
+                await chat.Connect("B"); // sweeps accounts that are no longer in use
+                var reconnected = await chat.Connect("A", user: user);
+                Task sent = reconnected.Queue(PartyMessage("reconnected"));
+                await Task.Delay(200);
+                Assert.Equal(1, chat.Membership.Running);
+
+                // Once it ends, the account can send again.
+                stall.SetResult();
+                await sent.WaitAsync(TimeSpan.FromSeconds(5));
+                await chat.Finish();
+                Assert.Equal("reconnected", Assert.Single(reconnected.Written).Chat.Text);
+            }
+            finally
+            {
+                stall.TrySetResult();
+            }
+
+            static ClientMessage PartyMessage(string text) => new()
+            {
+                MesssageType = ChatType.MessageTypeParty,
+                Chat = new ClientMessageChat { Text = text }
+            };
         }
 
         [Fact]
@@ -631,9 +691,10 @@ namespace OWSTests.Grpc
             private readonly IUsersRepository _users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
             public SessionRepository Sessions => (SessionRepository)(object)_users;
 
-            public async Task<Connection> Connect(string name, Guid? customer = null, Guid? user = null, string peer = null)
+            public async Task<Connection> Connect(string name, Guid? customer = null, Guid? user = null, string peer = null,
+                CancellationToken call = default)
             {
-                var connection = Start(name, customer, user, peer: peer);
+                var connection = Start(name, customer, user, peer: peer, call: call);
                 await connection.Identified.WaitAsync(TimeSpan.FromSeconds(5));
                 return connection;
             }
@@ -673,14 +734,30 @@ namespace OWSTests.Grpc
         private sealed class MembershipRepository : IChatMembershipRepository
         {
             private readonly Dictionary<(ChatType, Guid, string), string[]> _members = new();
+            private int _running;
             public bool Failure { get; set; }
+            /// <summary>When set, lookups answer only once this completes, whatever their cancellation token says.</summary>
+            public Task Stall { get; set; } = Task.CompletedTask;
+            /// <summary>Completes with the first lookup's cancellation token when that lookup starts.</summary>
+            public TaskCompletionSource<CancellationToken> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public int Running => Volatile.Read(ref _running);
             public void Set(ChatType type, Guid customer, string sender, params string[] members) => _members[(type, customer, sender)] = members;
-            public Task<IEnumerable<string>> GetPartyMembers(Guid customerGUID, string characterName) => Get(ChatType.MessageTypeParty, customerGUID, characterName);
-            public Task<IEnumerable<string>> GetGuildMembers(Guid customerGUID, string characterName) => Get(ChatType.MessageTypeGuild, customerGUID, characterName);
-            private Task<IEnumerable<string>> Get(ChatType type, Guid customer, string name)
+            public Task<IEnumerable<string>> GetPartyMembers(Guid customerGUID, string characterName, CancellationToken cancellationToken) => Get(ChatType.MessageTypeParty, customerGUID, characterName, cancellationToken);
+            public Task<IEnumerable<string>> GetGuildMembers(Guid customerGUID, string characterName, CancellationToken cancellationToken) => Get(ChatType.MessageTypeGuild, customerGUID, characterName, cancellationToken);
+            private async Task<IEnumerable<string>> Get(ChatType type, Guid customer, string name, CancellationToken cancellationToken)
             {
                 if (Failure) throw new InvalidOperationException("database unavailable");
-                return Task.FromResult<IEnumerable<string>>(_members.GetValueOrDefault((type, customer, name), Array.Empty<string>()));
+                Interlocked.Increment(ref _running);
+                Started.TrySetResult(cancellationToken);
+                try
+                {
+                    await Stall;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _running);
+                }
+                return _members.GetValueOrDefault((type, customer, name), Array.Empty<string>());
             }
         }
 

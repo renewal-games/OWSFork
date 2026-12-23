@@ -157,11 +157,20 @@ namespace OWSChat.Service
             private Lease _address;
             private GrpcStreamGuard.ConnectionLease _connection;
             internal GrpcStreamGuard.MessageRateLimiter RateLimiter { get; }
+
+            /// <summary>
+            /// Held around each database query an account's messages need, so all its streams together run one at a
+            /// time. A replaced stream's query holds it until the query itself ends, so replacing streams can't pile
+            /// queries up in the database.
+            /// </summary>
+            internal SemaphoreSlim QuerySlot { get; }
             internal string AddressKey { get; }
-            internal Lease(Action release, GrpcStreamGuard.MessageRateLimiter limiter, Action evict = null, Slots slots = null)
+            internal Lease(Action release, GrpcStreamGuard.MessageRateLimiter limiter, SemaphoreSlim querySlot = null,
+                Action evict = null, Slots slots = null)
             {
                 _release = release;
                 RateLimiter = limiter;
+                QuerySlot = querySlot;
                 _evict = evict;
                 AddressKey = slots?.AddressKey;
                 _address = slots?.Address;
@@ -187,6 +196,7 @@ namespace OWSChat.Service
                 internal DateTime RetainUntil;
                 internal readonly TimeSpan Window = TimeSpan.FromSeconds(Setting("OWS_GRPC_RATE_WINDOW_SECONDS", 5));
                 internal readonly GrpcStreamGuard.MessageRateLimiter Limiter;
+                internal readonly SemaphoreSlim QuerySlot = new(1, 1);
                 internal Entry() => Limiter = new GrpcStreamGuard.MessageRateLimiter(Setting("OWS_GRPC_MSGS_PER_WINDOW", 20), Window);
             }
             private readonly Dictionary<TKey, Entry> _entries = new();
@@ -208,7 +218,9 @@ namespace OWSChat.Service
                     var now = DateTime.UtcNow;
                     if (now >= _nextSweep)
                     {
-                        foreach (var expired in _entries.Where(e => e.Value.Streams.Count == 0 && e.Value.RetainUntil <= now).Select(e => e.Key).ToArray())
+                        // An entry whose query is still running stays, or a new stream would get a second query slot.
+                        foreach (var expired in _entries.Where(e => e.Value.Streams.Count == 0 && e.Value.RetainUntil <= now
+                            && e.Value.QuerySlot.CurrentCount > 0).Select(e => e.Key).ToArray())
                             _entries.Remove(expired);
                         _nextSweep = now.AddSeconds(1);
                     }
@@ -248,7 +260,7 @@ namespace OWSChat.Service
                                     _entries.Remove(key);
                             }
                         }
-                    }, entry.Limiter, evict, slots);
+                    }, entry.Limiter, entry.QuerySlot, evict, slots);
                     node = entry.Streams.AddLast(admitted);
                 }
                 // Cancellation callbacks and ordinary disposal may re-enter chat cleanup.

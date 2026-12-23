@@ -22,9 +22,9 @@ using Xunit;
 namespace OWSTests.Database
 {
     /// <summary>
-    /// Chat's session lookups share the process's Npgsql pool with everything else chat queries. These run the
-    /// lookups through a real five-connection pool, the size the Hetzner profile gives each service
-    /// (OWS_DB_MAX_POOL_SIZE=5), so a flood of slow lookups from one address can be seen taking real connections.
+    /// Chat's session lookups share the process's Npgsql pool with everything else chat queries. These run chat
+    /// through a real five-connection pool, the size the Hetzner profile gives each service
+    /// (OWS_DB_MAX_POOL_SIZE=5), so slow queries from one address or account can be seen taking real connections.
     /// </summary>
     [Collection(SessionAuthEnvironmentCollection.Name)]
     public class ChatSessionLookupPoolTests : IClassFixture<PostgresTestDatabases>
@@ -108,11 +108,91 @@ namespace OWSTests.Database
             }
         }
 
-        private static ChatRoutingTests.Connection Start(IUsersRepository users, Guid customer, Guid session, string peer)
+        [PostgresTheory]
+        [InlineData(ChatType.MessageTypeGeneral, "AccountSanctions")]
+        [InlineData(ChatType.MessageTypeParty, "PartyMember")]
+        public async Task StalledSendQueriesFromReplacedStreams_LeaveAnotherAccountAPooledConnectionToAuthenticate(
+            ChatType type, string lockedTable)
+        {
+            string database = _databases.ConnectionString(SchemaSource.Migrated);
+            string application = "chat-send-pool-" + Guid.NewGuid().ToString("N");
+            string pooled = new NpgsqlConnectionStringBuilder(database)
+            {
+                MaxPoolSize = PoolSize,
+                ApplicationName = application
+            }.ConnectionString;
+            var options = Microsoft.Extensions.Options.Options.Create(new StorageOptions
+            {
+                OWSDBBackend = "postgres",
+                OWSDBConnectionString = pooled
+            });
+            var users = new UsersRepository(options, Microsoft.Extensions.Logging.Abstractions.NullLogger<UsersRepository>.Instance);
+            var sanctions = new SanctionsRepository(options);
+            var membership = new ChatMembershipRepository(options);
+
+            Guid customer = Guid.NewGuid();
+            Guid honest = await Login(users, customer, "honest@example.com", "Honest", SchemaSource.Migrated);
+            Guid flooder = await Login(users, customer, "flooder@example.com", "Flooder", SchemaSource.Migrated);
+
+            string previousAuth = Environment.GetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable);
+            string previousTimeout = Environment.GetEnvironmentVariable("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS");
+            Environment.SetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable, "true");
+            Environment.SetEnvironmentVariable("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", "8");
+            ChatService.UseDatabasePool(pooled);
+            var streams = new List<ChatRoutingTests.Connection>();
+            // Outside chat's pool: this lock makes the query a chat message runs wait in the database.
+            await using var locker = new NpgsqlConnection(database);
+            await locker.OpenAsync();
+            await using var transaction = await locker.BeginTransactionAsync();
+            await locker.ExecuteAsync($"LOCK TABLE {lockedTable} IN ACCESS EXCLUSIVE MODE", transaction: transaction);
+            try
+            {
+                // One account keeps replacing its oldest stream, with a message waiting on the database in each.
+                for (int i = 1; i <= PoolSize + 1; i++)
+                {
+                    var stream = Start(users, customer, flooder, $"ipv4:10.9.1.1:{i}", sanctions, membership);
+                    streams.Add(stream);
+                    await stream.Identified.WaitAsync(TimeSpan.FromSeconds(4));
+                    var message = new ClientMessage { MesssageType = type, Chat = new ClientMessageChat { Text = "stalled" } };
+                    _ = stream.Queue(message);
+                    await WaitUntil(() => ReferenceEquals(stream.Current, message));
+                }
+
+                // Another account still authenticates, well inside the handshake timeout.
+                var other = Start(users, customer, honest, "ipv4:10.9.1.2:1", sanctions, membership);
+                streams.Add(other);
+                await other.Identified.WaitAsync(TimeSpan.FromSeconds(4));
+                Assert.False(other.Running.IsCompleted);
+
+                // The replaced streams' queries were cancelled in the database, and the two open streams share one.
+                long waiting = -1;
+                for (int i = 0; i < 50 && waiting != 1; i++)
+                {
+                    await Task.Delay(50);
+                    waiting = await locker.ExecuteScalarAsync<long>(
+                        "SELECT COUNT(*) FROM pg_stat_activity WHERE application_name = @application AND wait_event_type = 'Lock'",
+                        new { application }, transaction);
+                }
+                Assert.Equal(1, waiting);
+            }
+            finally
+            {
+                await transaction.RollbackAsync();
+                ChatService.UseDatabasePool(null);
+                foreach (var stream in streams)
+                    stream.Complete();
+                await Task.WhenAll(streams.Select(s => s.Running.ContinueWith(_ => { }))).WaitAsync(TimeSpan.FromSeconds(30));
+                Environment.SetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable, previousAuth);
+                Environment.SetEnvironmentVariable("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", previousTimeout);
+            }
+        }
+
+        private static ChatRoutingTests.Connection Start(IUsersRepository users, Guid customer, Guid session, string peer,
+            ISanctionsRepository sanctions = null, IChatMembershipRepository membership = null)
         {
             var connection = new ChatRoutingTests.Connection();
             connection.Identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
-            connection.Running = new ChatService(users, null, new ChatLogWriter(null), null)
+            connection.Running = new ChatService(users, sanctions, new ChatLogWriter(null), membership)
                 .Chat(connection, connection, new ChatRoutingTests.CallContext(customer, session, peer));
             return connection;
         }
@@ -122,12 +202,13 @@ namespace OWSTests.Database
             var deadline = DateTime.UtcNow.AddSeconds(5);
             while (!condition())
             {
-                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for the lookups to start.");
+                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for the streams.");
                 await Task.Delay(20);
             }
         }
 
-        private async Task<Guid> Login(UsersRepository users, Guid customer, string email, string character)
+        private async Task<Guid> Login(UsersRepository users, Guid customer, string email, string character,
+            SchemaSource source = SchemaSource.SetupSql)
         {
             SuccessAndErrorMessage registered = await users.RegisterUser(customer, email, "pw", "Chat", "User");
             Assert.True(registered.Success, registered.ErrorMessage);
@@ -135,7 +216,7 @@ namespace OWSTests.Database
             Assert.True(login.Authenticated, login.ErrorMessage);
 
             // Chat speaks as the session's selected character; no Characters row is needed for that.
-            await using var connection = new NpgsqlConnection(_databases.ConnectionString(SchemaSource.SetupSql));
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
             Assert.Equal(1, await connection.ExecuteAsync(
                 "UPDATE UserSessions SET SelectedCharacterName = @Character WHERE UserSessionGUID = @Session",
                 new { Character = character, Session = login.UserSessionGuid.Value }));

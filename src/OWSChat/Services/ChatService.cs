@@ -62,6 +62,7 @@ namespace OWSChat.Service
             public Guid? UserSessionGuid;
             public Sanction Mute;
             public DateTime MuteCheckedAt = DateTime.MinValue;
+            public SemaphoreSlim QuerySlot; // The account's, shared by its streams; null without session auth.
             public Channel<ServerMessage> Outbox = Channel.CreateBounded<ServerMessage>(new BoundedChannelOptions(128)
             {
                 SingleReader = true,
@@ -143,8 +144,9 @@ namespace OWSChat.Service
             if (userLease == null && lease == null)
                 throw new RpcException(new Status(StatusCode.ResourceExhausted, "Chat connection limit reached."));
 
-            // Authenticated streams share the account's budget, including across reconnects.
+            // Authenticated streams share the account's budget, including across reconnects, and its query slot.
             var rateLimiter = userLease?.RateLimiter ?? GrpcStreamGuard.CreateMessageRateLimiter();
+            me.QuerySlot = userLease?.QuerySlot;
 
             Task<GrpcSessionAuth.RejectCause?> sessionCheck = me.UserSessionGuid.HasValue
                 ? CheckSessionLifetime(me, lifetime)
@@ -331,8 +333,26 @@ namespace OWSChat.Service
             return new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
         }
 
+        /// <summary>
+        /// Runs a query for one of the account's messages, one at a time across its streams. The slot is freed when the
+        /// query itself ends, not when the stream stops waiting for it (see BroadcastFrom's caller). Only streams with an
+        /// account get here: the others have no trusted identity to query for.
+        /// </summary>
+        private static async Task<T> QueryForAccount<T>(Client sender, Func<Task<T>> query, CancellationToken cancellationToken)
+        {
+            await sender.QuerySlot.WaitAsync(cancellationToken);
+            try
+            {
+                return await query();
+            }
+            finally
+            {
+                sender.QuerySlot.Release();
+            }
+        }
+
         /// <summary>The sender's active mute, re-read from AccountSanctions at most every 30 s.</summary>
-        private async Task<Sanction> GetActiveMute(Client sender)
+        private async Task<Sanction> GetActiveMute(Client sender, CancellationToken cancellationToken)
         {
             if (!sender.UserGuid.HasValue || !sender.CustomerGuid.HasValue)
                 return null;
@@ -341,12 +361,14 @@ namespace OWSChat.Service
             {
                 try
                 {
-                    sender.Mute = (await _sanctionsRepository.GetActive(sender.CustomerGuid.Value, sender.UserGuid.Value)).Mute;
+                    sender.Mute = (await QueryForAccount(sender,
+                        () => _sanctionsRepository.GetActive(sender.CustomerGuid.Value, sender.UserGuid.Value, cancellationToken),
+                        cancellationToken)).Mute;
                     sender.MuteCheckedAt = DateTime.UtcNow;
                 }
                 catch (Exception)
                 {
-                    // Keep the last known state; the next message retries.
+                    // Keep the last known state; the next message retries. If the stream ended, the caller stops.
                 }
             }
 
@@ -399,7 +421,7 @@ namespace OWSChat.Service
                 return;
             }
 
-            Sanction mute = await GetActiveMute(sender);
+            Sanction mute = await GetActiveMute(sender, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (mute != null)
             {
@@ -429,9 +451,10 @@ namespace OWSChat.Service
                     // on a long-lived stream after a leave, kick, disband or character joining another group.
                     try
                     {
-                        var members = messageType == ChatType.MessageTypeParty
-                            ? await _membershipRepository.GetPartyMembers(sender.CustomerGuid.Value, sender.Name)
-                            : await _membershipRepository.GetGuildMembers(sender.CustomerGuid.Value, sender.Name);
+                        var members = await QueryForAccount(sender, () => messageType == ChatType.MessageTypeParty
+                            ? _membershipRepository.GetPartyMembers(sender.CustomerGuid.Value, sender.Name, cancellationToken)
+                            : _membershipRepository.GetGuildMembers(sender.CustomerGuid.Value, sender.Name, cancellationToken),
+                            cancellationToken);
                         groupMembers = new HashSet<string>(members, StringComparer.OrdinalIgnoreCase);
                         if (!groupMembers.Contains(sender.Name))
                             rejection = $"You're not in a {group}.";
