@@ -201,6 +201,11 @@ namespace OWSData.SQL
                 SET QuantityRemainingForSale = QuantityRemainingForSale + @Quantity
                 WHERE PlayerShopItemID = @PlayerShopItemID";
 
+        // RestockItem for a shop that is over: claims read QuantityPendingReturn only.
+        public static readonly string RestockItemToPendingReturn = @"UPDATE PlayerShopItems
+                SET QuantityPendingReturn = QuantityPendingReturn + @Quantity
+                WHERE PlayerShopItemID = @PlayerShopItemID";
+
         // No clamp on the gold: 0 rows means the refunded proceeds are no longer pending (already in the
         // owner's wallet), and the refund must not stand. A GREATEST(..., 0) here used to turn that into a
         // silent no-op, so the buyer got the gold back while the owner kept it. XP still clamps: it is not

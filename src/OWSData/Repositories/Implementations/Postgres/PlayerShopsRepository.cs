@@ -622,9 +622,22 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = buyerCharacterID, Gold = (int)Math.Min((long)buyer.Gold + refund, int.MaxValue) },
                     transaction: tx, commandType: CommandType.Text);
 
-                await conn.ExecuteAsync(PlayerShopQueries.RestockItem,
+                // The item goes back on sale only if the shop is open once this commits: open now, or sold
+                // out and reopened by RevertSoldOutToOpen below (same condition). Otherwise nothing would
+                // move it out of the for-sale stock again, so it goes straight to the owner's pending return.
+                bool backOnSale = shop.SaleStatus == "open"
+                    || (shop.SaleStatus == "sold_out" && shop.SettlementStatus == "pending");
+                await conn.ExecuteAsync(
+                    backOnSale ? PlayerShopQueries.RestockItem : PlayerShopQueries.RestockItemToPendingReturn,
                     new { PlayerShopItemID = playerShopItemID, Quantity = quantity },
                     transaction: tx, commandType: CommandType.Text);
+                if (!backOnSale && shop.SettlementStatus == "claimed")
+                {
+                    // GetPendingClaims skips claimed shops, and this one owes the owner an item again.
+                    await conn.ExecuteAsync(PlayerShopQueries.SetSettlementStatus,
+                        new { PlayerShopID = playerShopID, CustomerGUID = customerGUID, SettlementStatus = "partially_claimed" },
+                        transaction: tx, commandType: CommandType.Text);
+                }
                 int decredited = await conn.ExecuteAsync(PlayerShopQueries.DecreditProceedsAndXp,
                     new { CustomerGUID = customerGUID, PlayerShopID = playerShopID, Proceeds = proceeds, Xp = xp },
                     transaction: tx, commandType: CommandType.Text);
