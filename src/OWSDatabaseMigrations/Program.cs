@@ -208,6 +208,24 @@ namespace OWSDatabaseMigrations
             ["SamsaraUpdates/UniqueCharacterNames_2026-10-30.sql"] =
                 "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'ux_characters_customerguid_lowercharname')",
 
+            // Both owner scripts also alter JoinTickets. If either table is missing, keep the scripts
+            // that add its columns pending so the upgrade restores them after recreating the table.
+            ["SamsaraUpdates/AddCharacterOwnerHandover_2026-10-22.sql"] =
+                "SELECT COUNT(*) = 4 FROM information_schema.columns WHERE table_schema = 'public' AND (" +
+                "    (table_name = 'characterowners' AND column_name IN ('lastconfirmedat', 'previousownertoken', 'previousowneruntil')) " +
+                "    OR (table_name = 'jointickets' AND column_name = 'handoffownertoken'))",
+
+            ["SamsaraUpdates/AddCharacterOwners_2026-10-22.sql"] =
+                "SELECT to_regclass('public.characterowners') IS NOT NULL AND " +
+                "    (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' " +
+                "    AND table_name = 'jointickets' AND column_name IN ('claimedat', 'cancelledat')) = 2",
+
+            ["SamsaraUpdates/AddJoinTickets_2026-10-21.sql"] =
+                "SELECT to_regclass('public.jointickets') IS NOT NULL",
+
+            ["SamsaraUpdates/AddQuestTable_2026-08-02.sql"] =
+                "SELECT to_regclass('public.quest') IS NOT NULL",
+
             // Only the function bodies change. With the older ones, concurrent first Steam logins fail with 23505, and a
             // login refused by LoginGate has already deleted the account's live session.
             ["SamsaraUpdates/LoginLockAndSessionReplace_2026-11-01.sql"] =
