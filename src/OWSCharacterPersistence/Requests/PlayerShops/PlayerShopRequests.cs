@@ -33,7 +33,7 @@ namespace OWSCharacterPersistence.Requests.PlayerShops
             this.repo = repo;
             customerGUID = customerGuid.CustomerGUID;
         }
-        public async Task<PlayerShopResult> Handle() => await repo.CreateShop(customerGUID, Input);
+        public async Task<PlayerShopResult> Handle() => await repo.CreateShop(customerGUID, Input, OwnerToken);
     }
 
     public class GetShopsForZoneRequest
@@ -91,7 +91,7 @@ namespace OWSCharacterPersistence.Requests.PlayerShops
             this.repo = repo;
             customerGUID = customerGuid.CustomerGUID;
         }
-        public async Task<PurchaseResult> Handle() => await repo.Purchase(customerGUID, Input);
+        public async Task<PurchaseResult> Handle() => await repo.Purchase(customerGUID, Input, OwnerToken);
     }
 
     public class ConfirmDeliveryRequest : IOwnedCharacterIdWrite
@@ -107,7 +107,7 @@ namespace OWSCharacterPersistence.Requests.PlayerShops
             this.repo = repo;
             customerGUID = customerGuid.CustomerGUID;
         }
-        public async Task<SuccessAndErrorMessage> Handle() => await repo.ConfirmDelivery(customerGUID, Input);
+        public async Task<SuccessAndErrorMessage> Handle() => await repo.ConfirmDelivery(customerGUID, Input, OwnerToken);
     }
 
     public class ResolveUndeliveredRequest
@@ -183,7 +183,7 @@ namespace OWSCharacterPersistence.Requests.PlayerShops
             this.repo = repo;
             customerGUID = customerGuid.CustomerGUID;
         }
-        public async Task<ClaimEscrowResult> Handle() => await repo.ClaimEscrow(customerGUID, Input);
+        public async Task<ClaimEscrowResult> Handle() => await repo.ClaimEscrow(customerGUID, Input, OwnerToken);
     }
 
     public class VendorTradeRequest : IOwnedCharacterIdWrite
