@@ -1448,8 +1448,8 @@ namespace OWSData.Repositories.Implementations.Postgres
         // that commits in between (zone handoff, second login) would otherwise let the replaced zone server overwrite the
         // new owner's data. Call this after locking the Characters row: claims lock that row before changing the owner,
         // so the answer holds until commit. Same policy as the controller: the replaced owner's saves still land during
-        // the handover window.
-        private static Task<bool> IsStaleOwnerUnderLock(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID, Guid? ownerToken) =>
+        // the handover window. PlayerShopsRepository runs it for the shop actions that write a character.
+        internal static Task<bool> IsStaleOwnerUnderLock(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID, Guid? ownerToken) =>
             conn.ExecuteScalarAsync<bool>(CharacterOwnersRepository.StaleByIdSql, new
             {
                 CustomerGUID = customerGUID,
