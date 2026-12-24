@@ -874,7 +874,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // VendorTrade — NPC vendor sell+buy, committed together or not at all.
         // ------------------------------------------------------------------
-        public async Task<VendorTradeResult> VendorTrade(Guid customerGUID, VendorTradeInput input)
+        public async Task<VendorTradeResult> VendorTrade(Guid customerGUID, VendorTradeInput input, Guid? ownerToken)
         {
             // Validate before the replay probe, not after. OperationId is the idempotency key: a
             // caller that omits it sends Guid.Empty, the first such trade records its result under
@@ -900,6 +900,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = input.CharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (character == null) { await tx.RollbackAsync(); return VendorTradeFail("bad_request"); }
+                // A claim can replace the owner without changing EconomyRevision while we wait for the lock.
+                if (await conn.ExecuteScalarAsync<bool>(CharacterOwnersRepository.StaleByIdSql, new
+                    {
+                        CustomerGUID = customerGUID,
+                        CharacterID = input.CharacterID,
+                        OwnerToken = ownerToken,
+                        AllowPrevious = true
+                    }, transaction: tx, commandType: CommandType.Text))
+                    { await tx.RollbackAsync(); return VendorTradeFail("stale_owner"); }
                 if (character.EconomyRevision != input.ExpectedRevision)
                     { await tx.RollbackAsync(); return VendorTradeFail("stale"); }
 

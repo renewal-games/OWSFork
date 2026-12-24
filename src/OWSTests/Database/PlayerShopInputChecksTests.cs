@@ -157,7 +157,7 @@ namespace OWSTests.Database
             await using var conn = new NpgsqlConnection(ConnectionString);
             Scenario s = await OpenShop(conn);
             VendorTradeInput vendorTrade = await SellFor(conn, s, s.BuyerID, 5);
-            Assert.True((await s.Shops.VendorTrade(s.CustomerGUID, vendorTrade)).Success);
+            Assert.True((await s.Shops.VendorTrade(s.CustomerGUID, vendorTrade, ownerToken: null)).Success);
             CharacterState buyerBefore = await Character(conn, s, s.BuyerID);
             CharacterState otherBefore = await Character(conn, s, s.OtherID);
 
@@ -191,9 +191,9 @@ namespace OWSTests.Database
             Scenario s = await OpenShop(conn);
 
             VendorTradeInput sale = await SellFor(conn, s, s.BuyerID, 5);
-            VendorTradeResult firstSale = await s.Shops.VendorTrade(s.CustomerGUID, sale);
+            VendorTradeResult firstSale = await s.Shops.VendorTrade(s.CustomerGUID, sale, ownerToken: null);
             Assert.True(firstSale.Success, firstSale.ReasonCode);
-            VendorTradeResult retriedSale = await s.Shops.VendorTrade(s.CustomerGUID, sale);
+            VendorTradeResult retriedSale = await s.Shops.VendorTrade(s.CustomerGUID, sale, ownerToken: null);
             Assert.True(retriedSale.Success, retriedSale.ReasonCode);
             Assert.Equal((firstSale.NewGold, firstSale.NewRevision), (retriedSale.NewGold, retriedSale.NewRevision));
             Assert.Equal(StartingGold + 5, (await Character(conn, s, s.BuyerID)).Gold);
@@ -263,7 +263,7 @@ namespace OWSTests.Database
                 OperationId = abandoned, PlayerShopID = s.PlayerShopID, OwnerCharacterID = s.OwnerID,
                 ClaimGold = true, ExpectedRevision = ownerBefore.Revision
             })).ReasonCode);
-            Assert.Equal("abandoned", (await s.Shops.VendorTrade(s.CustomerGUID, sale)).ReasonCode);
+            Assert.Equal("abandoned", (await s.Shops.VendorTrade(s.CustomerGUID, sale, ownerToken: null)).ReasonCode);
             Assert.Equal("abandoned", (await s.Shops.PlayerTrade(s.CustomerGUID,
                 TradeOf(abandoned, s, buyerBefore, otherBefore))).ReasonCode);
 
