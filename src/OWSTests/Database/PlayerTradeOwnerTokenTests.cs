@@ -4,16 +4,18 @@ using System.Linq;
 using System.Threading.Tasks;
 using Dapper;
 using Npgsql;
+using OWSCharacterPersistence.Requests.PlayerShops;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Implementations.Postgres;
+using OWSShared.Implementations;
 using OWSShared.Options;
 using Xunit;
 
 namespace OWSTests.Database
 {
     /// <summary>
-    /// PlayerTrade re-checks each side's owner token after it locks that side's Characters row, as the inventory saves do
+    /// PlayerTrade and VendorTrade re-check each owner token after locking the corresponding Characters row
     /// (InventoryOwnerTokenTests). The controller's check runs earlier, so a claim that commits in between must stop the trade.
     /// </summary>
     public class PlayerTradeOwnerTokenTests : IClassFixture<PostgresTestDatabases>
@@ -76,6 +78,77 @@ namespace OWSTests.Database
             Assert.True(result.Success, result.ReasonCode);
             Assert.Equal((StartingGold - JuriGiven, 1L, "Bow"), await Stored(customerGUID, first));
             Assert.Equal((StartingGold + JuriGiven, 1L, "Sword"), await Stored(customerGUID, second));
+        }
+
+        [PostgresTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task VendorTrade_OwnerLosesWriteAccessWhileWaitingForLock_NothingMoves(bool handoverEnds)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            (int first, _) = await SeedTraders(customerGUID);
+            Guid token = (await Owners().ClaimByName(customerGUID, "TraderA", MapInstanceID)).OwnerToken;
+            if (handoverEnds)
+                Assert.True((await Owners().ClaimByName(customerGUID, "TraderA", MapInstanceID + 1)).HandoverSeconds > 0);
+
+            Assert.False(await Owners().IsStaleOwnerWrite(customerGUID, first, token));
+            await using var connection = new NpgsqlConnection(ConnectionString);
+            await connection.OpenAsync();
+            await using var tx = await connection.BeginTransactionAsync();
+            var key = new { CustomerGUID = customerGUID, CharacterID = first };
+            await connection.ExecuteAsync(@"SELECT CharacterID FROM Characters
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID FOR UPDATE", key, tx);
+
+            Task<VendorTradeResult> trade = BuyFromVendor(customerGUID, first, token);
+            await WaitUntilBlockedOnLock(trade);
+
+            // End the handover or commit a new claim without one. Neither changes EconomyRevision.
+            if (handoverEnds)
+                await connection.ExecuteAsync(@"UPDATE CharacterOwners SET PreviousOwnerUntil = clock_timestamp()
+                    WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID", key, tx);
+            else
+                await connection.ExecuteAsync(@"UPDATE CharacterOwners SET OwnerToken = @NewToken,
+                    PreviousOwnerToken = NULL, PreviousOwnerUntil = NULL
+                    WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID",
+                    new { key.CustomerGUID, key.CharacterID, NewToken = Guid.NewGuid() }, tx);
+            await tx.CommitAsync();
+
+            VendorTradeResult result = await trade;
+            Assert.False(result.Success);
+            Assert.Equal("stale_owner", result.ReasonCode);
+            Assert.Equal((StartingGold, 0L, "Sword"), await Stored(customerGUID, first));
+        }
+
+        [PostgresTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task VendorTrade_CurrentOwnerOrPreviousOwnerDuringHandover_Commits(bool duringHandover)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            (int first, _) = await SeedTraders(customerGUID);
+            Guid token = (await Owners().ClaimByName(customerGUID, "TraderA", MapInstanceID)).OwnerToken;
+            if (duringHandover)
+                Assert.True((await Owners().ClaimByName(customerGUID, "TraderA", MapInstanceID + 1)).HandoverSeconds > 0);
+
+            VendorTradeResult result = await BuyFromVendor(customerGUID, first, token);
+
+            Assert.True(result.Success, result.ReasonCode);
+            Assert.Equal((StartingGold - JuriGiven, 1L, "Bow"), await Stored(customerGUID, first));
+        }
+
+        private Task<VendorTradeResult> BuyFromVendor(Guid customerGUID, int characterID, Guid ownerToken)
+        {
+            var request = new VendorTradeRequest
+            {
+                OwnerToken = ownerToken,
+                Input = new VendorTradeInput
+                {
+                    OperationId = Guid.NewGuid(), CharacterID = characterID, ExpectedRevision = 0,
+                    BuyGoldTotal = JuriGiven, PostTradeInventory = Bag("Bow")
+                }
+            };
+            request.SetData(Shops(), new HeaderCustomerGUID { CustomerGUID = customerGUID });
+            return request.Handle();
         }
 
         // The first side gives its sword and some juri for the second side's bow.

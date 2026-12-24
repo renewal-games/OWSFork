@@ -199,7 +199,7 @@ namespace OWSCharacterPersistence.Requests.PlayerShops
             this.repo = repo;
             customerGUID = customerGuid.CustomerGUID;
         }
-        public async Task<VendorTradeResult> Handle() => await repo.VendorTrade(customerGUID, Input);
+        public async Task<VendorTradeResult> Handle() => await repo.VendorTrade(customerGUID, Input, OwnerToken);
     }
 
     // Two owned characters, so PlayerShopsController checks each side's OwnerToken itself.
