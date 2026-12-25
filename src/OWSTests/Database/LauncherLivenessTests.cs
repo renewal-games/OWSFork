@@ -270,6 +270,7 @@ namespace OWSTests.Database
             using var container = new SimpleInjector.Container();
             container.Options.DefaultScopedLifestyle = new SimpleInjector.Lifestyles.AsyncScopedLifestyle();
             container.RegisterInstance<Microsoft.Extensions.Options.IOptions<StorageOptions>>(Microsoft.Extensions.Options.Options.Create(Storage(source)));
+            container.RegisterInstance<Microsoft.Extensions.Logging.ILogger<CharactersRepository>>(Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
             container.Register<OWSData.Repositories.Interfaces.ICharactersRepository, CharactersRepository>(SimpleInjector.Lifestyle.Scoped);
             container.Register<OWSData.Repositories.Interfaces.IConsoleQueriesRepository, ConsoleQueriesRepository>(SimpleInjector.Lifestyle.Scoped);
             using var worker = new OWSInstanceManagement.Services.InstanceCleanupWorker(container);
@@ -292,7 +293,7 @@ namespace OWSTests.Database
         private StorageOptions Storage(SchemaSource source) =>
             new() { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) };
 
-        private CharactersRepository Characters(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)));
+        private CharactersRepository Characters(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)), Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
 
         private InstanceManagementRepository InstanceManagement(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)));
 

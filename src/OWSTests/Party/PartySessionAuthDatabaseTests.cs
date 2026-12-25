@@ -49,7 +49,7 @@ namespace OWSTests.Party
             {
                 OWSDBBackend = "postgres",
                 OWSDBConnectionString = connectionString
-            }));
+            }), NullLogger<CharactersRepository>.Instance);
             PartyToSend roster = await characters.CreatePartyOrAddMember(customer, new PartyToSend
             {
                 PartyAction = PartyAction.MessageTypeCreate,
