@@ -14,9 +14,10 @@ using Xunit;
 namespace OWSTests.Users
 {
     /// <summary>
-    /// Character create/remove are reached from the internet-facing PublicAPI and return ErrorMessage in a 200 body,
-    /// so a database failure must come back as a fixed message, never the Npgsql/Postgres exception text.
-    /// The failure is logged with the client-supplied character name, which must not be able to forge log lines.
+    /// Character create/remove/select, logout and region selection are reached from the internet-facing PublicAPI and
+    /// return ErrorMessage in a 200 body, so a database failure must come back as a fixed message, never the
+    /// Npgsql/Postgres exception text. The failure is logged: a client-supplied character name must not be able to
+    /// forge log lines, and a session GUID, which is a bearer credential, must not be in the log at all.
     /// </summary>
     public class CharacterErrorMessageTests
     {
@@ -44,6 +45,50 @@ namespace OWSTests.Users
 
             Assert.False(result.Success);
             Assert.Equal(UsersRepository.RemoveCharacterFailedMessage, result.ErrorMessage);
+        }
+
+        [Fact]
+        public async Task Logout_DatabaseFailureReturnsGenericMessageAndLogsWithoutSession()
+        {
+            Guid customerGUID = Guid.NewGuid();
+            Guid userSessionGUID = Guid.NewGuid();
+            var logger = new CapturingLogger();
+
+            SuccessAndErrorMessage result = await Repository(logger).Logout(customerGUID, userSessionGUID);
+
+            Assert.False(result.Success);
+            Assert.Equal(UsersRepository.LogoutFailedMessage, result.ErrorMessage);
+            AssertFailureLogged(logger, "Logout", customerGUID);
+            AssertNotLogged(logger, userSessionGUID);
+        }
+
+        [Fact]
+        public async Task UserSessionSetSelectedCharacter_DatabaseFailureReturnsGenericMessageAndLogsWithoutSession()
+        {
+            Guid customerGUID = Guid.NewGuid();
+            Guid userSessionGUID = Guid.NewGuid();
+            var logger = new CapturingLogger();
+
+            SuccessAndErrorMessage result = await Repository(logger).UserSessionSetSelectedCharacter(customerGUID, userSessionGUID, "SomeCharacter");
+
+            Assert.False(result.Success);
+            Assert.Equal(UsersRepository.SetSelectedCharacterFailedMessage, result.ErrorMessage);
+            AssertFailureLogged(logger, "UserSessionSetSelectedCharacter", customerGUID);
+            AssertNotLogged(logger, userSessionGUID);
+        }
+
+        // Takes the user GUID, not the session GUID, so there is no session to keep out of the log.
+        [Fact]
+        public async Task SetPreferredServerRegion_DatabaseFailureReturnsGenericMessageAndLogs()
+        {
+            Guid customerGUID = Guid.NewGuid();
+            var logger = new CapturingLogger();
+
+            SuccessAndErrorMessage result = await Repository(logger).SetPreferredServerRegion(customerGUID, Guid.NewGuid(), "SEA");
+
+            Assert.False(result.Success);
+            Assert.Equal(UsersRepository.SetPreferredServerRegionFailedMessage, result.ErrorMessage);
+            AssertFailureLogged(logger, "SetPreferredServerRegion", customerGUID);
         }
 
         // ValidateCharacterName trims before checking, so leading/trailing line breaks reach the repository on create.
@@ -95,6 +140,21 @@ namespace OWSTests.Users
             Assert.Equal(valid, error == "");
         }
 
+        private static void AssertFailureLogged(CapturingLogger logger, string operation, Guid customerGUID)
+        {
+            Assert.NotNull(logger.Message);
+            Assert.NotNull(logger.Exception);
+            Assert.StartsWith(operation + " failed", logger.Message);
+            Assert.Contains(customerGUID.ToString(), logger.Message);
+        }
+
+        // The message holds every structured property; sinks also print the exception.
+        private static void AssertNotLogged(CapturingLogger logger, Guid secret)
+        {
+            Assert.DoesNotContain(secret.ToString(), logger.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(secret.ToString(), logger.Exception.ToString(), StringComparison.OrdinalIgnoreCase);
+        }
+
         // Text sinks print the formatted message; structured sinks print the CharacterName property. Check both.
         private static void AssertNoLineBreaks(CapturingLogger logger)
         {
@@ -110,6 +170,7 @@ namespace OWSTests.Users
         private sealed class CapturingLogger : ILogger<UsersRepository>
         {
             public string Message { get; private set; }
+            public Exception Exception { get; private set; }
             public object CharacterName { get; private set; }
 
             public IDisposable BeginScope<TState>(TState state) => null;
@@ -120,6 +181,7 @@ namespace OWSTests.Users
             {
                 Assert.Equal(LogLevel.Error, logLevel);
                 Message = formatter(state, exception);
+                Exception = exception;
                 CharacterName = (state as IEnumerable<KeyValuePair<string, object>>)?
                     .FirstOrDefault(property => property.Key == "CharacterName").Value;
             }

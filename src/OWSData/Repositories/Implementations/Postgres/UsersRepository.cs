@@ -27,6 +27,9 @@ namespace OWSData.Repositories.Implementations.Postgres
         // Returned instead of ex.Message so Npgsql/Postgres error text (table, column and type names) never reaches clients.
         public const string CreateCharacterFailedMessage = "Character creation failed. Please try again.";
         public const string RemoveCharacterFailedMessage = "Character removal failed. Please try again.";
+        public const string LogoutFailedMessage = "Logout failed. Please try again.";
+        public const string SetSelectedCharacterFailedMessage = "Character selection failed. Please try again.";
+        public const string SetPreferredServerRegionFailedMessage = "Server region selection failed. Please try again.";
 
         private readonly IOptions<StorageOptions> _storageOptions;
         private readonly ILogger<UsersRepository> _logger;
@@ -410,8 +413,10 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
+                // No session GUID in the log: it is a bearer credential.
+                _logger.LogError(ex, "Logout failed for customer {CustomerGUID}", customerGuid);
                 outputObject.Success = false;
-                outputObject.ErrorMessage = ex.Message;
+                outputObject.ErrorMessage = LogoutFailedMessage;
 
                 return outputObject;
             }
@@ -443,8 +448,10 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
+                // No session GUID in the log: it is a bearer credential.
+                _logger.LogError(ex, "UserSessionSetSelectedCharacter failed for customer {CustomerGUID}", customerGUID);
                 outputObject.Success = false;
-                outputObject.ErrorMessage = ex.Message;
+                outputObject.ErrorMessage = SetSelectedCharacterFailedMessage;
 
                 return outputObject;
             }
@@ -780,8 +787,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
+                _logger.LogError(ex, "SetPreferredServerRegion failed for customer {CustomerGUID}", customerGuid);
                 outputObject.Success = false;
-                outputObject.ErrorMessage = ex.Message;
+                outputObject.ErrorMessage = SetPreferredServerRegionFailedMessage;
 
                 return outputObject;
             }
