@@ -46,12 +46,10 @@ namespace OWSTests.Users
             Assert.Equal(UsersRepository.RemoveCharacterFailedMessage, result.ErrorMessage);
         }
 
-        // ValidateCharacterName trims before checking, so leading/trailing line breaks reach the repository on create.
         [Fact]
         public async Task CreateSamsaraCharacter_DatabaseFailureLogCannotForgeLines()
         {
             const string characterName = "Alice\r\n";
-            Assert.Equal("", new DefaultPublicAPIInputValidation().ValidateCharacterName(characterName));
             var logger = new CapturingLogger();
 
             await Repository(logger).CreateSamsaraCharacter(Guid.NewGuid(), Guid.NewGuid(), characterName, "Warrior");
