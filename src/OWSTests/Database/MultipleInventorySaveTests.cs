@@ -137,7 +137,7 @@ namespace OWSTests.Database
         private StorageOptions Storage(SchemaSource source) =>
             new() { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) };
 
-        private CharactersRepository Characters(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)));
+        private CharactersRepository Characters(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)), Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
 
         private PlayerShopsRepository Shops(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)));
 
