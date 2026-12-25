@@ -71,6 +71,34 @@ namespace OWSTests.Database
             Assert.Equal(1, await CharacterCount(source, customerGUID, "ExpiryHero"));
         }
 
+        [PostgresFact]
+        public async Task CreateSamsaraCharacter_RefusesExpiredSession()
+        {
+            // Its own database: AddSamsaraCharacter uses setup.sql columns of Class, Characters and CharInventory
+            // (mostly stats) that the migrated schema lacks, so they are put back here.
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            await RestoreSetupColumns(connectionString, "class", "characters", "charinventory");
+            await using var connection = new NpgsqlConnection(connectionString);
+            UsersRepository users = Repository(connectionString);
+            Guid customerGUID = Guid.NewGuid();
+            await connection.ExecuteAsync(
+                "INSERT INTO Class (CustomerGUID, ClassName, StartingMapName, X, Y, Z, Gold) VALUES (@CustomerGUID, 'Wanderer', 'StartMap', 0, 0, 0, 0)",
+                new { CustomerGUID = customerGUID });
+            Guid session = await Login(users, customerGUID, "creator@example.com");
+
+            await BackdateLogin(connectionString, session, "UserSessionMaxAge() - INTERVAL '1 minute'");
+            CreateCharacter live = await users.CreateSamsaraCharacter(customerGUID, session, "LiveHero", "Wanderer", "{}");
+            Assert.True(live.Success, live.ErrorMessage);
+
+            await BackdateLogin(connectionString, session, "UserSessionMaxAge() + INTERVAL '1 minute'");
+            CreateCharacter expired = await users.CreateSamsaraCharacter(customerGUID, session, "ExpiredHero", "Wanderer", "{}");
+
+            Assert.False(expired.Success);
+            Assert.Equal("Invalid User Session", expired.ErrorMessage);
+            Assert.Equal(new[] { "LiveHero" }, await connection.QueryAsync<string>(
+                "SELECT CharName FROM Characters WHERE CustomerGUID = @CustomerGUID", new { CustomerGUID = customerGUID }));
+        }
+
         [PostgresTheory]
         [InlineData(SchemaSource.SetupSql)]
         [InlineData(SchemaSource.Migrated)]
@@ -143,8 +171,10 @@ namespace OWSTests.Database
             Assert.Null(await caching.GetUserSession(customerGUID, session));
         }
 
-        private UsersRepository Repository(SchemaSource source) =>
-            new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) }),
+        private UsersRepository Repository(SchemaSource source) => Repository(_databases.ConnectionString(source));
+
+        private static UsersRepository Repository(string connectionString) =>
+            new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = connectionString }),
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<UsersRepository>.Instance);
 
         private static CachingUsersRepository Caching(UsersRepository users, InMemorySessionCache cache) =>
@@ -160,9 +190,25 @@ namespace OWSTests.Database
             return login.UserSessionGuid.Value;
         }
 
-        private async Task BackdateLogin(SchemaSource source, Guid session, string age)
+        /// <summary>Adds the columns these tables have in setup.sql and the database lacks, nullable and without defaults.</summary>
+        private async Task RestoreSetupColumns(string connectionString, params string[] tables)
         {
-            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
+            await using var setup = new NpgsqlConnection(_databases.ConnectionString(SchemaSource.SetupSql));
+            IEnumerable<string> statements = await setup.QueryAsync<string>(
+                @"SELECT format('ALTER TABLE %I ADD COLUMN IF NOT EXISTS %I %s', table_name, column_name, data_type)
+                  FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY(@Tables)",
+                new { Tables = tables });
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.ExecuteAsync(string.Join(";\n", statements));
+        }
+
+        private Task BackdateLogin(SchemaSource source, Guid session, string age) =>
+            BackdateLogin(_databases.ConnectionString(source), session, age);
+
+        private static async Task BackdateLogin(string connectionString, Guid session, string age)
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
             Assert.Equal(1, await connection.ExecuteAsync(
                 $"UPDATE UserSessions SET LoginDate = LOCALTIMESTAMP - ({age}) WHERE UserSessionGUID = @Session",
                 new { Session = session }));
