@@ -46,6 +46,15 @@ namespace OWSTests.Grpc
         }
 
         [Fact]
+        public void SessionTag_PreservesExistingLogFormat()
+        {
+            var context = new TestServerCallContext();
+            context.Headers.Add(GrpcSessionAuth.UserSessionGuidHeader, "00112233-4455-6677-8899-AABBCCDDEEFF");
+
+            Assert.Equal("e34f7b59", GrpcSessionAuth.SessionTag(context));
+        }
+
+        [Fact]
         public async Task Chat_RejectsStreamWithoutSession_WhenVariableUnset()
         {
             Environment.SetEnvironmentVariable(GrpcSessionAuth.RequireSessionAuthVariable, null);

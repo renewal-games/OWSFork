@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSPublicAPI.Services;
+using OWSShared.Grpc;
 using OWSShared.Interfaces;
 using Serilog;
 
@@ -100,8 +101,8 @@ namespace OWSPublicAPI.Requests.Users
 
         private async Task RecordUserLogin(string result, string steamId, string personaName, Guid? userSessionGuid)
         {
-            Log.Information("user_login {Method} {Result} steam {SteamId} {PersonaName} session {UserSessionGuid}",
-                "steam", result, steamId, personaName, userSessionGuid);
+            Log.Information("user_login {Method} {Result} steam {SteamId} {PersonaName} session {Session}",
+                "steam", result, steamId, personaName, GrpcSessionAuth.SessionTag(userSessionGuid.GetValueOrDefault()));
             await auditRepository.Add(customerGUID, "publicapi", personaName ?? steamId, "user_login", "steam:" + steamId,
                 new { method = "steam", result, userSessionGuid });
         }

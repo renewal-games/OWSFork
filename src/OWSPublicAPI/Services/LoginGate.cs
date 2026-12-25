@@ -5,6 +5,7 @@ using OWSData.Models;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
+using OWSShared.Grpc;
 using Serilog;
 
 namespace OWSPublicAPI.Services
@@ -52,7 +53,7 @@ namespace OWSPublicAPI.Services
             catch (Exception ex)
             {
                 // Fail closed, as the login functions did when they replaced the earlier sessions themselves.
-                Log.Error(ex, "user_login could not admit session {UserSessionGuid}", userSessionGUID);
+                Log.Error(ex, "user_login could not admit session {Session}", GrpcSessionAuth.SessionTag(userSessionGUID));
                 refusal = ("unavailable", UnavailableMessage);
             }
 

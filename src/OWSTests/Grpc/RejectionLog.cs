@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
@@ -8,7 +9,7 @@ using Xunit;
 namespace OWSTests.Grpc
 {
     /// <summary>
-    /// Captures grpc_session_rejected events from the static Serilog logger GrpcSessionAuth.LogRejected writes to.
+    /// Captures session events from the static Serilog logger.
     /// Safe only inside the non-parallel session-auth collection.
     /// </summary>
     internal sealed class RejectionLog : ILogEventSink, IDisposable
@@ -21,16 +22,19 @@ namespace OWSTests.Grpc
             Log.Logger = new LoggerConfiguration().MinimumLevel.Verbose().WriteTo.Sink(this).CreateLogger();
         }
 
-        public IReadOnlyList<LogEvent> Rejections
+        public IReadOnlyList<LogEvent> Events
         {
             get
             {
                 lock (_events)
                 {
-                    return _events.FindAll(e => e.MessageTemplate.Text.StartsWith("grpc_session_rejected", StringComparison.Ordinal));
+                    return _events.ToArray();
                 }
             }
         }
+
+        public IReadOnlyList<LogEvent> Rejections =>
+            Events.Where(e => e.MessageTemplate.Text.StartsWith("grpc_session_rejected", StringComparison.Ordinal)).ToArray();
 
         public void Emit(LogEvent logEvent)
         {
