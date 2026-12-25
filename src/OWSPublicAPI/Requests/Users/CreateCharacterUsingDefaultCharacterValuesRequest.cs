@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using OWSData.Models.Composites;
 using OWSData.Repositories.Interfaces;
@@ -50,8 +51,15 @@ namespace OWSPublicAPI.Requests.Users
         /// </remarks>
         public async Task<SuccessAndErrorMessage> Handle()
         {
-            //Validate Character Name
-            string errorMessage = _publicAPIInputValidation.ValidateCharacterName(_createCharacterUsingDefaultCharacterValuesDTO.CharacterName);
+            string characterName = _createCharacterUsingDefaultCharacterValuesDTO.CharacterName;
+            string errorMessage = _publicAPIInputValidation.ValidateCharacterName(characterName);
+
+            if (String.IsNullOrEmpty(errorMessage) && characterName.Contains("  "))
+            {
+                // Leave edge whitespace to the validator. Collapsing interior spaces can take a name below the minimum length.
+                characterName = Regex.Replace(characterName, @"(?<=\S) {2,}(?=\S)", " ");
+                errorMessage = _publicAPIInputValidation.ValidateCharacterName(characterName);
+            }
 
             if (!String.IsNullOrEmpty(errorMessage))
             {
@@ -62,7 +70,7 @@ namespace OWSPublicAPI.Requests.Users
             }
 
             //Make sure Character Name is Unique
-            var characterToLookup = await _charactersRepository.GetCharByCharName(_customerGUID, _createCharacterUsingDefaultCharacterValuesDTO.CharacterName);
+            var characterToLookup = await _charactersRepository.GetCharByCharName(_customerGUID, characterName);
 
             if (characterToLookup != null)
             {
@@ -84,7 +92,7 @@ namespace OWSPublicAPI.Requests.Users
             }
 
             SuccessAndErrorMessage result = await _usersRepository.CreateCharacterUsingDefaultCharacterValues(_customerGUID, userSession.UserGuid.Value,
-                _createCharacterUsingDefaultCharacterValuesDTO.CharacterName, _createCharacterUsingDefaultCharacterValuesDTO.DefaultSetName);
+                characterName, _createCharacterUsingDefaultCharacterValuesDTO.DefaultSetName);
 
             if (result == null || !result.Success)
             {

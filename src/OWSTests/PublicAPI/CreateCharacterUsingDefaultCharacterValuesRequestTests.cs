@@ -7,6 +7,7 @@ using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSPublicAPI.DTOs;
 using OWSPublicAPI.Requests.Users;
+using OWSShared.Implementations;
 using OWSShared.Interfaces;
 using Xunit;
 
@@ -24,6 +25,51 @@ namespace OWSTests.PublicAPI
             SuccessAndErrorMessage result = await Handle(new SuccessAndErrorMessage { Success = true, ErrorMessage = "" });
 
             Assert.True(result.Success);
+        }
+
+        [Fact]
+        public async Task RepeatedSpaces_UseSingleSpaceForLookupAndCreation()
+        {
+            string lookedUp = null;
+            string created = null;
+            ICharactersRepository characters = Stub<ICharactersRepository>.Create(new()
+            {
+                [nameof(ICharactersRepository.GetCharByCharName)] = args =>
+                {
+                    lookedUp = (string)args[1];
+                    return Task.FromResult<GetCharByCharName>(null);
+                }
+            });
+
+            var result = await Handle(new SuccessAndErrorMessage { Success = true }, characters, "Alice  Smith", name => created = name);
+
+            Assert.True(result.Success);
+            Assert.Equal("Alice Smith", lookedUp);
+            Assert.Equal("Alice Smith", created);
+        }
+
+        [Fact]
+        public async Task RepeatedSpaces_WhenSingleSpaceNameExists_ReturnsNameAlreadyExists()
+        {
+            ICharactersRepository characters = Stub<ICharactersRepository>.Create(new()
+            {
+                [nameof(ICharactersRepository.GetCharByCharName)] = args =>
+                    Task.FromResult((string)args[1] == "Alice Smith" ? new GetCharByCharName() : null)
+            });
+
+            var result = await Handle(null, characters, "Alice  Smith");
+
+            Assert.False(result.Success);
+            Assert.Equal(CharacterCreationMessages.CharacterNameAlreadyExists, result.ErrorMessage);
+        }
+
+        [Fact]
+        public async Task RepeatedSpaces_WhenCollapsedNameIsTooShort_ReturnsValidationError()
+        {
+            var result = await Handle(null, characterName: "A  B");
+
+            Assert.False(result.Success);
+            Assert.Equal(new DefaultPublicAPIInputValidation().ValidateCharacterName("A B"), result.ErrorMessage);
         }
 
         [Fact]
@@ -81,7 +127,8 @@ namespace OWSTests.PublicAPI
             Assert.Equal(CharacterCreationMessages.CharacterCreationFailed, result.ErrorMessage);
         }
 
-        private static Task<SuccessAndErrorMessage> Handle(SuccessAndErrorMessage repositoryResult, ICharactersRepository characters = null)
+        private static Task<SuccessAndErrorMessage> Handle(SuccessAndErrorMessage repositoryResult, ICharactersRepository characters = null,
+            string characterName = "Hero", Action<string> onCreate = null)
         {
             var userMembers = new Dictionary<string, Func<object[], object>>
             {
@@ -89,24 +136,25 @@ namespace OWSTests.PublicAPI
             };
             if (repositoryResult != null)
             {
-                userMembers[nameof(IUsersRepository.CreateCharacterUsingDefaultCharacterValues)] = _ => Task.FromResult(repositoryResult);
+                userMembers[nameof(IUsersRepository.CreateCharacterUsingDefaultCharacterValues)] = args =>
+                {
+                    onCreate?.Invoke((string)args[2]);
+                    return Task.FromResult(repositoryResult);
+                };
             }
             IUsersRepository users = Stub<IUsersRepository>.Create(userMembers);
             characters ??= Stub<ICharactersRepository>.Create(new()
             {
                 [nameof(ICharactersRepository.GetCharByCharName)] = _ => Task.FromResult<GetCharByCharName>(null)
             });
-            IPublicAPIInputValidation validation = Stub<IPublicAPIInputValidation>.Create(new()
-            {
-                [nameof(IPublicAPIInputValidation.ValidateCharacterName)] = _ => ""
-            });
+            var validation = new DefaultPublicAPIInputValidation();
             IHeaderCustomerGUID customer = Stub<IHeaderCustomerGUID>.Create(new()
             {
                 ["get_CustomerGUID"] = _ => Guid.NewGuid()
             });
 
             var request = new CreateCharacterUsingDefaultCharacterValuesRequest(
-                new CreateCharacterUsingDefaultCharacterValuesDTO { UserSessionGUID = Guid.NewGuid(), CharacterName = "Hero", DefaultSetName = "doesnotexist" },
+                new CreateCharacterUsingDefaultCharacterValuesDTO { UserSessionGUID = Guid.NewGuid(), CharacterName = characterName, DefaultSetName = "doesnotexist" },
                 users, characters, validation, customer);
 
             return request.Handle();
