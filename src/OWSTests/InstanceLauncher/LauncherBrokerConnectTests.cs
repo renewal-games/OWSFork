@@ -200,7 +200,7 @@ namespace OWSTests.InstanceLauncher
             }
         }
 
-        private sealed class FixedWritableOptions : IWritableOptions<OWSInstanceLauncherOptions>
+        internal sealed class FixedWritableOptions : IWritableOptions<OWSInstanceLauncherOptions>
         {
             public FixedWritableOptions(OWSInstanceLauncherOptions value)
             {
