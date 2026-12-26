@@ -186,8 +186,8 @@ returns a non-throwing result describing what was skipped.
 - **`UpdatePosition` Z+1** is applied once per load against a physics-reported position; there is no
   feedback loop and gravity settles it. Not a defect.
 - **Guild on Postgres** calls stored procedures (`AddNewGuild`, `AddNewGuildMember`,
-  `GetInitialGuildMembers`) that do not exist in any Postgres migration, and swallows the resulting
-  exceptions into empty `catch` blocks. Broken — but OWSGuild is deliberately omitted from the
+  `GetInitialGuildMembers`) that do not exist in any Postgres migration, so every guild write fails
+  (logged and returned to the caller as an error). Broken — but OWSGuild is deliberately omitted from the
   deployment profile. Out of MVP scope; confirm the guild UI is disabled client-side.
 - **TLS.** The deployment profile ships a Caddy TLS proxy for the public-facing services. Real gap
   only if `OWS_PUBLIC_API_DOMAIN` is unset while `OWS_API_BIND=0.0.0.0`. Config checklist, not code.

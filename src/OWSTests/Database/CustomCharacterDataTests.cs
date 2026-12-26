@@ -124,7 +124,8 @@ namespace OWSTests.Database
 
         private CharactersRepository Repository(SchemaSource source) =>
             new(Microsoft.Extensions.Options.Options.Create(
-                new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) }));
+                new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) }),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
 
         private static AddOrUpdateCustomCharacterData Write(string characterName, string field, string value) =>
             new() { CharacterName = characterName, CustomFieldName = field, FieldValue = value };

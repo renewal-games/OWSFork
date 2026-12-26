@@ -324,7 +324,8 @@ namespace OWSTests.Database
         }
 
         private CharactersRepository Characters(SchemaSource source) =>
-            new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) }));
+            new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) }),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
 
         private CharacterOwnersRepository Owners(SchemaSource source) =>
             new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) }));
@@ -392,7 +393,9 @@ namespace OWSTests.Database
                 OwnerToken = ownerToken
             };
             request.SetData(
-                new CharactersRepository(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) })),
+                new CharactersRepository(
+                    Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) }),
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance),
                 new HeaderCustomerGUID { CustomerGUID = customerGUID },
                 economyOptions ?? new EconomyOptions());
             return request;
@@ -406,7 +409,9 @@ namespace OWSTests.Database
                 Inventory = inventory
             };
             request.SetData(
-                new CharactersRepository(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) })),
+                new CharactersRepository(
+                    Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) }),
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance),
                 new HeaderCustomerGUID { CustomerGUID = customerGUID },
                 new EconomyOptions());
             return request;

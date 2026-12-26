@@ -423,7 +423,7 @@ namespace OWSTests.Database
 
         private StorageOptions Storage() => new() { OWSDBBackend = "postgres", OWSDBConnectionString = LiveConnectionString };
 
-        private CharactersRepository Characters() => new(Microsoft.Extensions.Options.Options.Create(Storage()));
+        private CharactersRepository Characters() => new(Microsoft.Extensions.Options.Options.Create(Storage()), Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
 
         private CharacterOwnersRepository Owners() => new(Microsoft.Extensions.Options.Options.Create(Storage()));
 

@@ -9,6 +9,7 @@ using Npgsql;
 using System.Threading;
 using System.Threading.Tasks;
 using Dapper.Transaction;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OWSData.Models;
 using OWSData.Models.Composites;
@@ -16,6 +17,7 @@ using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSData.Models.Tables;
 using OWSData.SQL;
+using OWSShared;
 using OWSShared.Options;
 using PartyServiceApp.Protos;
 using GuildServiceApp.Protos;
@@ -25,11 +27,16 @@ namespace OWSData.Repositories.Implementations.Postgres
 {
     public class CharactersRepository : ICharactersRepository
     {
-        private readonly IOptions<StorageOptions> _storageOptions;
+        // Sent to the client in GuildError instead of the exception, so Npgsql/Postgres error text never reaches it.
+        public const string LoadGuildFailedMessage = "Guild information could not be loaded. Please try again.";
 
-        public CharactersRepository(IOptions<StorageOptions> storageOptions)
+        private readonly IOptions<StorageOptions> _storageOptions;
+        private readonly ILogger<CharactersRepository> _logger;
+
+        public CharactersRepository(IOptions<StorageOptions> storageOptions, ILogger<CharactersRepository> logger)
         {
             _storageOptions = storageOptions;
+            _logger = logger;
         }
 
         private readonly AsyncLocal<ScopedDbConnection> _scopedConnection = new AsyncLocal<ScopedDbConnection>();
@@ -2985,6 +2992,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
+                _logger.LogError(ex, "CreateGuildOrAddMember failed for customer {CustomerGuid}, action {GuildAction}, guild {GuildName}",
+                    customerGUID, guildRequest.GuildAction, LogSanitizer.Sanitize(guildRequest.GuildInfo?.GuildName));
+                throw;
             }
             return guildRequest;
         }
@@ -3004,9 +3014,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                     p.Add("@CharName", charName);
 
                     
-                    int guildId = await Connection.QuerySingleAsync<int>(GenericQueries.GetGuildId,
+                    int? guildId = await Connection.QuerySingleOrDefaultAsync<int?>(GenericQueries.GetGuildId,
                     p,
                     commandType: CommandType.Text);
+
+                    // Not being in a guild is normal, not a failure to log or report.
+                    if (guildId == null)
+                    {
+                        return guildRequest;
+                    }
 
                     p = new DynamicParameters();
                     p.Add("@CustomerGUID", customerGUID);
@@ -3029,7 +3045,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
-                guildRequest.GuildError = ex.ToString();
+                _logger.LogError(ex, "GetInitialGuildSettings failed for customer {CustomerGuid}, character {CharacterName}",
+                    customerGUID, LogSanitizer.Sanitize(charName));
+                guildRequest.GuildError = LoadGuildFailedMessage;
             }
             guildRequest.GuildInfo.GuildGuid = guildRequest.GuildInfo.GuildGuid.Replace("-", "");
             return guildRequest;
@@ -3067,7 +3085,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
-
+                _logger.LogError(ex, "AddGuildAbilities failed for customer {CustomerGuid}, guild {GuildGuid}",
+                    customerGUID, LogSanitizer.Sanitize(guildInfo.GuildInfo?.GuildGuid));
+                throw;
             }
             return guildInfo;
         }

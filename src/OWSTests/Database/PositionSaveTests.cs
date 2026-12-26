@@ -144,7 +144,9 @@ namespace OWSTests.Database
         {
             var request = new UpdateAllPlayerPositionsRequest { SerializedPlayerLocationData = serialized, MapName = "" };
             request.SetData(
-                new CharactersRepository(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = ConnectionString })),
+                new CharactersRepository(
+                    Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = ConnectionString }),
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance),
                 new HeaderCustomerGUID { CustomerGUID = customerGUID });
             return await request.Handle();
         }
