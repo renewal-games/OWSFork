@@ -13,21 +13,24 @@ namespace OWSShared.Implementations
 
         public string ValidateCharacterName(string charName)
         {
-            //Test for empty Character Names or Character Names that are shorter than the minimum Character name Length
-            string normalizedCharacterName = charName?.Trim();
-            if (String.IsNullOrEmpty(normalizedCharacterName) || normalizedCharacterName.Length < 4)
+            if (String.IsNullOrEmpty(charName) || charName.Length < 4)
             {
                 return "Please enter a valid Character Name that is at least 4 characters in length.";
             }
 
-            if (normalizedCharacterName.Length > MaxCharacterNameLength)
+            if (charName.Length > MaxCharacterNameLength)
             {
                 return $"Please enter a Character Name that is no more than {MaxCharacterNameLength} characters in length.";
             }
 
+            if (char.IsWhiteSpace(charName[0]) || char.IsWhiteSpace(charName[^1]))
+            {
+                return "Please enter a Character Name without leading or trailing whitespace.";
+            }
+
             // Test for character names that use characters other than letters, numbers, spaces, or underscores.
-            Regex regex = new Regex(@"^[A-Za-z0-9_ ]+$");
-            if (!regex.IsMatch(normalizedCharacterName))
+            Regex regex = new Regex(@"^[A-Za-z0-9_ ]+\z");
+            if (!regex.IsMatch(charName))
             {
                 return "Please enter a Character Name that only contains letters, numbers, spaces, and underscores.";
             }
