@@ -640,10 +640,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
 
                 // The item goes back on sale only if the shop is open once this commits: open now, or sold
-                // out and reopened by RevertSoldOutToOpen below (same condition). Otherwise nothing would
-                // move it out of the for-sale stock again, so it goes straight to the owner's pending return.
+                // out and reopened here. Otherwise nothing would move it out of the for-sale stock again,
+                // so it goes straight to the owner's pending return.
+                // Reopening can wait for a CreateShop on the owner's account, which holds its character's row.
+                // That character can be this buyer, so the reopen comes after the buyer lock, never before it.
                 bool backOnSale = shop.SaleStatus == "open"
-                    || (shop.SaleStatus == "sold_out" && shop.SettlementStatus == "pending");
+                    || await TryReopenSoldOutShop(conn, tx, customerGUID, playerShopID);
                 await conn.ExecuteAsync(
                     backOnSale ? PlayerShopQueries.RestockItem : PlayerShopQueries.RestockItemToPendingReturn,
                     new { PlayerShopItemID = playerShopItemID, Quantity = quantity },
@@ -659,9 +661,6 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, PlayerShopID = playerShopID, Proceeds = proceeds, Xp = xp },
                     transaction: tx, commandType: CommandType.Text);
                 if (decredited != 1) { await tx.RollbackAsync(); return new ResolveUndeliveredResult { Success = false, ReasonCode = "proceeds_claimed" }; }
-                await conn.ExecuteAsync(PlayerShopQueries.RevertSoldOutToOpen,
-                    new { CustomerGUID = customerGUID, PlayerShopID = playerShopID },
-                    transaction: tx, commandType: CommandType.Text);
                 // Same assertion as ConfirmDelivery: 0 rows means the purchase was resolved
                 // concurrently and this refund + restock must not stand.
                 int restocked = await conn.ExecuteAsync(PlayerShopQueries.MarkPurchaseRestocked,
@@ -676,6 +675,30 @@ namespace OWSData.Repositories.Implementations.Postgres
             {
                 await SafeRollback(tx);
                 throw;
+            }
+        }
+
+        // One open shop per account (AddPlayerShops_2026-07-12.sql).
+        private const string OpenShopPerAccountIndex = "ux_playershops_open_per_account";
+
+        // Puts a sold-out, unclaimed shop back on sale. False when the shop is not in that state, or when the owner's
+        // account has opened another shop since: this one then stays sold_out. The index decides rather than a check
+        // beforehand, because a CreateShop can commit between the two. The savepoint keeps the caller's transaction usable.
+        private static async Task<bool> TryReopenSoldOutShop(DbConnection conn, DbTransaction tx, Guid customerGUID, long playerShopID)
+        {
+            const string savepoint = "reopen_sold_out_shop";
+            await tx.SaveAsync(savepoint);
+            try
+            {
+                return await conn.ExecuteAsync(PlayerShopQueries.RevertSoldOutToOpen,
+                    new { CustomerGUID = customerGUID, PlayerShopID = playerShopID },
+                    transaction: tx, commandType: CommandType.Text) == 1;
+            }
+            catch (PostgresException pg) when (pg.SqlState == PostgresErrorCodes.UniqueViolation
+                && pg.ConstraintName == OpenShopPerAccountIndex)
+            {
+                await tx.RollbackAsync(savepoint);
+                return false;
             }
         }
 
