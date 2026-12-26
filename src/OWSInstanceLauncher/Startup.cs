@@ -197,10 +197,10 @@ namespace OWSInstanceLauncher
             //container.Register<IOWSInstanceLauncherDataRepository, OWSData.Repositories.Implementations.InMemory.OWSInstanceLauncherDataRepository> (Lifestyle.Singleton);
             container.RegisterSingleton<IOWSInstanceLauncherDataRepository, OWSData.Repositories.Implementations.InMemory.OWSInstanceLauncherDataRepository>();
 
-            //Retry launcher registration, activation and RabbitMQ setup every 10 seconds until startup succeeds.
+            //Keep checking after startup so a lost RabbitMQ consumer can be restarted.
             container.RegisterInstance(new TimedHostedService<IInstanceLauncherJob>.Settings(
                 interval: TimeSpan.FromSeconds(10),
-                runOnce: true,
+                runOnce: false,
                 action: processor => processor.DoWork(),
                 dispose: processor => processor.Dispose()
             ));
