@@ -27,6 +27,13 @@ namespace OWSData.Repositories.Implementations.Postgres
                   AND ClaimedAt IS NULL AND CancelledAt IS NULL
                 RETURNING CharacterID, CharacterName, StartMode, HandoffOwnerToken";
 
+        // A late logout on the same instance can remove the reservation between ticket issue and claim.
+        // Only restore it if the instance still exists. CharOnMapInstance has no foreign key to MapInstances.
+        private const string EnsureMembershipSql = @"INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID)
+                SELECT CustomerGUID, @CharacterID, MapInstanceID FROM MapInstances
+                WHERE CustomerGUID = @CustomerGUID AND MapInstanceID = @MapInstanceID
+                ON CONFLICT DO NOTHING";
+
         private const string CharacterByNameSql = @"SELECT CharacterID, CharName AS CharacterName FROM Characters
                 WHERE CustomerGUID = @CustomerGUID AND CharName = @CharacterName";
 
@@ -155,6 +162,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                 ticket.CharacterName, mapInstanceID, kind, ticket.HandoffOwnerToken);
             if (result.Success)
             {
+                await connection.ExecuteAsync(EnsureMembershipSql, new
+                {
+                    CustomerGUID = customerGUID,
+                    ticket.CharacterID,
+                    MapInstanceID = mapInstanceID
+                }, transaction);
                 await transaction.CommitAsync();
             }
             return result;
