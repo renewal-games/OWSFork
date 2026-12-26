@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSShared.Grpc;
+using OWSShared.Implementations;
 using OWSShared.Interfaces;
 using Serilog;
 
@@ -13,6 +14,10 @@ namespace OWSPublicAPI.Requests.Users
 {
     public class LoginAndCreateSessionRequest : IRequestHandler<LoginAndCreateSessionRequest, IActionResult>, IRequest
     {
+        // Legacy md5-crypt passwords can exceed registration's 72-byte bcrypt limit.
+        private const int MaxLoginPasswordLength = 1024;
+        private const string InvalidCredentials = "Invalid email or password";
+
         public string Email { get; set; }
         public string Password { get; set; }
 
@@ -33,9 +38,18 @@ namespace OWSPublicAPI.Requests.Users
 
         public async Task<IActionResult> Handle()
         {
+            // Trim spaces only, as the login function's TRIM() does.
+            string email = Email?.Trim(' ');
+            if (email?.Length > DefaultPublicAPIInputValidation.MaxEmailLength || Password?.Length > MaxLoginPasswordLength)
+            {
+                // Refused before any database work, so there is a log line but no audit row. Never log the submitted values.
+                Log.Information("user_login {Method} {Result}", "password", "oversized");
+                return new OkObjectResult(new PlayerLoginAndCreateSession { Authenticated = false, ErrorMessage = InvalidCredentials });
+            }
+
             try
             {
-                output = await usersRepository.LoginAndCreateSession(customerGUID, Email, Password, false);
+                output = await usersRepository.LoginAndCreateSession(customerGUID, email, Password, false);
             }
             catch (Exception ex)
             {
@@ -56,7 +70,7 @@ namespace OWSPublicAPI.Requests.Users
             bool loggedIn = output.Authenticated && output.UserSessionGuid.HasValue && output.UserSessionGuid != Guid.Empty;
             if (!loggedIn && string.IsNullOrWhiteSpace(output.ErrorMessage))
             {
-                output.ErrorMessage = "Invalid email or password";
+                output.ErrorMessage = InvalidCredentials;
             }
 
             string result = loggedIn ? "ok" : "refused";
@@ -73,7 +87,7 @@ namespace OWSPublicAPI.Requests.Users
             // No email in the log, which leaves the box; the audit row, in our own database, keeps it.
             Log.Information("user_login {Method} {Result} session {Session}", "password", result,
                 GrpcSessionAuth.SessionTag(output.UserSessionGuid.GetValueOrDefault()));
-            await auditRepository.Add(customerGUID, "publicapi", Email, "user_login", "password",
+            await auditRepository.Add(customerGUID, "publicapi", email, "user_login", "password",
                 new { method = "password", result, userSessionGuid = output.UserSessionGuid });
             return new OkObjectResult(output);
         }

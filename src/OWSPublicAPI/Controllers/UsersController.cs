@@ -33,6 +33,8 @@ namespace OWSPublicAPI.Controllers
     [ApiController]
     public class UsersController : Controller
     {
+        private const int MaxLoginBodyBytes = 32 * 1024;
+
         private readonly ILogger _logger;
         private readonly Container _container;
         private readonly IUsersRepository _usersRepository;
@@ -180,6 +182,7 @@ namespace OWSPublicAPI.Controllers
         /// </remarks>
         [HttpPost]
         [Route("LoginAndCreateSession")]
+        [RequestSizeLimit(MaxLoginBodyBytes)]
         [Produces(typeof(PlayerLoginAndCreateSession))]
         public async Task<IActionResult> LoginAndCreateSession([FromBody] LoginAndCreateSessionRequest request)
         {
@@ -192,6 +195,7 @@ namespace OWSPublicAPI.Controllers
         /// </summary>
         [HttpPost]
         [Route("ExternalLoginAndCreateSession")]
+        [RequestSizeLimit(MaxLoginBodyBytes)]
         [Produces(typeof(PlayerLoginAndCreateSession))]
         public async Task<IActionResult> ExternalLoginAndCreateSession([FromBody] ExternalLoginAndCreateSessionRequest request)
         {
@@ -208,6 +212,7 @@ namespace OWSPublicAPI.Controllers
         /// </remarks>
         [HttpPost]
         [Route("SteamLoginAndCreateSession")]
+        [RequestSizeLimit(MaxLoginBodyBytes)]
         [Produces(typeof(PlayerLoginAndCreateSession))]
         public async Task<IActionResult> SteamLoginAndCreateSession([FromBody] SteamLoginAndCreateSessionRequest request)
         {
