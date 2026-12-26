@@ -19,7 +19,7 @@ RUN dotnet build "OWSManagement.csproj" -c Release -o /app/build
 FROM node:26 as build-node
 WORKDIR /wwwroot
 COPY --from=build /src/OWSManagement/wwwroot .
-RUN npm install
+RUN npm ci
 RUN npm run build
 
 FROM build AS publish
