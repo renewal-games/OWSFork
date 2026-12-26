@@ -18,7 +18,7 @@ namespace OWSTests.InstanceLauncher
 {
     /// <summary>
     /// Startup retries Instance Management and RabbitMQ until the launcher is consuming both command queues.
-    /// TimedHostedService calls DoWork again every 10 seconds until a call returns without throwing.
+    /// TimedHostedService calls DoWork every 10 seconds, including after startup.
     /// </summary>
     public class LauncherBrokerConnectTests
     {
@@ -73,6 +73,75 @@ namespace OWSTests.InstanceLauncher
             listener.Dispose();
             Assert.Equal("ShutDownInstanceLauncher", instanceManagement.Calls.Last());
         }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ConsumerLoss_PausesHeartbeatsUntilBothQueuesAreConsumingAgain(bool cancelSpinUp)
+        {
+            var broker = new FakeBroker();
+            var launcherData = new OWSInstanceLauncherDataRepository();
+            var instanceManagement = new InstanceManagementHttpClientFactory();
+            var listener = Listener(broker, launcherData, instanceManagement);
+            var healthMonitor = new ServerLauncherHealthMonitoring(
+                Microsoft.Extensions.Options.Options.Create(new OWSInstanceLauncherOptions()), instanceManagement,
+                new ZoneServerProcessesRepository(), launcherData);
+
+            listener.DoWork();
+            Assert.Equal(WorldServerId, launcherData.GetWorldServerID());
+            var spinUp = Consumer(broker.Models[0]);
+            var shutDown = Consumer(broker.Models[1]);
+            if (cancelSpinUp)
+            {
+                await spinUp.HandleBasicCancel("ctag-1");
+            }
+            else
+            {
+                await shutDown.HandleModelShutdown(broker.Models[1].Model,
+                    new ShutdownEventArgs(ShutdownInitiator.Peer, 406, "channel closed"));
+            }
+
+            Assert.Equal(0, launcherData.GetWorldServerID());
+            healthMonitor.DoWork();
+            Assert.Equal(new[] { "RegisterLauncher", "StartInstanceLauncher" }, instanceManagement.Calls);
+
+            listener.DoWork();
+            // A late notification from the old connection must not take down the replacement.
+            await shutDown.HandleBasicCancel("ctag-1");
+            listener.DoWork();
+            Assert.Equal(1, broker.Aborts);
+            Assert.Equal(2, broker.ConnectAttempts);
+            Assert.Equal(new[] { "ows.serverspinup.7.launcher", "ows.servershutdown.7.launcher" },
+                broker.Models.Skip(2).SelectMany(model => model.Consumers).Select(consumer => consumer.Queue));
+            Assert.Equal(WorldServerId, launcherData.GetWorldServerID());
+            healthMonitor.DoWork();
+            Assert.Equal(new[] { "GetZoneInstancesForWorldServer", "CleanUpInstances" }, instanceManagement.Calls.Skip(2));
+        }
+
+        [Fact]
+        public async Task ConnectionDrop_LeavesBothConsumersToRabbitMQRecovery()
+        {
+            var broker = new FakeBroker();
+            var listener = Listener(broker);
+            listener.DoWork();
+
+            broker.IsOpen = false;
+            var reason = new ShutdownEventArgs(ShutdownInitiator.Library, 541, "connection lost");
+            foreach (var model in broker.Models)
+            {
+                await Consumer(model).HandleModelShutdown(model.Model, reason);
+            }
+            listener.DoWork();
+            broker.IsOpen = true;
+            listener.DoWork();
+
+            Assert.Equal(0, broker.Aborts);
+            Assert.Equal(1, broker.ConnectAttempts);
+            Assert.Equal(2, broker.Models.SelectMany(model => model.Consumers).Count());
+        }
+
+        private static IAsyncBasicConsumer Consumer(FakeModel model) =>
+            Assert.IsAssignableFrom<IAsyncBasicConsumer>(Assert.Single(model.Consumers).Consumer);
 
         [Fact]
         public void DoWork_ActivatesEvenWithACachedWorldServerId()
@@ -161,6 +230,7 @@ namespace OWSTests.InstanceLauncher
             public int FailCreateModelNumber { get; set; }
             public int ConnectAttempts { get; private set; }
             public int Aborts { get; private set; }
+            public bool IsOpen { get; set; } = true;
             public List<FakeModel> Models { get; } = new();
 
             private int _createModelCalls;
@@ -181,6 +251,7 @@ namespace OWSTests.InstanceLauncher
                 return OWSTests.PublicAPI.GetServerToConnectToRequestTests.Stub<IConnection>.Create(new()
                 {
                     [nameof(IConnection.CreateModel)] = _ => CreateModel(),
+                    ["get_" + nameof(IConnection.IsOpen)] = _ => IsOpen,
                     ["add_" + nameof(IConnection.ConnectionShutdown)] = _ => null,
                     [nameof(IConnection.Abort)] = _ => { Aborts++; return null; },
                     [nameof(IConnection.Close)] = _ => null

@@ -50,7 +50,9 @@ namespace OWSInstanceLauncher.Services
         //Serialize startup attempts and keep shutdown from racing an in-flight activation.
         private readonly object _startupLock = new object();
         private bool _launcherRegistered;
-        private bool _consumersStarted;
+        //RabbitMQ callbacks can run during BasicConsume or Abort. Never hold this lock across broker calls.
+        private readonly object _readinessLock = new object();
+        private IConnection _consumerConnection;
         private bool _disposed;
 
         public ServerLauncherMQListener(IWritableOptions<OWSInstanceLauncherOptions> owsInstanceLauncherOptions, IOptions<APIPathOptions> owsAPIPathOptions, IOptions<RabbitMQOptions> rabbitMQOptions, IHttpClientFactory httpClientFactory, IZoneServerProcessesRepository zoneServerProcessesRepository,
@@ -125,20 +127,19 @@ namespace OWSInstanceLauncher.Services
 
             serverShutDownQueueName = LauncherCommandChannel.DeclareLauncherQueue(serverShutDownChannel, LauncherCommandChannel.ShutDownExchange, _worldServerId);
             serverShutDownChannel.BasicQos(0, 1, false);
-
-
-            connection.ConnectionShutdown += RabbitMQ_ConnectionShutdown;
         }
 
-        //TimedHostedService retries failed startup attempts every 10 seconds. RabbitMQ.Client recovers the consumers
-        //after a connection drop once startup has succeeded.
+        //TimedHostedService retries failed startup attempts and lost consumers every 10 seconds.
         public void DoWork()
         {
             lock (_startupLock)
             {
-                if (_disposed || _consumersStarted)
+                lock (_readinessLock)
                 {
-                    return;
+                    if (_disposed || _consumerConnection != null)
+                    {
+                        return;
+                    }
                 }
 
                 if (!_launcherRegistered)
@@ -154,7 +155,13 @@ namespace OWSInstanceLauncher.Services
 
                 try
                 {
+                    //Retire the other consumer before replacing the pair.
+                    CloseRabbitMQ();
                     InitRabbitMQ();
+                    lock (_readinessLock)
+                    {
+                        _consumerConnection = connection;
+                    }
                     StartConsumers();
                 }
                 catch (Exception ex)
@@ -165,9 +172,15 @@ namespace OWSInstanceLauncher.Services
                     throw;
                 }
 
-                //Start seeds the database heartbeat. Let health monitoring renew it only once both queues are consuming.
-                _owsInstanceLauncherDataRepository.SetWorldServerID(_worldServerId);
-                _consumersStarted = true;
+                lock (_readinessLock)
+                {
+                    //The first consumer may have stopped while the second was starting.
+                    if (_consumerConnection == null)
+                    {
+                        return;
+                    }
+                    _owsInstanceLauncherDataRepository.SetWorldServerID(_worldServerId);
+                }
                 Log.Information("Registered OWS Instance Launcher with RabbitMQ ServerSpinUp Queue Success!");
             }
         }
@@ -176,6 +189,10 @@ namespace OWSInstanceLauncher.Services
         {
             if (connection != null)
             {
+                lock (_readinessLock)
+                {
+                    _consumerConnection = null;
+                }
                 //Abort, not Close: it doesn't throw on a connection that is already broken, and its channels and consumers go with it.
                 RunShutDownStep("aborting the RabbitMQ connection", connection.Abort);
             }
@@ -190,7 +207,7 @@ namespace OWSInstanceLauncher.Services
             //Server Spin Up
             var serverSpinUpConsumer = new AsyncEventingBasicConsumer(serverSpinUpChannel);
 
-            serverSpinUpConsumer.Received += (model, ea) => ProcessDelivery(serverSpinUpChannel, ea, "spin-up", async () =>
+            serverSpinUpConsumer.Received += (model, ea) => ProcessDelivery(serverSpinUpConsumer.Model, ea, "spin-up", async () =>
             {
                 MQSpinUpServerMessage serverSpinUpMessage = MQSpinUpServerMessage.Deserialize(ea.Body.ToArray());
                 Log.Information($"Server Spin Up Message Received: {serverSpinUpMessage.CustomerGUID} WorldServerID: {serverSpinUpMessage.WorldServerID} ZoneInstanceID: {serverSpinUpMessage.ZoneInstanceID} MapName: {serverSpinUpMessage.MapName} Port: {serverSpinUpMessage.Port} Redelivered: {ea.Redelivered}");
@@ -202,10 +219,7 @@ namespace OWSInstanceLauncher.Services
                     serverSpinUpMessage.Port);
             });
 
-            serverSpinUpConsumer.Shutdown += OnServerSpinUpConsumerShutdown;
-            serverSpinUpConsumer.Registered += OnServerSpinUpConsumerRegistered;
-            serverSpinUpConsumer.Unregistered += OnServerSpinUpConsumerUnregistered;
-            serverSpinUpConsumer.ConsumerCancelled += OnServerSpinUpConsumerConsumerCancelled;
+            WatchConsumer(serverSpinUpConsumer, serverSpinUpQueueName);
 
             //Manual ack: a command is only removed from the queue once it has been handled (see ProcessDelivery).
             serverSpinUpChannel.BasicConsume(queue: serverSpinUpQueueName,
@@ -215,7 +229,7 @@ namespace OWSInstanceLauncher.Services
             //Server Shut Down
             var serverShutDownConsumer = new AsyncEventingBasicConsumer(serverShutDownChannel);
 
-            serverShutDownConsumer.Received += (model, ea) => ProcessDelivery(serverShutDownChannel, ea, "shut-down", async () =>
+            serverShutDownConsumer.Received += (model, ea) => ProcessDelivery(serverShutDownConsumer.Model, ea, "shut-down", async () =>
             {
                 MQShutDownServerMessage serverShutDownMessage = MQShutDownServerMessage.Deserialize(ea.Body.ToArray());
                 Log.Information($"Server Shut Down Message Received: {serverShutDownMessage.CustomerGUID} ZoneInstanceID: {serverShutDownMessage.ZoneInstanceID} Redelivered: {ea.Redelivered}");
@@ -225,10 +239,7 @@ namespace OWSInstanceLauncher.Services
                 );
             });
 
-            serverShutDownConsumer.Shutdown += OnServerShutDownConsumerShutdown;
-            serverShutDownConsumer.Registered += OnServerShutDownConsumerRegistered;
-            serverShutDownConsumer.Unregistered += OnServerShutDownConsumerUnregistered;
-            serverShutDownConsumer.ConsumerCancelled += OnServerShutDownConsumerConsumerCancelled;
+            WatchConsumer(serverShutDownConsumer, serverShutDownQueueName);
 
             serverShutDownChannel.BasicConsume(queue: serverShutDownQueueName,
                                          autoAck: false,
@@ -715,18 +726,27 @@ namespace OWSInstanceLauncher.Services
             return false;
         }
 
-        private Task OnServerSpinUpConsumerConsumerCancelled(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerSpinUpConsumerUnregistered(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerSpinUpConsumerRegistered(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerSpinUpConsumerShutdown(object sender, ShutdownEventArgs e) { return Task.CompletedTask; }
+        private void WatchConsumer(AsyncEventingBasicConsumer consumer, string queue)
+        {
+            var owner = connection;
+            //RabbitMQ.Client 6.8.1 also raises ConsumerCancelled on channel shutdown.
+            consumer.ConsumerCancelled += (_, _) =>
+            {
+                lock (_readinessLock)
+                {
+                    //Ignore callbacks from retired consumers and leave connection drops to automatic recovery.
+                    if (_consumerConnection != owner || !owner.IsOpen)
+                    {
+                        return Task.CompletedTask;
+                    }
 
-        private Task OnServerShutDownConsumerConsumerCancelled(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerShutDownConsumerUnregistered(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerShutDownConsumerRegistered(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerShutDownConsumerShutdown(object sender, ShutdownEventArgs e) { return Task.CompletedTask; }
-
-
-        private void RabbitMQ_ConnectionShutdown(object sender, ShutdownEventArgs e) { }
+                    _consumerConnection = null;
+                    _owsInstanceLauncherDataRepository.SetWorldServerID(0);
+                }
+                Log.Warning("RabbitMQ consumer for {Queue} stopped. Pausing launcher heartbeats until both consumers restart.", queue);
+                return Task.CompletedTask;
+            };
+        }
 
         private static void RunShutDownStep(string description, Action step)
         {
@@ -750,7 +770,11 @@ namespace OWSInstanceLauncher.Services
                 }
 
                 _disposed = true;
-                _owsInstanceLauncherDataRepository.SetWorldServerID(0);
+                lock (_readinessLock)
+                {
+                    _consumerConnection = null;
+                    _owsInstanceLauncherDataRepository.SetWorldServerID(0);
+                }
             }
 
             Log.Information("Shutting Down OWS Instance Launcher...");
