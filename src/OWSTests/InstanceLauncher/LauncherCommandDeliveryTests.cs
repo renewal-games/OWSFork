@@ -286,6 +286,26 @@ namespace OWSTests.InstanceLauncher
             Assert.Contains("CompleteZoneInstanceShutdown", instanceManagement.Calls);
         }
 
+        [Fact]
+        public async Task SpinUp_KeptThroughAnOutage_IsFinishedWithoutAServer_WhenItsRowIsGoneAfterwards()
+        {
+            var instanceManagement = new FakeInstanceManagement { LookupFailure = "503" };
+            StartedListener(instanceManagement, out FakeModel model, (_, _) => Task.CompletedTask);
+
+            await DeliverSpinUp(model, 1, redelivered: false);
+            await DeliverSpinUp(model, 2, redelivered: true);
+
+            //The row went stale during the outage and was cleaned up before the next lookup.
+            instanceManagement.LookupFailure = null;
+            instanceManagement.Row = new GetServerInstanceFromPort();
+            await DeliverSpinUp(model, 3, redelivered: true);
+
+            Assert.Equal(new[] { (1UL, true), (2UL, true) }, model.Nacks);
+            Assert.Equal(new ulong[] { 3 }, model.Acks);
+            //Refused at the lookup: it never got as far as the instance limit, which would have cleaned the row up.
+            Assert.Equal("GetZoneInstanceForSpinUp", instanceManagement.Calls.Last());
+        }
+
         [Theory]
         [InlineData("400")]
         [InlineData("401")]
@@ -412,10 +432,11 @@ namespace OWSTests.InstanceLauncher
             return new BasicDeliverEventArgs { DeliveryTag = deliveryTag, Redelivered = redelivered, Body = Body };
         }
 
-        /// <summary>Instance Management as the launcher sees it. LookupFailure is how the spin-up lookup fails, or null when it answers with the row.</summary>
+        /// <summary>Instance Management as the launcher sees it. LookupFailure is how the spin-up lookup fails, or null when it answers with Row, which is empty when there is no such row.</summary>
         private sealed class FakeInstanceManagement : HttpMessageHandler, IHttpClientFactory
         {
             public string LookupFailure { get; set; }
+            public GetServerInstanceFromPort Row { get; set; } = MatchingRow();
             public List<string> Calls { get; } = new();
 
             public HttpClient CreateClient(string name) =>
@@ -431,7 +452,7 @@ namespace OWSTests.InstanceLauncher
                     "StartInstanceLauncher" => Respond(HttpStatusCode.OK, "7"),
                     "GetZoneInstanceForSpinUp" => LookupFailure switch
                     {
-                        null => Respond(HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(MatchingRow())),
+                        null => Respond(HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(Row)),
                         "no response" => throw new HttpRequestException("connection refused"),
                         //What HttpClient throws when its Timeout elapses.
                         "timeout" => throw new TaskCanceledException("timed out", new TimeoutException()),
