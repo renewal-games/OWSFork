@@ -28,7 +28,7 @@ namespace OWSTests.Database
                 OWSDBBackend = "postgres",
                 OWSDBConnectionString = _connectionString
             });
-            _characters = new CharactersRepository(options);
+            _characters = new CharactersRepository(options, Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
             _owners = new CharacterOwnersRepository(options);
             _tickets = new JoinTicketsRepository(options);
         }
