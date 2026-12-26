@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
+using OWSShared.Grpc;
 using OWSShared.Interfaces;
 using Serilog;
 
@@ -70,7 +71,8 @@ namespace OWSPublicAPI.Requests.Users
             }
 
             // No email in the log, which leaves the box; the audit row, in our own database, keeps it.
-            Log.Information("user_login {Method} {Result} session {UserSessionGuid}", "password", result, output.UserSessionGuid);
+            Log.Information("user_login {Method} {Result} session {Session}", "password", result,
+                GrpcSessionAuth.SessionTag(output.UserSessionGuid.GetValueOrDefault()));
             await auditRepository.Add(customerGUID, "publicapi", Email, "user_login", "password",
                 new { method = "password", result, userSessionGuid = output.UserSessionGuid });
             return new OkObjectResult(output);

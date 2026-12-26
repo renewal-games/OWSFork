@@ -7,9 +7,12 @@ using Microsoft.AspNetCore.Mvc;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
+using OWSPublicAPI.DTOs;
 using OWSPublicAPI.Requests.Users;
 using OWSPublicAPI.Services;
 using OWSShared.Interfaces;
+using OWSTests.Grpc;
+using Serilog.Events;
 using Xunit;
 
 namespace OWSTests.PublicAPI
@@ -20,9 +23,10 @@ namespace OWSTests.PublicAPI
     /// admitted one ends the earlier sessions; a database error answers "Login service unavailable" instead of throwing.
     /// Database behaviour is in OWSTests.Database.LoginSessionReplaceTests.
     /// </summary>
+    [Collection(SessionAuthEnvironmentCollection.Name)]
     public class LoginHandlerTests
     {
-        private static readonly Guid SessionGUID = Guid.NewGuid();
+        private static readonly Guid SessionGUID = new("00112233-4455-6677-8899-aabbccddeeff");
         private static readonly Guid UserGUID = Guid.NewGuid();
 
         [Fact]
@@ -76,9 +80,37 @@ namespace OWSTests.PublicAPI
         }
 
         [Fact]
+        public async Task SuccessfulLoginsAndLogout_LogOnlyTheSessionTag()
+        {
+            var env = new Env(banned: false);
+            using var log = new RejectionLog();
+
+            Assert.True((await env.Password()).Authenticated);
+            Assert.True((await env.Steam()).Authenticated);
+            Assert.True((await env.Logout()).Success);
+
+            Assert.Collection(log.Events,
+                e => Assert.Equal("password", RejectionLog.Property(e, "Method")),
+                e => Assert.Equal("steam", RejectionLog.Property(e, "Method")),
+                e => Assert.StartsWith("user_logout", e.MessageTemplate.Text));
+            Assert.All(log.Events, e => AssertSessionTag(e, "e34f7b59"));
+        }
+
+        private static void AssertSessionTag(LogEvent logEvent, string expected)
+        {
+            string message = logEvent.RenderMessage();
+            Assert.DoesNotContain(SessionGUID.ToString(), message, StringComparison.OrdinalIgnoreCase);
+            Assert.All(logEvent.Properties.Values, value =>
+                Assert.DoesNotContain(SessionGUID.ToString(), value.ToString(), StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(expected, RejectionLog.Property(logEvent, "Session"));
+            Assert.Contains(expected, message);
+        }
+
+        [Fact]
         public async Task EndingEarlierSessionsFails_RefusesAsUnavailable_LogsOutTheNewSession()
         {
             var env = new Env(banned: false, endEarlierThrows: true);
+            using var log = new RejectionLog();
 
             PlayerLoginAndCreateSession password = await env.Password();
             PlayerLoginAndCreateSession steam = await env.Steam();
@@ -90,6 +122,11 @@ namespace OWSTests.PublicAPI
                 Assert.Equal(LoginGate.UnavailableMessage, result.ErrorMessage);
             }
             Assert.Equal(new[] { SessionGUID, SessionGUID }, env.LoggedOutSessions());
+            Assert.Collection(log.Events,
+                error => AssertSessionTag(error, "e34f7b59"),
+                refusal => AssertSessionTag(refusal, "none"),
+                error => AssertSessionTag(error, "e34f7b59"),
+                refusal => AssertSessionTag(refusal, "none"));
         }
 
         [Fact]
@@ -173,6 +210,9 @@ namespace OWSTests.PublicAPI
                 request.SetData(_usersProxy, _steam, _customer, _audit, _gate);
                 return Body(await request.Handle());
             }
+
+            public Task<SuccessAndErrorMessage> Logout() =>
+                new LogoutRequest(new LogoutDTO { UserSessionGUID = SessionGUID }, _usersProxy, _customer, _audit).Handle();
 
             public Guid[] LoggedOutSessions() =>
                 _users.Calls.Where(c => c.Method == "Logout").Select(c => (Guid)c.Args[1]).ToArray();
