@@ -125,6 +125,7 @@ services:
      - RabbitMQOptions__RabbitMQPort=${RabbitMQPort}
      - RabbitMQOptions__RabbitMQUserName=${RabbitMQUserName}
      - RabbitMQOptions__RabbitMQPassword=${RabbitMQPassword}
+     - OWS_SAMSARA_SERVICE_KEY=${OWS_SAMSARA_SERVICE_KEY:-}
     ports:
       - "44323:80"
       - "44324:443"
@@ -148,6 +149,7 @@ services:
      - RabbitMQOptions__RabbitMQPort=${RabbitMQPort}
      - RabbitMQOptions__RabbitMQUserName=${RabbitMQUserName}
      - RabbitMQOptions__RabbitMQPassword=${RabbitMQPassword}
+     - OWS_SAMSARA_SERVICE_KEY=${OWS_SAMSARA_SERVICE_KEY:-}
     ports:
       - "44325:80"
       - "44326:443"

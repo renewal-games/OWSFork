@@ -52,6 +52,17 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    - name: Check local Compose service key forwarding
+      env:
+        OWS_SAMSARA_SERVICE_KEY: test
+        APPDATA: /tmp
+      run: |
+        for platform in windows linux osx; do
+          docker compose -f docker-compose.yml -f "docker-compose.override.$platform.yml" config --format json |
+            jq -e '.services | .owscharacterpersistence.environment.OWS_SAMSARA_SERVICE_KEY == env.OWS_SAMSARA_SERVICE_KEY
+              and .owsglobaldata.environment.OWS_SAMSARA_SERVICE_KEY == env.OWS_SAMSARA_SERVICE_KEY'
+        done
+
     - name: Setup .NET
       uses: actions/setup-dotnet@v6
       with:
