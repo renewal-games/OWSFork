@@ -438,8 +438,9 @@ whose shape depends on `Action`), and `ClientIP`, which only the admin console f
 | `zone` | `trade_completed` | the trade's first player | the second player | `actorGave` / `targetGave` (item tag, quantity, refine, instanceId) and `actorJuri` / `targetJuri` |
 
 Zone servers write through `OWSCharacterPersistence` `POST api/Audit/Add` with the service key. A write that fails
-is logged as `audit_write_failed` (zone log, or the service's log) and is not retried. Read it on the console's
-Audit Log page, or in SQL:
+is logged as `audit_write_failed` (zone log, or the service's log) and is not retried. For a `publicapi` row the
+service's line leaves the actor out: it names a player, and the logs leave the box. Read the audit log on the
+console's Audit Log page, or in SQL:
 
 ```sql
 SELECT CreateDate, Source, Actor, Action, Target, Detail FROM AuditLog ORDER BY AuditLogID DESC LIMIT 50;
