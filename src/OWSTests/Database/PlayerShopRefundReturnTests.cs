@@ -78,11 +78,11 @@ namespace OWSTests.Database
         [PostgresFact]
         public async Task RefundOfAClaimedShop_ListsTheShopForClaimingAgain()
         {
-            // ClaimEscrow does not check SaleStatus: a claim on an open shop with nothing pending settles it.
+            // ClaimEscrow used to settle an open shop with nothing pending (issue #420); such rows can still exist.
             await using var conn = new NpgsqlConnection(_databases.ConnectionString(SchemaSource.Migrated));
             Scenario s = await OpenShop(conn, quantity: 1);
-            ClaimEscrowResult early = await Claim(conn, s, new List<ClaimItemInput>());
-            Assert.Equal("claimed", early.SettlementStatus);
+            await conn.ExecuteAsync("UPDATE PlayerShops SET SettlementStatus = 'claimed' WHERE PlayerShopID = @PlayerShopID",
+                new { s.PlayerShopID });
             Guid purchase = await Purchase(conn, s, 1);
             Assert.Empty(await s.Shops.GetPendingClaims(s.CustomerGUID, s.OwnerID));
 
