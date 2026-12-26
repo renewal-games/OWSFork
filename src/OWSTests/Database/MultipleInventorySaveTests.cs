@@ -102,7 +102,7 @@ namespace OWSTests.Database
                 PostTradeInventory = bag
             };
 
-            Exception refusal = await Record.ExceptionAsync(() => Shops(source).VendorTrade(customerGUID, input));
+            Exception refusal = await Record.ExceptionAsync(() => Shops(source).VendorTrade(customerGUID, input, ownerToken: null));
 
             await AssertInventoriesUnchanged(source, customerGUID);
             Assert.IsType<InvalidOperationException>(refusal);
