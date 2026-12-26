@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -29,6 +32,7 @@ namespace OWSTests.InstanceLauncher
     public class LauncherCommandDeliveryTests
     {
         private static readonly byte[] Body = { 1, 2, 3 };
+        private static readonly Guid LauncherCustomerGuid = Guid.NewGuid();
 
         [Fact]
         public void Publish_IsPersistentMandatoryAndConfirmed()
@@ -248,6 +252,96 @@ namespace OWSTests.InstanceLauncher
             Assert.Equal(new[] { (5UL, true), (6UL, false) }, model.Nacks);
         }
 
+        [Theory]
+        [InlineData("503")]
+        [InlineData("500")]
+        [InlineData("429")]
+        [InlineData("408")]
+        [InlineData("no response")]
+        [InlineData("timeout")]
+        public async Task SpinUp_WhoseLookupInstanceManagementCannotAnswer_IsRequeuedAfterADelayUntilItCan(string failure)
+        {
+            var instanceManagement = new FakeInstanceManagement { LookupFailure = failure };
+            var delays = new List<TimeSpan>();
+            StartedListener(instanceManagement, out FakeModel model, (delay, _) =>
+            {
+                delays.Add(delay);
+                return Task.CompletedTask;
+            });
+
+            await DeliverSpinUp(model, 1, redelivered: false);
+            await DeliverSpinUp(model, 2, redelivered: true);
+            await DeliverSpinUp(model, 3, redelivered: true);
+
+            Assert.Empty(model.Acks);
+            Assert.Equal(new[] { (1UL, true), (2UL, true), (3UL, true) }, model.Nacks);
+            Assert.Equal(Enumerable.Repeat(ServerLauncherMQListener.SpinUpLookupRetryDelay, 3), delays);
+
+            //Instance Management is back: the lookup passes and the command is handled, which here ends at the instance limit of 0.
+            instanceManagement.LookupFailure = null;
+            await DeliverSpinUp(model, 4, redelivered: true);
+
+            Assert.Equal(new ulong[] { 4 }, model.Acks);
+            Assert.Equal(3, model.Nacks.Count);
+            Assert.Contains("CompleteZoneInstanceShutdown", instanceManagement.Calls);
+        }
+
+        [Fact]
+        public async Task SpinUp_KeptThroughAnOutage_IsFinishedWithoutAServer_WhenItsRowIsGoneAfterwards()
+        {
+            var instanceManagement = new FakeInstanceManagement { LookupFailure = "503" };
+            StartedListener(instanceManagement, out FakeModel model, (_, _) => Task.CompletedTask);
+
+            await DeliverSpinUp(model, 1, redelivered: false);
+            await DeliverSpinUp(model, 2, redelivered: true);
+
+            //The row went stale during the outage and was cleaned up before the next lookup.
+            instanceManagement.LookupFailure = null;
+            instanceManagement.Row = new GetServerInstanceFromPort();
+            await DeliverSpinUp(model, 3, redelivered: true);
+
+            Assert.Equal(new[] { (1UL, true), (2UL, true) }, model.Nacks);
+            Assert.Equal(new ulong[] { 3 }, model.Acks);
+            //Refused at the lookup: it never got as far as the instance limit, which would have cleaned the row up.
+            Assert.Equal("GetZoneInstanceForSpinUp", instanceManagement.Calls.Last());
+        }
+
+        [Theory]
+        [InlineData("400")]
+        [InlineData("401")]
+        public async Task SpinUp_WhoseLookupIsRejected_IsStillRequeuedOnceThenDropped(string failure)
+        {
+            int delays = 0;
+            StartedListener(new FakeInstanceManagement { LookupFailure = failure }, out FakeModel model, (_, _) =>
+            {
+                delays++;
+                return Task.CompletedTask;
+            });
+
+            await DeliverSpinUp(model, 1, redelivered: false);
+            await DeliverSpinUp(model, 2, redelivered: true);
+
+            Assert.Empty(model.Acks);
+            Assert.Equal(new[] { (1UL, true), (2UL, false) }, model.Nacks);
+            Assert.Equal(0, delays);
+        }
+
+        [Fact]
+        public async Task Dispose_EndsTheWaitForTheNextLookup_AndLeavesTheCommandForTheBrokerToRequeue()
+        {
+            ServerLauncherMQListener listener = StartedListener(new FakeInstanceManagement { LookupFailure = "503" }, out FakeModel model,
+                (_, stopping) => Task.Delay(Timeout.InfiniteTimeSpan, stopping));
+
+            Task processing = DeliverSpinUp(model, 1, redelivered: false);
+            Assert.False(processing.IsCompleted);
+
+            listener.Dispose();
+            await processing.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Empty(model.Acks);
+            Assert.Empty(model.Nacks);
+        }
+
         [Fact]
         public async Task SpinUp_InterruptedBeforeStart_IsRedeliveredAndStartsExactlyOneServer()
         {
@@ -308,9 +402,68 @@ namespace OWSTests.InstanceLauncher
             return new GetServerInstanceFromPort { MapInstanceID = 42, WorldServerID = 7, Port = 7777, MapName = "Map" };
         }
 
+        //A listener consuming from a fake broker. model is its spin-up channel. Its instance limit of 0 means it never starts a process.
+        private static ServerLauncherMQListener StartedListener(FakeInstanceManagement instanceManagement, out FakeModel model, Func<TimeSpan, CancellationToken, Task> delay)
+        {
+            var options = new OWSInstanceLauncherOptions
+            {
+                OWSAPIKey = LauncherCustomerGuid.ToString(),
+                LauncherGuid = Guid.NewGuid().ToString(),
+                MaxNumberOfInstances = 0
+            };
+            var broker = new LauncherBrokerConnectTests.FakeBroker();
+            var listener = new ServerLauncherMQListener(new LauncherBrokerConnectTests.FixedWritableOptions(options),
+                Microsoft.Extensions.Options.Options.Create(new APIPathOptions()), instanceManagement, new ZoneServerProcessesRepository(),
+                new OWSInstanceLauncherDataRepository(), broker.Factory, delay);
+            listener.DoWork();
+            model = broker.Models.Single(candidate => candidate.Consumers.Any(consumer => consumer.Queue == "ows.serverspinup.7.launcher"));
+            return listener;
+        }
+
+        private static Task DeliverSpinUp(FakeModel model, ulong deliveryTag, bool redelivered)
+        {
+            byte[] body = new MQSpinUpServerMessage { CustomerGUID = LauncherCustomerGuid, WorldServerID = 7, ZoneInstanceID = 42, MapName = "Map", Port = 7777 }.Serialize();
+            var consumer = (AsyncEventingBasicConsumer)Assert.Single(model.Consumers).Consumer;
+            return consumer.HandleBasicDeliver("ctag-1", deliveryTag, redelivered, "ows.serverspinup", "ows.serverspinup.7", FakeProperties.Create(), body);
+        }
+
         private static BasicDeliverEventArgs Delivery(ulong deliveryTag, bool redelivered)
         {
             return new BasicDeliverEventArgs { DeliveryTag = deliveryTag, Redelivered = redelivered, Body = Body };
+        }
+
+        /// <summary>Instance Management as the launcher sees it. LookupFailure is how the spin-up lookup fails, or null when it answers with Row, which is empty when there is no such row.</summary>
+        private sealed class FakeInstanceManagement : HttpMessageHandler, IHttpClientFactory
+        {
+            public string LookupFailure { get; set; }
+            public GetServerInstanceFromPort Row { get; set; } = MatchingRow();
+            public List<string> Calls { get; } = new();
+
+            public HttpClient CreateClient(string name) =>
+                new HttpClient(this, disposeHandler: false) { BaseAddress = new Uri("http://localhost/") };
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                string endpoint = request.RequestUri.Segments.Last();
+                Calls.Add(endpoint);
+
+                return endpoint switch
+                {
+                    "StartInstanceLauncher" => Respond(HttpStatusCode.OK, "7"),
+                    "GetZoneInstanceForSpinUp" => LookupFailure switch
+                    {
+                        null => Respond(HttpStatusCode.OK, System.Text.Json.JsonSerializer.Serialize(Row)),
+                        "no response" => throw new HttpRequestException("connection refused"),
+                        //What HttpClient throws when its Timeout elapses.
+                        "timeout" => throw new TaskCanceledException("timed out", new TimeoutException()),
+                        _ => Respond((HttpStatusCode)int.Parse(LookupFailure), "")
+                    },
+                    _ => Respond(HttpStatusCode.OK, "{\"success\":true}")
+                };
+            }
+
+            private static Task<HttpResponseMessage> Respond(HttpStatusCode statusCode, string body) =>
+                Task.FromResult(new HttpResponseMessage(statusCode) { Content = new StringContent(body) });
         }
 
         private sealed class FixedCustomerGuid : IHeaderCustomerGUID

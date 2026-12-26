@@ -194,7 +194,7 @@ namespace OWSTests.InstanceLauncher
             ServerLauncherMQListener listener = Listener();
             _http.FailPathsEndingWith = "GetZoneInstanceForSpinUp";
 
-            await Assert.ThrowsAsync<HttpRequestException>(() => listener.HandleServerSpinUpMessage(CustomerGuid, WorldServerId, 1, "Map", FreeUdpPort()));
+            await Assert.ThrowsAsync<SpinUpLookupUnavailableException>(() => listener.HandleServerSpinUpMessage(CustomerGuid, WorldServerId, 1, "Map", FreeUdpPort()));
 
             Assert.Empty(_processes.GetZoneServerProcesses());
             AssertNoRowWasCleanedUp();
