@@ -343,8 +343,6 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<PlayerLoginAndCreateSession> LoginAndCreateSession(Guid customerGUID, string email, string password, bool dontCheckPassword = false)
         {
-            PlayerLoginAndCreateSession outputObject;
-
             using (Connection)
             {
                 var p = new DynamicParameters();
@@ -353,12 +351,19 @@ namespace OWSData.Repositories.Implementations.Postgres
                 p.Add("@Password", password);
                 p.Add("@DontCheckPassword", dontCheckPassword);
 
-                outputObject = await Connection.QuerySingleOrDefaultAsync<PlayerLoginAndCreateSession>($"select * from PlayerLoginAndCreateSession(@CustomerGUID,@Email,@Password,@DontCheckPassword)",
-                    p,
-                    commandType: CommandType.Text);
+                try
+                {
+                    return await Connection.QuerySingleOrDefaultAsync<PlayerLoginAndCreateSession>($"select * from PlayerLoginAndCreateSession(@CustomerGUID,@Email,@Password,@DontCheckPassword)",
+                        p,
+                        commandType: CommandType.Text);
+                }
+                catch (NpgsqlException ex)
+                {
+                    // WithExceptionDetails would log the failed command's plaintext password and email.
+                    ex.BatchCommand = null;
+                    throw;
+                }
             }
-
-            return outputObject;
         }
 
         public async Task<PlayerLoginAndCreateSession> SteamLoginAndCreateSession(Guid customerGUID, string steamId, string personaName)
@@ -498,14 +503,19 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<GetUserSession> GetUserFromEmail(Guid customerGUID, string email)
         {
-            GetUserSession outputObject;
-
             using (Connection)
             {
-                outputObject = await Connection.QueryFirstOrDefaultAsync<GetUserSession>(PostgresQueries.GetUserFromEmailSQL, new { @CustomerGUID = customerGUID, @Email = email });
+                try
+                {
+                    return await Connection.QueryFirstOrDefaultAsync<GetUserSession>(PostgresQueries.GetUserFromEmailSQL, new { @CustomerGUID = customerGUID, @Email = email });
+                }
+                catch (NpgsqlException ex)
+                {
+                    // Registration can pass this exception to the framework logger with the email attached.
+                    ex.BatchCommand = null;
+                    throw;
+                }
             }
-
-            return outputObject;
         }
 
         public async Task<SuccessAndErrorMessage> RemoveCharacter(Guid customerGUID, Guid userSessionGUID, string characterName)
