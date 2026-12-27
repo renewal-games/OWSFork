@@ -100,6 +100,9 @@ Additional env vars for production hardening (set in `.env.hetzner-dev`):
   client build that sends no `customerguid`/`usersessionguid` gRPC metadata. See
   `docs/hosting/scaling-roadmap.md` (4.1).
 
+**Existing Postgres 14 volume?** Follow the [Postgres 17 upgrade](postgres-17.md) before
+rebuilding or recreating the database. A major upgrade requires a dump and restore.
+
 Start the lean stack:
 
 ```bash
@@ -659,7 +662,7 @@ GRANT SELECT (mapinstanceid) ON charonmapinstance TO alloy_monitor;
 
 Postgres and RabbitMQ data are stored in named Docker volumes:
 
-- `ows-hetzner-dev-postgres-data`
+- `ows-hetzner-dev-postgres-data` by default, or `POSTGRES_DATA_VOLUME` after a major upgrade
 - `ows-hetzner-dev-rabbitmq-data`
 
 ### Scheduled backups

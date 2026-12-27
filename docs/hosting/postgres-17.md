@@ -1,0 +1,128 @@
+# Upgrade the Hetzner game database from Postgres 14 to 17
+
+Postgres 17 keeps `/var/lib/postgresql/data`, but cannot read a 14 cluster.
+Never rebuild the live database on the old volume or use `down -v`. Keep the
+old image, Compose file, environment and volume for rollback. The normal
+`ows-pg-restore-check` uses the running image and skips ownership and grants.
+Use the separate project below to test the new image with the real ACLs.
+
+## Rehearse first
+
+Work as root in Bash on the database host. Check the actual versions, volume,
+database size and free space for the source, rehearsal and final clusters,
+dumps and index builds. Confirm that `openworldserver` is the only application
+database and port 25432 is free. Stop and plan separate restores for any others.
+Record the running image **ID** and tag it locally for rollback. Verify that
+`.env.hetzner-dev` uses `Host=database;Port=5432;Database=openworldserver`
+and that its password matches `DATABASE_PASSWORD`. An external host or
+published port could send the rehearsal migrator to the live database.
+
+```bash
+set -euo pipefail
+cd /opt/owsfork/src
+live=ows-hetzner-dev-database-1
+dc() { docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml "$@"; }
+docker inspect -f '{{.Image}} {{json .Mounts}}' "$live"
+docker image tag "$(docker inspect -f '{{.Image}}' "$live")" ows-postgres:before-17
+docker exec "$live" postgres -V
+docker exec "$live" cat /etc/alpine-release
+docker exec "$live" psql -U postgres -d openworldserver -c '\l+' -c '\du'
+```
+
+Pause deployments, drain game traffic and stop all writers including the
+admin console, external jobs and PIE purge timer. Record which services and
+timers to resume. Wait for running jobs to finish. Leave the source database
+running, freeze writes through the comparison and time the procedure.
+Prevent scheduled backups from racing the manual backup. Confirm the backup
+completed and the off-host copy is available. Use the exact file it reports.
+
+```bash
+ows-pg-backup
+read -r -p 'Absolute path of this dump: ' dump
+test -s "$dump"
+project="ows-pg17-$(date -u +%Y%m%d%H%M%S)"
+volume="$project-postgres-data"
+candidate() {
+  COMPOSE_PROJECT_NAME="$project" POSTGRES_DATA_VOLUME="$volume" POSTGRES_HOST_PORT=25432 \
+    OWS_MIGRATIONS_BASELINE=false TAG="$project" dc -p "$project" "$@"
+}
+if docker volume inspect "$volume" >/dev/null 2>&1; then
+  echo "Choose a fresh project and volume" >&2
+  exit 1
+fi
+candidate build database migrations
+candidate up -d --no-deps --wait database
+target=$(candidate ps -q database)
+test -n "$target"
+test "$(docker inspect -f '{{.Name}}' "$target")" = "/$project-database-1"
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$target")" = "$volume"
+docker exec "$target" postgres -V | grep -F 'PostgreSQL) 17.'
+docker exec "$target" grep -E '^3\.24\.' /etc/alpine-release
+```
+
+A single database archive omits cluster roles. Recreate any additional
+roles, memberships and tablespaces from the source inventory first.
+Set the monitor password interactively to the existing Alloy secret.
+The image seeded a new `openworldserver`, so replace it from the maintenance
+database. Keep ownership and privileges enabled.
+
+```bash
+docker exec "$target" psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres \
+  -c 'CREATE ROLE alloy_monitor LOGIN; GRANT pg_monitor TO alloy_monitor'
+docker exec -it "$target" psql -U postgres -d postgres -c '\password alloy_monitor'
+docker exec -i "$target" pg_restore -U postgres --exit-on-error --clean --if-exists \
+  --create -d postgres < "$dump"
+bash ../scripts/hetzner/pg-backup/ows-pg-restore-check.sh --compare-container "$target"
+docker exec -i "$target" psql -X -v ON_ERROR_STOP=1 -U postgres -d openworldserver <<'SQL'
+ANALYZE;
+SELECT gen_salt('bf', 12);
+SELECT calls, total_exec_time FROM pg_stat_statements WHERE calls > 0 LIMIT 1;
+SET ROLE alloy_monitor;
+SELECT pg_has_role(current_user, 'pg_monitor', 'MEMBER');
+SELECT * FROM mapinstances LIMIT 0;
+SELECT mapid, customerguid, zonename FROM maps LIMIT 0;
+SELECT worldserverid, customerguid, serverregion FROM worldservers LIMIT 0;
+SELECT mapinstanceid FROM charonmapinstance LIMIT 0;
+SQL
+candidate run --rm --no-deps migrations
+```
+
+Require equal counts, a bcrypt salt, a statistics row, true membership,
+successful reads and DbUp reporting `Database is up to date.` Stop on any
+failure or unexpected pending migration. Never baseline to silence a failure.
+Resolve schema differences separately and rehearse again. Record the elapsed
+time and target volume. Stop the rehearsal with `candidate down`, keep its
+volume separate and resume the old services and timers if leaving maintenance.
+
+## Cut over and roll back
+
+1. Repeat the freeze, backup, restore and checks above with a **fresh** project
+   and dump. Keep traffic and writers paused. Run `candidate down` without
+   deleting the volume. Do not run two servers on the same volume.
+2. Stop the old database with `dc stop database`. Set `POSTGRES_DATA_VOLUME`
+   in the live `.env.hetzner-dev` to the exact verified value of `$volume`.
+   Check the resolved volume name below before starting.
+   Compose may warn that the volume was created by the candidate project.
+   Do not accept a request to recreate it.
+
+   ```bash
+   test "$(dc config --format json | jq -r '.volumes["hetzner-postgres-data"].name')" = "$volume"
+   docker volume inspect "$volume" >/dev/null
+   dc up -d --build --no-deps --wait database
+   docker inspect -f '{{json .Mounts}}' "$live"
+   docker exec "$live" postgres -V
+   docker exec "$live" psql -U postgres -d openworldserver -c 'SELECT count(*) FROM characters'
+   ```
+
+3. Verify the mounted volume, version, table counts and Alloy connection.
+   Run `dc run --rm --no-deps --build migrations` with baseline off, then restart
+   services behind the maintenance gate. Register and log in, save and reload
+   a character, spin up and join a zone and verify the stress report's
+   `pg_stat_statements` query returns rows. Run `ows-pg-backup && ows-pg-restore-check`
+   on 17 before reopening traffic and resuming timers.
+4. If checks fail before accepting writes, stop the new services and database,
+   restore the previous Compose file and environment with the original volume,
+   set `image: ows-postgres:before-17` on `database` in the rollback file and run
+   `dc up -d --no-build --no-deps --wait database`. Verify the volume and login
+   before resuming services. Once real writes resume on 17, switching back
+   would lose them. Freeze traffic and reconcile those writes before rollback.

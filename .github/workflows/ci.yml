@@ -35,7 +35,7 @@ jobs:
     # Throwaway server for the database tests in OWSTests/Database. Same major version as .docker/postgres.
     services:
       postgres:
-        image: postgres:14
+        image: postgres:17
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -51,6 +51,16 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+
+    - name: Check game and test database versions
+      run: |
+        docker exec "${{ job.services.postgres.id }}" postgres -V | grep -E 'PostgreSQL\) 17\.'
+        docker build -t ows-postgres-check .docker/postgres
+        docker run --rm --entrypoint sh ows-postgres-check -ec '
+          postgres -V | grep -E "PostgreSQL\) 17\."
+          grep -E "^3\.24\." /etc/alpine-release
+          test "$PGDATA" = /var/lib/postgresql/data
+        '
 
     - name: Check local Compose service key forwarding
       env:
@@ -84,7 +94,7 @@ jobs:
     - name: Test
       run: dotnet test OWS.sln --configuration Release --no-build --verbosity normal
 
-  # The Vue app of the admin console. The .NET build doesn't touch it, and CI doesn't build the images.
+  # The Vue app of the admin console. The .NET build doesn't touch it, and CI doesn't build the admin image.
   admin-console-frontend:
     name: Admin console frontend
     runs-on: ubuntu-latest

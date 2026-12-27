@@ -13,6 +13,20 @@ nav_order: 1
 ## PostgreSQL is the now the default database technology for OWS
 No configuration changes are required to use PostgreSQL
 
+## Existing Docker volumes
+
+The image now uses PostgreSQL 17. Before rebuilding a local 14 container, stop writers and
+take a custom-format dump of `openworldserver` with the old server's `pg_dump -Fc`.
+Keep the original volume. Give `postgres-data` a fresh name in `src/docker-compose.yml`,
+start only the database, recreate any extra roles and run the following against the new server
+to replace the seeded database.
+
+```bash
+docker exec -i PostgreSQL pg_restore -U postgres --exit-on-error --clean --if-exists --create -d postgres < openworldserver.dump
+```
+
+Verify the data before starting services. For Hetzner follow the [upgrade procedure](../../hosting/postgres-17.md).
+
 ## Update database version
 All database updates are applied by default now.  If you need to update an existing database, the update scripts are in the ./Databases/Postgres/UpdateScripts folder.
 
