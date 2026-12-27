@@ -16,7 +16,8 @@ namespace OWSData.Repositories.Interfaces
         Task<IEnumerable<PlayerShopView>> GetShopsForOwner(Guid customerGUID, int ownerCharacterID);
         Task<PurchaseResult> Purchase(Guid customerGUID, PurchaseInput input, Guid? ownerToken = null);
         Task<SuccessAndErrorMessage> ConfirmDelivery(Guid customerGUID, ConfirmDeliveryInput input, Guid? ownerToken = null);
-        Task<ResolveUndeliveredResult> ResolveUndelivered(Guid customerGUID, Guid operationId);
+        // The same check for the purchase's buyer, but only when ownerToken is given: a refund without one is not checked.
+        Task<ResolveUndeliveredResult> ResolveUndelivered(Guid customerGUID, Guid operationId, Guid? ownerToken = null);
         Task<IEnumerable<PendingDeliveryView>> GetPendingDeliveries(Guid customerGUID, int buyerCharacterID);
         Task<PlayerShopResult> CloseShop(Guid customerGUID, Guid operationId, long playerShopID, int ownerCharacterID);
         Task<IEnumerable<PendingClaimView>> GetPendingClaims(Guid customerGUID, int ownerCharacterID);

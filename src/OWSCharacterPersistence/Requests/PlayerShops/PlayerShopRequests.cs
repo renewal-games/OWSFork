@@ -113,6 +113,9 @@ namespace OWSCharacterPersistence.Requests.PlayerShops
     public class ResolveUndeliveredRequest
     {
         public Guid OperationId { get; set; }
+        // The buyer's owner token. The request does not name the buyer, so the repository checks it, not the
+        // controller. Optional: zone servers that do not send it yet are not checked.
+        public Guid? OwnerToken { get; set; }
 
         private Guid customerGUID;
         private IPlayerShopsRepository repo;
@@ -121,7 +124,7 @@ namespace OWSCharacterPersistence.Requests.PlayerShops
             this.repo = repo;
             customerGUID = customerGuid.CustomerGUID;
         }
-        public async Task<ResolveUndeliveredResult> Handle() => await repo.ResolveUndelivered(customerGUID, OperationId);
+        public async Task<ResolveUndeliveredResult> Handle() => await repo.ResolveUndelivered(customerGUID, OperationId, OwnerToken);
     }
 
     public class GetPendingDeliveriesRequest

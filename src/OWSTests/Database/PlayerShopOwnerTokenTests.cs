@@ -17,10 +17,11 @@ namespace OWSTests.Database
     /// Issue #441: CreateShop, Purchase, ConfirmDelivery and ClaimEscrow re-check the owner token after they lock the
     /// Characters row, as PlayerTrade does (PlayerTradeOwnerTokenTests). The controller's check runs earlier, so an owner
     /// replaced in between must stop the action. They run through the request's Handle(), which has to pass the token on.
+    /// Issue #442: ResolveUndelivered checks a token it is given the same way. The controller does not check it at all.
     /// </summary>
     public class PlayerShopOwnerTokenTests : IClassFixture<PostgresTestDatabases>
     {
-        public enum ShopAction { CreateShop, Purchase, ConfirmDelivery, ClaimEscrow }
+        public enum ShopAction { CreateShop, Purchase, ConfirmDelivery, ClaimEscrow, ResolveUndelivered }
 
         private const int MapInstanceID = 1;
         private const int StartingGold = 100;
@@ -42,6 +43,8 @@ namespace OWSTests.Database
         [InlineData(ShopAction.ConfirmDelivery, true)]
         [InlineData(ShopAction.ClaimEscrow, false)]
         [InlineData(ShopAction.ClaimEscrow, true)]
+        [InlineData(ShopAction.ResolveUndelivered, false)]
+        [InlineData(ShopAction.ResolveUndelivered, true)]
         public async Task OwnerReplacedDuringTheRowLockWait_IsRefusedAndNothingChanges(ShopAction action, bool handoverEnds)
         {
             await using var conn = new NpgsqlConnection(ConnectionString);
@@ -90,6 +93,8 @@ namespace OWSTests.Database
         [InlineData(ShopAction.ConfirmDelivery, true)]
         [InlineData(ShopAction.ClaimEscrow, false)]
         [InlineData(ShopAction.ClaimEscrow, true)]
+        [InlineData(ShopAction.ResolveUndelivered, false)]
+        [InlineData(ShopAction.ResolveUndelivered, true)]
         public async Task CurrentOwnerOrReplacedOwnerDuringTheHandover_CommitsAndARetryStillSucceeds(ShopAction action, bool duringHandover)
         {
             await using var conn = new NpgsqlConnection(ConnectionString);
@@ -114,6 +119,22 @@ namespace OWSTests.Database
             Assert.Equal(committed, await StoredState(conn, s.CustomerGUID));
         }
 
+        // Zone servers that do not send the token with a refund yet must keep getting it.
+        [PostgresFact]
+        public async Task RefundWithoutAnOwnerToken_IsNotChecked()
+        {
+            await using var conn = new NpgsqlConnection(ConnectionString);
+            Scenario s = await Prepare(conn, ShopAction.ResolveUndelivered);
+            await Claim(s);
+            Assert.True(await BuyerGold() < StartingGold);
+
+            Assert.Equal((true, ""), await s.Run(null));
+            Assert.Equal(StartingGold, await BuyerGold());
+
+            Task<int> BuyerGold() => conn.ExecuteScalarAsync<int>(@"SELECT Gold FROM Characters
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID", new { s.CustomerGUID, s.CharacterID });
+        }
+
         // What a claim with no handover (a relog after the lease lapsed) leaves behind.
         private const string ReplaceOwnerSql = @"UPDATE CharacterOwners SET OwnerToken = @NewToken, PreviousOwnerToken = NULL,
             PreviousOwnerUntil = NULL WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID";
@@ -128,7 +149,7 @@ namespace OWSTests.Database
         }
 
         // Everything the action needs, done before anyone owns the characters: a shop selling three swords, plus for
-        // ConfirmDelivery a paid sale and for ClaimEscrow a delivered sale and a closed shop.
+        // ConfirmDelivery and ResolveUndelivered a paid sale and for ClaimEscrow a delivered sale and a closed shop.
         private async Task<Scenario> Prepare(NpgsqlConnection conn, ShopAction action)
         {
             Guid customerGUID = Guid.NewGuid();
@@ -188,6 +209,18 @@ namespace OWSTests.Database
             }
 
             Assert.Equal((true, ""), await purchase(null));
+            if (action == ShopAction.ResolveUndelivered)
+            {
+                return ScenarioFor(buyerID, "Buyer", async token =>
+                {
+                    var request = new ResolveUndeliveredRequest { OperationId = purchaseId, OwnerToken = token };
+                    request.SetData(Shops(), customer);
+                    ResolveUndeliveredResult result = await request.Handle();
+                    // A repeated refund is a success with the reason "restocked".
+                    return (result.Success, result.Success ? "" : result.ReasonCode);
+                });
+            }
+
             Func<Guid?, Task<(bool, string)>> confirmDelivery = async token =>
             {
                 var request = new ConfirmDeliveryRequest
@@ -265,7 +298,7 @@ namespace OWSTests.Database
             return claim.OwnerToken;
         }
 
-        // Every row the four actions can write, whole: characters, bags, shops, stock, purchases and operation records.
+        // Every row the actions can write, whole: characters, bags, shops, stock, purchases and operation records.
         private static async Task<string> StoredState(NpgsqlConnection conn, Guid customerGUID)
         {
             var rows = new List<string>();
