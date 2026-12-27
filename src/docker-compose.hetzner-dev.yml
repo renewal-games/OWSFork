@@ -399,7 +399,8 @@ networks:
 
 volumes:
   hetzner-postgres-data:
-    name: "${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-postgres-data"
+    # Set only after restoring and verifying a new major in a separate volume.
+    name: "${POSTGRES_DATA_VOLUME:-${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-postgres-data}"
   hetzner-rabbitmq-data:
     name: "${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-rabbitmq-data"
   hetzner-valkey-data:
