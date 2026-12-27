@@ -32,6 +32,13 @@ namespace OWSCharacterPersistence.Requests.Characters
 
         public string FieldValue { get; set; }
 
+        // Orders the claim's quest rows against the token's other stat, quest and ability saves, per quest; same
+        // contract as UpdateCharacterQuestsRequest.SaveSequence (required for a token claimed with SequencedSaves).
+        public long? SaveSequence { get; set; }
+
+        // As in UpdateCharacterQuestsRequest: when model binding built this request; no body can set it.
+        private readonly DateTime receivedAt = SaveClock.Next();
+
         private Guid customerGUID;
         private ICharactersRepository charactersRepository;
 
@@ -48,7 +55,8 @@ namespace OWSCharacterPersistence.Requests.Characters
                 long? expectedRevision = ExpectedRevision >= 0 ? ExpectedRevision : null;
                 long? saveSeq = SaveSeq > 0 ? SaveSeq : null;
                 return await charactersRepository.CommitRewardClaim(customerGUID, CharacterName, OperationId,
-                    Inventory, CharacterQuests, CustomFieldName, FieldValue, OwnerToken, expectedRevision, saveSeq);
+                    Inventory, CharacterQuests, CustomFieldName, FieldValue, OwnerToken, expectedRevision, saveSeq,
+                    new SaveOrder(SaveSequence, receivedAt));
             }
             catch (Exception ex)
             {

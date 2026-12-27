@@ -15,6 +15,11 @@ namespace OWSCharacterPersistence.Requests.Characters
         public Guid TicketGUID { get; set; }
         public string CharacterName { get; set; }
         public int MapInstanceID { get; set; }
+        // True when every stats, quests, abilities and UpdateCharacterData save this zone server sends for the character
+        // carries a SaveSequence. The new token's saves are then ordered by it and one without it is refused; otherwise
+        // they are ordered by receipt. Fixed for the token's life, so turning it on never strands a save already on its
+        // way. See ICharacterOwnersRepository.ClaimByName.
+        public bool SequencedSaves { get; set; }
 
         private Guid customerGUID;
         private ICharacterOwnersRepository ownersRepository;
@@ -29,11 +34,11 @@ namespace OWSCharacterPersistence.Requests.Characters
         {
             if (TicketGUID != Guid.Empty)
             {
-                return new OkObjectResult(await ownersRepository.ClaimWithTicket(customerGUID, TicketGUID, MapInstanceID));
+                return new OkObjectResult(await ownersRepository.ClaimWithTicket(customerGUID, TicketGUID, MapInstanceID, SequencedSaves));
             }
             if (!String.IsNullOrEmpty(CharacterName))
             {
-                return new OkObjectResult(await ownersRepository.ClaimByName(customerGUID, CharacterName, MapInstanceID));
+                return new OkObjectResult(await ownersRepository.ClaimByName(customerGUID, CharacterName, MapInstanceID, SequencedSaves));
             }
             return new OkObjectResult(new ClaimCharacterResult { Success = false, ErrorMessage = "bad_request" });
         }

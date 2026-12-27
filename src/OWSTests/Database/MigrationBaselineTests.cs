@@ -26,6 +26,7 @@ namespace OWSTests.Database
         private const string TicketsScript = "SamsaraUpdates/AddJoinTickets_2026-10-21.sql";
         private const string OwnersScript = "SamsaraUpdates/AddCharacterOwners_2026-10-22.sql";
         private const string HandoverScript = "SamsaraUpdates/AddCharacterOwnerHandover_2026-10-22.sql";
+        private const string SaveOrderingScript = "SamsaraUpdates/AddCharacterSaveOrdering_2026-11-19.sql";
 
         private readonly PostgresTestDatabases _databases;
 
@@ -37,7 +38,7 @@ namespace OWSTests.Database
         [PostgresTheory]
         [InlineData("DROP TABLE Quest", "quest", QuestScript)]
         [InlineData("DROP TABLE JoinTickets", "jointickets", TicketsScript, OwnersScript, HandoverScript)]
-        [InlineData("DROP TABLE CharacterOwners", "characterowners", OwnersScript, HandoverScript)]
+        [InlineData("DROP TABLE CharacterOwners", "characterowners", OwnersScript, HandoverScript, SaveOrderingScript)]
         [InlineData("ALTER TABLE JoinTickets DROP COLUMN CancelledAt", "jointickets.cancelledat", OwnersScript)]
         [InlineData("ALTER TABLE JoinTickets DROP COLUMN HandoffOwnerToken", "jointickets.handoffownertoken", HandoverScript)]
         [InlineData("ALTER TABLE CharacterOwners DROP COLUMN PreviousOwnerUntil", "characterowners.previousowneruntil", HandoverScript)]
@@ -53,7 +54,9 @@ namespace OWSTests.Database
             Assert.Equal(pending, PostgresTestDatabases.ManifestScripts().Except(await Journal(connectionString)));
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
-            Assert.Contains(missingObject, await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None));
+            // The health check looks for the last manifest script first and reports only that one when it is pending.
+            string expectedProblem = pending.Contains(SchemaVersionCheck.ExpectedLastScript) ? SchemaVersionCheck.ExpectedLastScript : missingObject;
+            Assert.Contains(expectedProblem, await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None));
 
             await RunMigrations(connectionString);
 
@@ -111,6 +114,42 @@ namespace OWSTests.Database
             Assert.Contains("Applied 1 script(s).", upgrade);
             Assert.Contains(LoginScript, await Journal(connectionString));
             Assert.True(await LoginFunctionsAreCurrent(connectionString));
+        }
+
+        // A database from before the stats, quest and ability save order (issue #247): every save writes those columns,
+        // so baseline must leave the script for the next upgrade to apply instead of journaling it unrun.
+        [PostgresFact]
+        public async Task Baseline_LeavesSaveOrderingScriptPending_WhenItsColumnsAreMissing_AndUpgradeAppliesIt()
+        {
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            await Execute(connectionString, @"
+                ALTER TABLE CharStats DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt, DROP COLUMN HighestSaveSequence;
+                ALTER TABLE CharQuests DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt, DROP COLUMN HighestSaveSequence;
+                ALTER TABLE CharAbilities DROP COLUMN SaveOwnerToken, DROP COLUMN SaveSequence, DROP COLUMN SaveReceivedAt, DROP COLUMN HighestSaveSequence;
+                ALTER TABLE CharacterOwners DROP COLUMN SequencedSaves, DROP COLUMN PreviousOwnerSequencedSaves;");
+            Assert.Equal(0, await SaveOrderingColumns(connectionString));
+
+            await RunMigrations(connectionString, "--baseline");
+
+            List<string> journal = await Journal(connectionString);
+            Assert.DoesNotContain(SaveOrderingScript, journal);
+            Assert.Equal(PostgresTestDatabases.ManifestScripts().Where(s => s != SaveOrderingScript).OrderBy(s => s), journal.OrderBy(s => s));
+
+            string upgrade = await RunMigrations(connectionString);
+
+            Assert.Contains(SaveOrderingScript, upgrade);
+            Assert.Contains("Applied 1 script(s).", upgrade);
+            Assert.Contains(SaveOrderingScript, await Journal(connectionString));
+            Assert.Equal(14, await SaveOrderingColumns(connectionString));
+        }
+
+        private static async Task<long> SaveOrderingColumns(string connectionString)
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            return await connection.ExecuteScalarAsync<long>(
+                "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND (" +
+                "(table_name IN ('charstats', 'charquests', 'charabilities') AND column_name IN ('saveownertoken', 'savesequence', 'savereceivedat', 'highestsavesequence')) " +
+                "OR (table_name = 'characterowners' AND column_name IN ('sequencedsaves', 'previousownersequencedsaves')))");
         }
 
         [PostgresFact]
