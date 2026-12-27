@@ -132,7 +132,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // CreateShop
         // ------------------------------------------------------------------
-        public async Task<PlayerShopResult> CreateShop(Guid customerGUID, CreateShopInput input)
+        public async Task<PlayerShopResult> CreateShop(Guid customerGUID, CreateShopInput input, Guid? ownerToken = null)
         {
             // Before the replay probe: every caller that omits its OperationId shares the empty key (see VendorTrade).
             if (input == null || input.OperationId == Guid.Empty)
@@ -154,6 +154,10 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 if (character == null || character.UserGUID == null)
                     { await tx.RollbackAsync(); return FailResult("bad_request"); }
+                // A claim does not bump EconomyRevision, so the revision check below cannot see a replaced owner. The
+                // shop would outlive the new owner's next save, which writes back the bag and gold from before it.
+                if (await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, input.OwnerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return FailResult("stale_owner"); }
                 if (character.EconomyRevision != input.ExpectedRevision)
                     { await tx.RollbackAsync(); return FailResult("stale_revision"); }
 
@@ -337,7 +341,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // Purchase
         // ------------------------------------------------------------------
-        public async Task<PurchaseResult> Purchase(Guid customerGUID, PurchaseInput input)
+        public async Task<PurchaseResult> Purchase(Guid customerGUID, PurchaseInput input, Guid? ownerToken = null)
         {
             // A negative Quantity passes TryDecrementStock: it would raise the stock and pay the buyer out of the
             // shop's pending proceeds.
@@ -390,6 +394,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = input.BuyerCharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (buyer == null) { await tx.RollbackAsync(); return PurchaseFail("bad_request"); }
+                // See CreateShop. The rollback also puts back the stock taken above.
+                if (await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, input.BuyerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return PurchaseFail("stale_owner"); }
                 if (buyer.EconomyRevision != input.BuyerExpectedRevision) { await tx.RollbackAsync(); return PurchaseFail("stale_revision", buyer.EconomyRevision, buyer.Gold); }
                 if (buyer.Gold < totalWithTax) { await tx.RollbackAsync(); return PurchaseFail("insufficient_funds", buyer.EconomyRevision, buyer.Gold); }
 
@@ -502,7 +509,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // ConfirmDelivery
         // ------------------------------------------------------------------
-        public async Task<SuccessAndErrorMessage> ConfirmDelivery(Guid customerGUID, ConfirmDeliveryInput input)
+        public async Task<SuccessAndErrorMessage> ConfirmDelivery(Guid customerGUID, ConfirmDeliveryInput input, Guid? ownerToken = null)
         {
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
@@ -528,6 +535,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = input.BuyerCharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (buyer == null) { await tx.RollbackAsync(); return Err("bad_request"); }
+                // See CreateShop. Refused, the purchase stays 'paid' and the new owner can still take the delivery.
+                if (await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, input.BuyerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return Err("stale_owner"); }
                 if (buyer.EconomyRevision != input.ExpectedRevision) { await tx.RollbackAsync(); return Err("stale_revision"); }
 
                 await ReplaceInventory(conn, tx, customerGUID, input.BuyerCharacterID, input.PostDeliveryInventory);
@@ -766,7 +776,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // ClaimEscrow
         // ------------------------------------------------------------------
-        public async Task<ClaimEscrowResult> ClaimEscrow(Guid customerGUID, ClaimEscrowInput input)
+        public async Task<ClaimEscrowResult> ClaimEscrow(Guid customerGUID, ClaimEscrowInput input, Guid? ownerToken = null)
         {
             if (input == null || input.OperationId == Guid.Empty)
                 return ClaimEscrowFail("bad_request");
@@ -797,6 +807,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = input.OwnerCharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (owner == null) { await tx.RollbackAsync(); return new ClaimEscrowResult { Success = false, ReasonCode = "bad_request" }; }
+                // See CreateShop. Refused, the items and gold stay claimable by the new owner.
+                if (await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, input.OwnerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return ClaimEscrowFail("stale_owner"); }
                 if (owner.EconomyRevision != input.ExpectedRevision) { await tx.RollbackAsync(); return new ClaimEscrowResult { Success = false, ReasonCode = "stale_revision" }; }
 
                 // Move claimed item quantities pending->returned. Backend validates each against the row.
