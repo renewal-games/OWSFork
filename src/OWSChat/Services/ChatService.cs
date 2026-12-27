@@ -111,6 +111,10 @@ namespace OWSChat.Service
                         cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
                     else if (string.IsNullOrEmpty(me.Name))
                         cause = GrpcSessionAuth.RejectCause.NoSelectedCharacter;
+                    // A failed read refuses the stream, as a failed session read above does. The error reaches the client
+                    // as Unknown, not Unauthenticated, so it reconnects instead of asking the player to log in again.
+                    else if (await IsBanned(me))
+                        cause = GrpcSessionAuth.RejectCause.Banned;
                 }
 
                 if (cause.HasValue)
@@ -196,8 +200,8 @@ namespace OWSChat.Service
         }
 
         /// <summary>
-        /// Re-reads the stream's session every SessionRecheckInterval. Returns why the session stopped matching the
-        /// stream after cancelling it, or null when the stream ended first.
+        /// Re-reads the stream's session and the account's ban every SessionRecheckInterval. Returns why the stream may
+        /// not continue after cancelling it, or null when the stream ended first.
         /// </summary>
         private async Task<GrpcSessionAuth.RejectCause?> CheckSessionLifetime(Client client, CancellationTokenSource lifetime)
         {
@@ -208,11 +212,21 @@ namespace OWSChat.Service
                 {
                     await Task.Delay(SessionRecheckInterval, cancellationToken);
 
-                    GetUserSession session;
+                    GrpcSessionAuth.RejectCause cause;
                     try
                     {
-                        session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value)
+                        GetUserSession session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value)
                             .WaitAsync(cancellationToken);
+
+                        if (session == null || session.UserGuid != client.UserGuid)
+                            cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
+                        else if (!string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+                            cause = GrpcSessionAuth.RejectCause.CharacterMismatch;
+                        // A ban only writes AccountSanctions; it does not end the session.
+                        else if (await IsBanned(client).WaitAsync(cancellationToken))
+                            cause = GrpcSessionAuth.RejectCause.Banned;
+                        else
+                            continue;
                     }
                     catch (Exception)
                     {
@@ -222,14 +236,6 @@ namespace OWSChat.Service
                     }
 
                     cancellationToken.ThrowIfCancellationRequested();
-                    GrpcSessionAuth.RejectCause cause;
-                    if (session == null || session.UserGuid != client.UserGuid)
-                        cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
-                    else if (!string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
-                        cause = GrpcSessionAuth.RejectCause.CharacterMismatch;
-                    else
-                        continue;
-
                     lifetime.Cancel();
                     return cause;
                 }
@@ -245,6 +251,10 @@ namespace OWSChat.Service
             GrpcSessionAuth.LogRejected(context, "chat", cause);
             return new RpcException(new Status(StatusCode.Unauthenticated, "Invalid session for chat."));
         }
+
+        /// <summary>Whether the stream's account has a ban that is neither revoked nor expired.</summary>
+        private async Task<bool> IsBanned(Client client) =>
+            (await _sanctionsRepository.GetActive(client.CustomerGuid.Value, client.UserGuid.Value)).Ban != null;
 
         /// <summary>The sender's active mute, re-read from AccountSanctions at most every 30 s.</summary>
         private async Task<Sanction> GetActiveMute(Client sender)

@@ -139,7 +139,8 @@ instances and edits zones. Every write needs the `X-Samsara-Console` header and 
 with the staff member's name and Steam ID.
 
 **Bans and mutes** live in `AccountSanctions`, on the account. PublicAPI refuses a banned login (Steam and
-password) and `GetServerToConnectTo`; OWSChat drops a muted sender's messages (needs `OWS_GRPC_REQUIRE_SESSION_AUTH`).
+password) and `GetServerToConnectTo`; OWSChat drops a muted sender's messages, refuses a banned account's stream and
+closes an open one within about 30 s of the ban (all need `OWS_GRPC_REQUIRE_SESSION_AUTH`).
 The in-game `/ban`, `/mute` and `/warn` write the same table through CharacterPersistence `api/Sanctions`.
 
 **Zone commands.** Kick, mute, warn, announce, unstuck and gifts go into `ZoneCommands`. Each zone server picks up
@@ -616,11 +617,12 @@ Health checks stay green while chat or party refuses every stream, as in the 202
 session auth on (the default), each refused stream logs
 `grpc_session_rejected {Service} {Reason} {Method} {Cause} {Session}` at Warning: `no_credentials` means the client
 sent no session (a client bug); `invalid_session` means the session is unknown, expired, or bound to another
-character. `Method` is the gRPC method (for example `/party.PartyApp/SendPartyMsg`). `Cause` is the check that refused
+character, or (chat) its account is banned. `Method` is the gRPC method (for example `/party.PartyApp/SendPartyMsg`). `Cause` is the check that refused
 the call: `no_credentials`, `customer_mismatch` (party: the body's customer GUID is not the session's),
 `session_missing_or_expired`, `character_mismatch` (the session has another character selected; for chat, also a
 character switch while the stream is open), `no_actor` (party: the body names no acting character, such as a leader
-action with no `party_leader`), or `no_selected_character` (chat: the session is live but has no character selected).
+action with no `party_leader`), `no_selected_character` (chat: the session is live but has no character selected), or
+`banned` (chat: the session is live but its account is banned, at connect or while the stream is open).
 Guild logs `unclassified`. `Session` is the first 8 hex characters of the SHA-256 of the `usersessionguid` metadata,
 or `none` when the call carried no usable one: the same session always gets the same tag, and the GUID itself (a
 bearer credential) and the IP are not logged.
