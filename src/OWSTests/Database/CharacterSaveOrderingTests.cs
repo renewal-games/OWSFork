@@ -1079,7 +1079,7 @@ namespace OWSTests.Database
         }
 
         private CharactersRepository Characters() =>
-            new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(Source) }));
+            new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(Source) }), Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
 
         private CharacterOwnersRepository Owners() =>
             new(Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(Source) }));

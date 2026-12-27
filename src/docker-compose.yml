@@ -258,7 +258,7 @@ volumes:
   mysql-data:
     name: "ows2-mysql-data"
   messaging:
-    name: "ows2-messaging"
+    name: "ows2-messaging-v4"
   matchmakingcache:
     name: "ows2-matchmakingcache"
   usersessioncache:

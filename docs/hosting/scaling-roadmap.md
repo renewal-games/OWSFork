@@ -122,11 +122,13 @@ Phase 4 makes running at that scale safe, observable, and multi-replica. Do Phas
 - **Depends on:** 3.2 (dedicated Postgres makes this cleaner).
 
 ### 4.6 Refresh EOL base images + add a circuit breaker to Steam auth
+- **RabbitMQ:** Both Compose stacks pin 4.4 by digest. Existing 3.9 deployments need a
+  [drained cutover to a fresh volume](hetzner-dev.md#rabbitmq-39-to-44).
 - **Problem:** Existing deployments on Postgres 14 still need a major upgrade.
-  `rabbitmq:3.9.0` (EOL series) carries unpatched CVEs. Steam auth has a 10s timeout, no circuit breaker — a Steam outage holds request threads and
+  Steam auth has a 10s timeout, no circuit breaker — a Steam outage holds request threads and
   can cascade to thread-pool exhaustion on the Public API.
 - **Action:** [Migrate existing databases](postgres-17.md) to the pinned Postgres 17 image.
-  Move RabbitMQ to a supported release and pin its digest. Wrap the Steam WebAPI call in a Polly circuit breaker +
+  Wrap the Steam WebAPI call in a Polly circuit breaker +
   fast-fail fallback.
 - **Effort:** ~1-2 days.
 

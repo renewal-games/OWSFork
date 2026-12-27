@@ -40,7 +40,9 @@ git pull --ff-only origin main
 restored 17 volume and the cutover is verified.** This applies even if you resume
 service on 14 between rehearsal and cutover. The updated checkout would start
 17 on the incompatible 14 volume. For compatible app changes during that interval,
-use `dc up -d --no-deps --build <service>`.
+use `dc up -d --no-deps --build <service>`. The checkout also moves the broker to
+RabbitMQ 4.4. Until the [RabbitMQ cutover](hetzner-dev.md#rabbitmq-39-to-44) is done,
+name the services and pass `--no-deps` when restarting them after the database cutover.
 
 Drain game traffic and stop all writers including the
 admin console, external jobs and PIE purge timer. Record which services and
