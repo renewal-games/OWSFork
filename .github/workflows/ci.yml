@@ -73,6 +73,28 @@ jobs:
               and .owsglobaldata.environment.OWS_SAMSARA_SERVICE_KEY == env.OWS_SAMSARA_SERVICE_KEY'
         done
 
+    - name: Check launcher broker pins and start RabbitMQ with the shared config
+      env:
+        APPDATA: /tmp
+        OWS_SAMSARA_SERVICE_KEY: test
+      run: |
+        local_config=$(docker compose -f docker-compose.yml -f docker-compose.override.linux.yml config --format json)
+        hosted_config=$(docker compose --env-file .env.hetzner-dev.example -f docker-compose.hetzner-dev.yml config --format json)
+        image=$(jq -er '.services.messaging.image' <<< "$local_config")
+        [[ $image =~ ^rabbitmq:(4\.4\.[0-9]+)-management-alpine@sha256:[0-9a-f]{64}$ ]]
+        version=${BASH_REMATCH[1]}
+        jq -e '.volumes.messaging.name == "ows2-messaging-v4"' <<< "$local_config"
+        jq -e --arg image "$image" '.services.messaging.image == $image and
+          .volumes["hetzner-rabbitmq-data"].name == "ows-hetzner-dev-rabbitmq-data-v4"' <<< "$hosted_config"
+
+        broker=$(docker run -d -v "$PWD/.docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" "$image")
+        trap 'docker logs "$broker"; docker rm -fv "$broker"' EXIT
+        timeout 90 docker exec --user rabbitmq "$broker" sh -c '
+          until rabbitmq-diagnostics -q check_running; do sleep 2; done'
+        test "$(docker exec "$broker" rabbitmq-diagnostics -q server_version)" = "$version"
+        docker exec "$broker" rabbitmqctl authenticate_user dev test
+        docker exec "$broker" rabbitmq-diagnostics check_if_any_deprecated_features_are_used
+
     - name: Setup .NET
       uses: actions/setup-dotnet@v6
       with:
