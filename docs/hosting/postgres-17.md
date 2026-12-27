@@ -12,7 +12,8 @@ Work as root in Bash on the database host. Check the actual versions, volume,
 database size and free space for the source, rehearsal and final clusters,
 dumps and index builds. Confirm that `openworldserver` is the only application
 database and port 25432 is free. Stop and plan separate restores for any others.
-Record the running image **ID** and tag it locally for rollback. Verify that
+Pause deployments before pulling any changes. Save the current Compose file and
+environment for rollback, record the running image **ID** and tag it locally. Verify that
 `.env.hetzner-dev` uses `Host=database;Port=5432;Database=openworldserver`
 and that its password matches `DATABASE_PASSWORD`. An external host or
 published port could send the rehearsal migrator to the live database.
@@ -29,7 +30,19 @@ docker exec "$live" cat /etc/alpine-release
 docker exec "$live" psql -U postgres -d openworldserver -c '\l+' -c '\du'
 ```
 
-Pause deployments, drain game traffic and stop all writers including the
+Once the rollback tag exists, pull the Postgres 17 Dockerfile and Compose changes.
+
+```bash
+git pull --ff-only origin main
+```
+
+**Do not run a full `dc up --build` until `POSTGRES_DATA_VOLUME` points to the
+restored 17 volume and the cutover is verified.** This applies even if you resume
+service on 14 between rehearsal and cutover. The updated checkout would start
+17 on the incompatible 14 volume. For compatible app changes during that interval,
+use `dc up -d --no-deps --build <service>`.
+
+Drain game traffic and stop all writers including the
 admin console, external jobs and PIE purge timer. Record which services and
 timers to resume. Wait for running jobs to finish. Leave the source database
 running, freeze writes through the comparison and time the procedure.

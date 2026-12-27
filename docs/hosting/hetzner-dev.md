@@ -250,7 +250,13 @@ docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml run
 
 ## Updating The Server
 
-The server should usually follow `origin/main`:
+The server should usually follow `origin/main`.
+
+> **Still using a Postgres 14 volume? Stop before the commands below.**
+> Follow the [Postgres 17 upgrade](postgres-17.md) to tag the running image before pulling.
+> A full `up --build` would start Postgres 17 on the incompatible 14 volume and take the backend offline.
+> Until the cutover is verified, including between rehearsal and cutover, deploy only compatible
+> app changes with `up -d --no-deps --build <service>` using the same Compose file and environment.
 
 ```bash
 cd /opt/owsfork/src
@@ -282,8 +288,12 @@ which an `owsinstancemanagement` image predating the change can still register a
 them needs `up -d --no-deps --force-recreate owspublicapi` (no rebuild). See
 `docs/hosting/thailand-demo.md`.
 
-> **CAUTION — `--build` also recreates the `database` container.** The `database`
-> service has a `build:` context, so `up --build` rebuilds and **recreates** it, which
+> **CAUTION — a full `up --build` also recreates the `database` container.**
+> During the [Postgres 17 upgrade](postgres-17.md), avoid a full `up --build` until
+> `POSTGRES_DATA_VOLUME` points to the restored volume and the cutover is verified.
+> Use `up -d --no-deps --build <service>` for compatible app changes in the meantime.
+>
+> The `database` service has a `build:` context, so a full rebuild **recreates** it, which
 > severs every service's live Postgres connection pool. On reconnect, any service still
 > holding a **stale DB password** (e.g. `.env.hetzner-dev` was rotated but that container
 > was never recreated) fails with `Npgsql 28P01: password authentication failed for user
