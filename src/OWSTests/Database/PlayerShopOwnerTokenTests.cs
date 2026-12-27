@@ -166,6 +166,7 @@ namespace OWSTests.Database
                     {
                         OperationId = operationId, OwnerCharacterID = sellerID, ShopName = "Token Shop", ZoneName = "TestMap",
                         ExpectedRevision = 0, OpeningFeeGold = 5,
+                        PostEscrowInventory = Bag(),
                         Listings = new List<PlayerShopListingInput>
                         {
                             new() { ListingIndex = 0, ItemIDTag = "Sword", Quantity = Listed, UnitPriceGold = UnitPrice, TaxRateBps = 500 }

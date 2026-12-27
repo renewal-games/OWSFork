@@ -1,6 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Dapper;
 using Npgsql;
@@ -8,24 +12,114 @@ using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Implementations.Postgres;
 using OWSShared.Options;
+using OWSTests.CharacterPersistence;
 using Xunit;
 
 namespace OWSTests.Database
 {
     // Issue #418: the player shop writes refuse a quantity, a buyer or an OperationId that cannot be right, and an
     // OperationId replays only the kind of operation that recorded it.
-    public class PlayerShopInputChecksTests : IClassFixture<PostgresTestDatabases>
+    [Collection(ServiceHostEnvironmentCollection.Name)]
+    public class PlayerShopInputChecksTests : IClassFixture<CharacterPersistenceHost>
     {
         private const int StartingGold = 100;
         private const int UnitPrice = 10;
         private const int Tax = 1; // ceil(10 * 5%)
         private const int Listed = 3;
 
-        private readonly PostgresTestDatabases _databases;
+        private readonly CharacterPersistenceHost _host;
 
-        public PlayerShopInputChecksTests(PostgresTestDatabases databases) => _databases = databases;
+        public PlayerShopInputChecksTests(CharacterPersistenceHost host) => _host = host;
 
-        private string ConnectionString => _databases.ConnectionString(SchemaSource.Migrated);
+        private string ConnectionString => _host.ConnectionString;
+
+        private sealed record WriteResult(bool Success, string ReasonCode, string ErrorMessage);
+
+        [PostgresTheory]
+        [InlineData("CreateShop", "Listings")]
+        [InlineData("CreateShop", "PostEscrowInventory")]
+        [InlineData("ConfirmDelivery", "PostDeliveryInventory")]
+        [InlineData("ClaimEscrow", "PostClaimInventory")]
+        [InlineData("VendorTrade", "PostTradeInventory")]
+        [InlineData("PlayerTrade", "PostTradeInventory", "First")]
+        [InlineData("PlayerTrade", "PostTradeInventory", "Second")]
+        public async Task RequiredList_AbsentOrNull_LeavesStateIntact_EmptyArrayCommits(
+            string action, string field, string side = null)
+        {
+            await using var conn = new NpgsqlConnection(ConnectionString);
+            Scenario s = await OpenShop(conn);
+            using HttpClient client = _host.CreateClient(true, s.CustomerGUID, TestServiceKey.Key);
+
+            // Use the character holding the bow as the buyer so a lost bag is observable.
+            PurchaseInput purchase = await PurchaseOf(conn, s, 1);
+            purchase.BuyerCharacterID = s.OtherID;
+            if (action is "ConfirmDelivery" or "ClaimEscrow")
+                Assert.True((await s.Shops.Purchase(s.CustomerGUID, purchase)).Success);
+            if (action == "ClaimEscrow")
+            {
+                Assert.True((await Confirm(conn, s, purchase.OperationId, s.OtherID)).Success);
+                Assert.True((await s.Shops.CloseShop(s.CustomerGUID, Guid.NewGuid(), s.PlayerShopID, s.OwnerID)).Success);
+            }
+
+            CharacterState owner = await Character(conn, s, s.OwnerID);
+            CharacterState buyer = await Character(conn, s, s.BuyerID);
+            CharacterState other = await Character(conn, s, s.OtherID);
+            ShopState shop = await Shop(conn, s);
+            object input = action switch
+            {
+                "CreateShop" => ShopOf(s.OtherID, Guid.NewGuid()),
+                "ConfirmDelivery" => new ConfirmDeliveryInput
+                {
+                    OperationId = purchase.OperationId, BuyerCharacterID = s.OtherID, ExpectedRevision = other.Revision
+                },
+                "ClaimEscrow" => new ClaimEscrowInput
+                {
+                    OperationId = Guid.NewGuid(), PlayerShopID = s.PlayerShopID, OwnerCharacterID = s.OwnerID,
+                    ClaimGold = true, ExpectedRevision = owner.Revision
+                },
+                "VendorTrade" => await SellFor(conn, s, s.OtherID, 5),
+                "PlayerTrade" => TradeOf(Guid.NewGuid(), s, buyer, other),
+                _ => throw new ArgumentOutOfRangeException(nameof(action))
+            };
+
+            JsonObject body = JsonSerializer.SerializeToNode(input).AsObject();
+            JsonObject target = side == null ? body : body[side].AsObject();
+            Assert.True(target.Remove(field));
+            await AssertRejected();
+            target[field] = null;
+            await AssertRejected();
+
+            // A corrected request with the same operation ID can still commit, even with an empty list.
+            target[field] = new JsonArray();
+            WriteResult result = await Send();
+            Assert.True(result.Success, result.ReasonCode ?? result.ErrorMessage);
+            if (action == "ConfirmDelivery")
+            {
+                Assert.Equal("delivered", await PurchaseState(conn, purchase.OperationId));
+                Assert.Empty((await Character(conn, s, s.OtherID)).Items);
+            }
+
+            async Task<WriteResult> Send()
+            {
+                using HttpResponseMessage response = await client.PostAsJsonAsync($"api/PlayerShops/{action}", new { Input = body });
+                response.EnsureSuccessStatusCode();
+                return await response.Content.ReadFromJsonAsync<WriteResult>();
+            }
+
+            async Task AssertRejected()
+            {
+                WriteResult rejected = await Send();
+                Assert.False(rejected.Success);
+                Assert.Equal("bad_request", rejected.ReasonCode ?? rejected.ErrorMessage);
+                Assert.Equal(owner, await Character(conn, s, s.OwnerID));
+                Assert.Equal(buyer, await Character(conn, s, s.BuyerID));
+                Assert.Equal(other, await Character(conn, s, s.OtherID));
+                Assert.Equal(shop, await Shop(conn, s));
+                Assert.Equal(0, await ShopCount(conn, s, s.OtherID));
+                if (action == "ConfirmDelivery")
+                    Assert.Equal("paid", await PurchaseState(conn, purchase.OperationId));
+            }
+        }
 
         [PostgresTheory]
         [InlineData(0)]
@@ -142,7 +236,7 @@ namespace OWSTests.Database
             ClaimEscrowResult result = await s.Shops.ClaimEscrow(s.CustomerGUID, new ClaimEscrowInput
             {
                 OperationId = Guid.Empty, PlayerShopID = s.PlayerShopID, OwnerCharacterID = s.OwnerID,
-                ClaimGold = true, ClaimXp = true, ExpectedRevision = ownerBefore.Revision
+                ClaimGold = true, ClaimXp = true, ExpectedRevision = ownerBefore.Revision, PostClaimInventory = new()
             });
 
             Assert.False(result.Success);
@@ -229,7 +323,7 @@ namespace OWSTests.Database
             var claim = new ClaimEscrowInput
             {
                 OperationId = Guid.NewGuid(), PlayerShopID = s.PlayerShopID, OwnerCharacterID = s.OwnerID,
-                ClaimGold = true, ExpectedRevision = (await Character(conn, s, s.OwnerID)).Revision
+                ClaimGold = true, ExpectedRevision = (await Character(conn, s, s.OwnerID)).Revision, PostClaimInventory = new()
             };
             Assert.Equal(UnitPrice, (await s.Shops.ClaimEscrow(s.CustomerGUID, claim)).GoldClaimed);
             ClaimEscrowResult retriedClaim = await s.Shops.ClaimEscrow(s.CustomerGUID, claim);
@@ -261,7 +355,7 @@ namespace OWSTests.Database
             Assert.Equal("abandoned", (await s.Shops.ClaimEscrow(s.CustomerGUID, new ClaimEscrowInput
             {
                 OperationId = abandoned, PlayerShopID = s.PlayerShopID, OwnerCharacterID = s.OwnerID,
-                ClaimGold = true, ExpectedRevision = ownerBefore.Revision
+                ClaimGold = true, ExpectedRevision = ownerBefore.Revision, PostClaimInventory = new()
             })).ReasonCode);
             Assert.Equal("abandoned", (await s.Shops.VendorTrade(s.CustomerGUID, sale, ownerToken: null)).ReasonCode);
             Assert.Equal("abandoned", (await s.Shops.PlayerTrade(s.CustomerGUID,
@@ -316,7 +410,7 @@ namespace OWSTests.Database
         private static CreateShopInput ShopOf(int ownerID, Guid operationId) => new()
         {
             OperationId = operationId, OwnerCharacterID = ownerID, ShopName = "Checks Shop", ZoneName = "TestMap",
-            ExpectedRevision = 0, OpeningFeeGold = 0,
+            ExpectedRevision = 0, OpeningFeeGold = 0, PostEscrowInventory = new(),
             Listings = new List<PlayerShopListingInput>
             {
                 new() { ListingIndex = 0, ItemIDTag = "Sword", Quantity = Listed, UnitPriceGold = UnitPrice, TaxRateBps = 500 }
@@ -340,7 +434,7 @@ namespace OWSTests.Database
 
         private static async Task<VendorTradeInput> SellFor(NpgsqlConnection conn, Scenario s, int characterID, int gold) => new()
         {
-            OperationId = Guid.NewGuid(), CharacterID = characterID, SellGoldTotal = gold,
+            OperationId = Guid.NewGuid(), CharacterID = characterID, SellGoldTotal = gold, PostTradeInventory = new(),
             ExpectedRevision = (await Character(conn, s, characterID)).Revision
         };
 
@@ -352,7 +446,7 @@ namespace OWSTests.Database
             {
                 CharacterID = s.BuyerID, ExpectedRevision = buyer.Revision, JuriGiven = 20, PostTradeInventory = Bag("Bow")
             },
-            Second = new PlayerTradeSide { CharacterID = s.OtherID, ExpectedRevision = other.Revision }
+            Second = new PlayerTradeSide { CharacterID = s.OtherID, ExpectedRevision = other.Revision, PostTradeInventory = new() }
         };
 
         private static List<UpdateCharacterInventory> Bag(string item) =>
