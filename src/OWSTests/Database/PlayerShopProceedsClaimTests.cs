@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading.Tasks;
 using Dapper;
 using Npgsql;
@@ -101,6 +102,52 @@ namespace OWSTests.Database
                 new { s.PlayerShopID }));
         }
 
+        [PostgresTheory]
+        [InlineData("proceeds", UnitPrice, 0)]
+        [InlineData("item", 0, 1)]
+        public async Task MissingBuyerRepair_ReleasesOnlyTheChosenEscrowOnce(string outcome, int gold, int items)
+        {
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            await using var conn = new NpgsqlConnection(connectionString);
+            await conn.OpenAsync(); // Keep the repair function in this session.
+            Scenario s = await PurchaseOneSword(conn, connectionString, xpPerGoldBps: 10000);
+            string scripts = Path.Combine(PostgresTestDatabases.FindRepoRoot(), "scripts", "shops");
+            string count = await File.ReadAllTextAsync(Path.Combine(scripts, "count-missing-buyers.sql"));
+            await conn.ExecuteAsync(await File.ReadAllTextAsync(Path.Combine(scripts, "settle-missing-buyer.sql")));
+            Task<bool> Repair() => conn.ExecuteScalarAsync<bool>(
+                "SELECT pg_temp.settle_missing_buyer(@CustomerGUID, @PurchaseOperationId, @Outcome)",
+                new { s.CustomerGUID, s.PurchaseOperationId, Outcome = outcome });
+
+            Assert.False(await Repair());
+            Assert.Equal(0, await conn.ExecuteScalarAsync<long>(count));
+            await conn.ExecuteAsync("DELETE FROM Characters WHERE CustomerGUID = @CustomerGUID AND CharacterID = @BuyerID",
+                new { s.CustomerGUID, s.BuyerID });
+            Assert.Equal(1, await conn.ExecuteScalarAsync<long>(count));
+            ClaimEscrowResult blocked = await ClaimGold(conn, s);
+            Assert.Equal("partially_claimed", blocked.SettlementStatus);
+            Assert.Equal(0, blocked.GoldClaimed);
+            Assert.Equal(0, blocked.XpClaimed);
+
+            Assert.True(await Repair());
+            Assert.False(await Repair());
+            Assert.Equal(0, await conn.ExecuteScalarAsync<long>(count));
+            PendingClaimView pending = Assert.Single(await s.Shops.GetPendingClaims(s.CustomerGUID, s.OwnerID));
+            Assert.Equal(items, pending.Items.Count);
+            var returns = new List<ClaimItemInput>();
+            if (items > 0)
+            {
+                var sword = Assert.Single(pending.Items);
+                Assert.Equal(1, sword.QuantityPendingReturn);
+                returns.Add(new ClaimItemInput { PlayerShopItemID = sword.PlayerShopItemID, QuantityToReturn = 1 });
+            }
+            ClaimEscrowResult claim = await ClaimGold(conn, s, returns);
+            Assert.True(claim.Success, claim.ReasonCode);
+            Assert.Equal(gold, claim.GoldClaimed);
+            Assert.Equal(gold, claim.XpClaimed);
+            Assert.Equal(gold, await Gold(conn, s.CustomerGUID, s.OwnerID));
+            Assert.Equal("claimed", claim.SettlementStatus);
+        }
+
         private sealed class Scenario
         {
             public PlayerShopsRepository Shops;
@@ -111,7 +158,7 @@ namespace OWSTests.Database
             public Guid PurchaseOperationId;
         }
 
-        private static async Task<Scenario> PurchaseOneSword(NpgsqlConnection conn, string connectionString)
+        private static async Task<Scenario> PurchaseOneSword(NpgsqlConnection conn, string connectionString, int xpPerGoldBps = 0)
         {
             var shops = new PlayerShopsRepository(Microsoft.Extensions.Options.Options.Create(new StorageOptions
             {
@@ -140,7 +187,8 @@ namespace OWSTests.Database
             PurchaseResult purchase = await shops.Purchase(customerGUID, new PurchaseInput
             {
                 OperationId = purchaseOperationId, PlayerShopID = created.PlayerShopID, PlayerShopItemID = itemID,
-                Quantity = 1, BuyerCharacterID = buyerID, ExpectedUnitPrice = UnitPrice, BuyerExpectedRevision = 0
+                Quantity = 1, BuyerCharacterID = buyerID, ExpectedUnitPrice = UnitPrice, BuyerExpectedRevision = 0,
+                MerchantXpPerGoldBps = xpPerGoldBps
             });
             Assert.True(purchase.Success, purchase.ReasonCode);
             Assert.Equal(UnitPrice, purchase.ProceedsCredited);
@@ -153,12 +201,12 @@ namespace OWSTests.Database
             };
         }
 
-        private static async Task<ClaimEscrowResult> ClaimGold(NpgsqlConnection conn, Scenario s) =>
+        private static async Task<ClaimEscrowResult> ClaimGold(NpgsqlConnection conn, Scenario s, List<ClaimItemInput> items = null) =>
             await s.Shops.ClaimEscrow(s.CustomerGUID, new ClaimEscrowInput
             {
                 OperationId = Guid.NewGuid(), PlayerShopID = s.PlayerShopID, OwnerCharacterID = s.OwnerID,
                 ClaimGold = true, ClaimXp = true, ExpectedRevision = await Revision(conn, s.CustomerGUID, s.OwnerID),
-                PostClaimInventory = new List<UpdateCharacterInventory>()
+                ClaimedItems = items ?? new List<ClaimItemInput>(), PostClaimInventory = new List<UpdateCharacterInventory>()
             });
 
         private static async Task<int> SeedCharacter(NpgsqlConnection conn, Guid customerGUID, string name, int gold, bool withSword)
