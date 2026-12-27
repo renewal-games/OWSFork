@@ -14,5 +14,12 @@ namespace OWSData.Models.Composites
 
         /// <summary>Rows at or above this slot are equipped items, never bag contents.</summary>
         public const int EquipmentSlotBase = 1000;
+
+        /// <summary>
+        /// EEquipmentType::Total_Equipment (SEquipmentData.h): equipped items use EquipmentSlotBase to EquipmentSlotBase +
+        /// EquipmentSlots - 1. On load the zone server moves a row past those into the bag, and also one whose item no
+        /// longer fits its equipment slot (UEquipmentComponent::RestoreEquippedSlot).
+        /// </summary>
+        public const int EquipmentSlots = 13;
     }
 }

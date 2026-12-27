@@ -63,7 +63,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID
                 ORDER BY CharInventoryID";
 
-        private const string GetBagStacks = @"SELECT InSlotNumber, Quantity, InstanceId
+        private const string GetBagStacks = @"SELECT InSlotNumber, Quantity, InstanceId, CustomData
                 FROM CharInventoryItems
                 WHERE CustomerGUID = @CustomerGUID AND CharInventoryID = @CharInventoryID
                   AND InSlotNumber >= 0 AND InSlotNumber < @InventorySize
@@ -127,12 +127,19 @@ namespace OWSData.Repositories.Implementations.Postgres
                 WHERE GM.CustomerGUID = @CustomerGUID AND GM.GuildID = @GuildID
                 ORDER BY C.CharName";
 
-        // A row the zone server cannot leave where it is saved: outside the bag and not equipped. On load it moves into
-        // any free bag slots (more than one when its quantity passes the item's MaxStacks, which only the game knows), and
-        // what finds no slot is lost with the next bag save.
-        private const string HasDisplacedRows = @"SELECT EXISTS (SELECT 1 FROM CharInventoryItems
+        // The rows outside the bag, by what the zone server does with them on load. What finds no free bag slot then is
+        // lost with the next bag save.
+        // Displaced: neither a bag slot nor an equipment slot, so it always moves into free bag slots (more than one when
+        // its quantity passes the item's MaxStacks, which only the game knows).
+        // Equipped: in an equipment slot. It stays there unless its item no longer fits that slot (the item's equipment
+        // type changed, for example); then it moves into the bag too. Only the game knows the types, so any of them may.
+        // The row is one stack the game made, so it needs at most one slot.
+        private const string GetRowsOutsideBag = @"SELECT
+                    COUNT(*) FILTER (WHERE InSlotNumber < @EquipmentSlotBase OR InSlotNumber >= @EquipmentSlotEnd)::INT AS Displaced,
+                    COUNT(*) FILTER (WHERE InSlotNumber >= @EquipmentSlotBase AND InSlotNumber < @EquipmentSlotEnd)::INT AS Equipped
+                FROM CharInventoryItems
                 WHERE CustomerGUID = @CustomerGUID AND CharInventoryID = @CharInventoryID AND Quantity > 0
-                  AND (InSlotNumber < 0 OR (InSlotNumber >= @InventorySize AND InSlotNumber < @EquipmentSlotBase)))";
+                  AND (InSlotNumber < 0 OR InSlotNumber >= @InventorySize)";
 
         // A committed transfer's receipt, keyed by the caller's account and the TransferID it chose, with the character
         // it moved items for. Keyed by account, not character: a session can select another character between a transfer
@@ -178,6 +185,13 @@ namespace OWSData.Repositories.Implementations.Postgres
             public int InSlotNumber { get; set; }
             public int Quantity { get; set; }
             public Guid? InstanceId { get; set; }
+            public string CustomData { get; set; }
+        }
+
+        private sealed class OutsideBagRow
+        {
+            public int Displaced { get; set; }
+            public int Equipped { get; set; }
         }
 
         private sealed class StoredRow
@@ -305,21 +319,34 @@ namespace OWSData.Repositories.Implementations.Postgres
                 InventoryRow bag = bags[0];
 
                 // A withdrawal could take the slot a displaced row needs. The backend cannot tell how many slots that is,
-                // so it waits until the zone server has loaded the bag and saved every row inside it. A deposit only
-                // frees slots.
-                if (!deposit && await conn.ExecuteScalarAsync<bool>(HasDisplacedRows,
-                    new { CustomerGUID = customerGUID, bag.CharInventoryID, bag.InventorySize, BagLayout.EquipmentSlotBase },
-                    transaction: tx, commandType: CommandType.Text))
+                // so it waits until the zone server has loaded the bag and saved every row inside it. An equipped row may
+                // need one too, so a withdrawal leaves one slot free for each. A deposit only frees slots.
+                int reservedSlots = 0;
+                if (!deposit)
                 {
-                    await tx.RollbackAsync();
-                    return Fail("bag_displaced");
+                    OutsideBagRow outside = await conn.QuerySingleAsync<OutsideBagRow>(GetRowsOutsideBag,
+                        new
+                        {
+                            CustomerGUID = customerGUID,
+                            bag.CharInventoryID,
+                            bag.InventorySize,
+                            BagLayout.EquipmentSlotBase,
+                            EquipmentSlotEnd = BagLayout.EquipmentSlotBase + BagLayout.EquipmentSlots
+                        },
+                        transaction: tx, commandType: CommandType.Text);
+                    if (outside.Displaced > 0)
+                    {
+                        await tx.RollbackAsync();
+                        return Fail("bag_displaced");
+                    }
+                    reservedSlots = outside.Equipped;
                 }
 
                 foreach (GuildStorageTransferItem stack in stacks)
                 {
                     string refusal = deposit
                         ? await Deposit(conn, tx, customerGUID, guildID.Value, bag, stack)
-                        : await Withdraw(conn, tx, customerGUID, guildID.Value, bag, stack);
+                        : await Withdraw(conn, tx, customerGUID, guildID.Value, bag, reservedSlots, stack);
                     if (refusal != null)
                     {
                         await tx.RollbackAsync();
@@ -400,7 +427,8 @@ namespace OWSData.Repositories.Implementations.Postgres
             };
         }
 
-        // Bag -> storage. Takes from the matching bag stacks in slot order; refuses if the bag holds less than asked.
+        // Bag -> storage. Takes from the matching bag stacks in slot order; refuses if the bag holds less than asked, or if
+        // the player locked those stacks: the game never trades, sells or drops a locked item, and storage hands it to others.
         // Each bag stack taken becomes its own stored row: a whole stack keeps its InstanceId, a part split off one gets
         // none (the bag row keeps it). SourceStackQuantity records how large the bag stack was.
         private static async Task<string> Deposit(DbConnection conn, DbTransaction tx, Guid customerGUID, int guildID,
@@ -414,6 +442,12 @@ namespace OWSData.Repositories.Implementations.Postgres
             if (slots.Sum(s => (long)s.Quantity) < stack.Quantity)
             {
                 return "insufficient_items";
+            }
+
+            // The lock is part of the row's CustomData, and every row here has the CustomData asked for: all or none are locked.
+            if (slots.Any(s => IsLocked(s.CustomData)))
+            {
+                return "item_locked";
             }
 
             List<StoredRow> stored = (await conn.QueryAsync<StoredRow>(GetStoredRows,
@@ -455,13 +489,21 @@ namespace OWSData.Repositories.Implementations.Postgres
             return null;
         }
 
-        // Storage -> bag. Refuses if storage holds less than asked or the bag lacks the empty slots; the caller rolls
-        // back on any refusal, so a list that only partly fits moves nothing. Stored rows are taken oldest first. A whole
-        // row with an InstanceId goes back into a slot of its own with that identity. Everything else of the stack is
+        // The item state the game packed into CustomData (FInventorySlotPersistedData), read as the console reads it.
+        private static bool IsLocked(string customData)
+        {
+            var item = new ConsoleItem { CustomData = customData };
+            ConsoleQueriesRepository.DecodeItemState(item);
+            return item.Locked;
+        }
+
+        // Storage -> bag. Refuses if storage holds less than asked or the bag lacks the empty slots, beyond reservedSlots
+        // that must stay empty; the caller rolls back on any refusal, so a list that only partly fits moves nothing. Stored
+        // rows are taken oldest first. A whole row with an InstanceId goes back into a slot of its own with that identity. Everything else of the stack is
         // unidentified and is packed into the lowest empty slots, none larger than the largest bag stack of this item
         // that storage holds a row from (SourceStackQuantity): the game made that stack, so it fits the item's MaxStacks.
         private static async Task<string> Withdraw(DbConnection conn, DbTransaction tx, Guid customerGUID, int guildID,
-            InventoryRow bag, GuildStorageTransferItem stack)
+            InventoryRow bag, int reservedSlots, GuildStorageTransferItem stack)
         {
             List<StoredRow> stored = (await conn.QueryAsync<StoredRow>(GetStoredRows,
                 new { CustomerGUID = customerGUID, GuildID = guildID, stack.ItemIDTag, stack.CustomData },
@@ -507,9 +549,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
 
             List<int> free = (await conn.QueryAsync<int>(FreeSlots,
-                new { CustomerGUID = customerGUID, bag.CharInventoryID, bag.InventorySize, Needed = newStacks.Count },
+                new { CustomerGUID = customerGUID, bag.CharInventoryID, bag.InventorySize, Needed = newStacks.Count + reservedSlots },
                 transaction: tx, commandType: CommandType.Text)).ToList();
-            if (free.Count < newStacks.Count)
+            if (free.Count < newStacks.Count + reservedSlots)
             {
                 return "inventory_full";
             }

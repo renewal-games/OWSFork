@@ -70,9 +70,12 @@ namespace OWSData.Models.Composites
         /// "no_inventory" (the character has no bag row),
         /// "multiple_inventories" (the character has more than one CharInventory row, which the bag saves refuse too),
         /// "insufficient_items" (deposit: the bag holds less than asked),
+        /// "item_locked" (deposit: the player locked those items),
         /// "insufficient_storage" (withdraw: guild storage holds less than asked),
-        /// "inventory_full" (withdraw: not enough empty slots among the BagLayout.BagSlots bag slots for the withdrawn stacks),
-        /// "bag_displaced" (withdraw: the bag has rows outside its slots that the zone server has yet to move into it),
+        /// "inventory_full" (withdraw: not enough empty slots among the BagLayout.BagSlots bag slots for the withdrawn stacks
+        /// plus one per equipped item, which the zone server may have to move into the bag),
+        /// "bag_displaced" (withdraw: the bag has rows outside its slots and the equipment slots that the zone server has yet
+        /// to move into it),
         /// "storage_full" (deposit: the stored total of the stack would pass int range).
         /// </summary>
         public string ReasonCode { get; set; } = "";

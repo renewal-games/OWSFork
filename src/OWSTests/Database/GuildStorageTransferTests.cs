@@ -648,9 +648,11 @@ namespace OWSTests.Database
         /// <summary>
         /// The zone server moves a row saved outside the bag into a free slot when it loads the bag, so a withdrawal that
         /// took the last free slot would leave 101 rows for 100 slots and one item would be lost. Withdrawals wait until
-        /// the zone server has saved that row inside the bag; deposits still work.
+        /// the zone server has saved that row inside the bag; deposits still work. Slot 1013 is past the last equipment slot,
+        /// so the zone server cannot equip that row and moves it into the bag as well.
         /// </summary>
         [PostgresTheory]
+        [InlineData(1013)]
         [InlineData(100)]
         [InlineData(999)]
         [InlineData(-1)]
@@ -676,6 +678,67 @@ namespace OWSTests.Database
                 new { Slot = displacedSlot }, "A");
             await world.Send("A", deposit: false, Potion, 1);
             Assert.Contains((0, Potion, 1), await world.Bag("A"));
+        }
+
+        /// <summary>
+        /// On load the zone server moves an equipped item that no longer fits its equipment slot into the bag, and the
+        /// backend cannot tell which do. A withdrawal of any number of stacks therefore leaves a slot free per equipped item.
+        /// </summary>
+        [PostgresFact]
+        public async Task Withdraw_LeavesABagSlotFreeForEachEquippedItem()
+        {
+            var world = await World.Create(_databases);
+            await world.FillBag("A", 57, 58, 59);
+            await world.PutInBag("A", Sword, 1, slot: 1000);
+            await world.PutInBag("A", "Item.Brooch", 1, slot: 1012);
+            await world.Store("Item.Elixir", 5);
+            await world.Store(Potion, 10);
+            var bagBefore = await world.Bag("A");
+
+            GuildToSend twoStacks = StorageMessage(world.Customer, world.G, false, "Item.Elixir", 1);
+            twoStacks.GuildBank.GuildStorageItems.Add(new GuildStorageItem { GuildItemId = Potion, GuildItemQuantity = 1, GuildItemCustomData = "" });
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Service().SendGuildMsg(twoStacks, world.Context("A")));
+            Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
+            Assert.Equal(5, await world.Stored("Item.Elixir"));
+            Assert.Equal(10, await world.Stored(Potion));
+            Assert.Equal(bagBefore, await world.Bag("A"));
+
+            await world.Send("A", deposit: false, Potion, 1);
+            Assert.Contains((57, Potion, 1), await world.Bag("A"));
+
+            // Slots 58 and 59 are for the two equipped items.
+            ex = await Assert.ThrowsAsync<RpcException>(() => world.Send("A", deposit: false, Potion, 1));
+            Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
+            Assert.Equal(9, await world.Stored(Potion));
+        }
+
+        /// <summary>
+        /// The game keeps the player's lock in CustomData and never trades, sells or drops a locked item. Naming that
+        /// CustomData exactly does not get the item into storage either; the same item unlocked still goes.
+        /// </summary>
+        [PostgresFact]
+        public async Task DepositOfALockedItem_IsRejected_AndNothingMoves()
+        {
+            const string locked = "{\"bLocked\":true,\"refinementLevel\":7,\"starLevel\":0,\"bDamaged\":false,\"equippedCards\":[],\"ammoUsed\":0}";
+            string unlocked = locked.Replace("true", "false");
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Sword, 1, slot: 0, instanceId: Guid.NewGuid(), customData: locked);
+            await world.PutInBag("A", Sword, 1, slot: 1, instanceId: Guid.NewGuid(), customData: unlocked);
+            var bagBefore = await world.Bag("A");
+
+            GuildToSend message = StorageMessage(world.Customer, world.G, true, Sword, 1);
+            message.GuildBank.GuildStorageItems[0].GuildItemCustomData = locked;
+            var ex = await Assert.ThrowsAsync<RpcException>(() => world.Service().SendGuildMsg(message, world.Context("A")));
+
+            Assert.Equal(StatusCode.FailedPrecondition, ex.StatusCode);
+            Assert.Contains("locked", ex.Status.Detail);
+            Assert.Equal(bagBefore, await world.Bag("A"));
+            Assert.Equal(0, await world.Stored(Sword));
+
+            message.GuildBank.GuildStorageItems[0].GuildItemCustomData = unlocked;
+            await world.Service().SendGuildMsg(message, world.Context("A"));
+            Assert.Equal(new[] { (0, Sword, 1) }, await world.Bag("A"));
+            Assert.Equal(1, await world.Stored(Sword));
         }
 
         /// <summary>
@@ -1160,14 +1223,14 @@ namespace OWSTests.Database
                         SourceStackQuantity = sourceStackQuantity ?? quantity });
             }
 
-            public async Task PutInBag(string character, string itemId, int quantity, int slot, Guid? instanceId = null)
+            public async Task PutInBag(string character, string itemId, int quantity, int slot, Guid? instanceId = null, string customData = "")
             {
                 await using var connection = new NpgsqlConnection(_connectionString);
                 await connection.ExecuteAsync(@"
                     INSERT INTO CharInventoryItems (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
-                    VALUES (@Customer, @CharInventoryID, @ItemIDTag, @Quantity, @Slot, '', @InstanceId)",
+                    VALUES (@Customer, @CharInventoryID, @ItemIDTag, @Quantity, @Slot, @CustomData, @InstanceId)",
                     new { Customer, CharInventoryID = _characters[character].CharInventoryID, ItemIDTag = itemId, Quantity = quantity,
-                        Slot = slot, InstanceId = instanceId });
+                        Slot = slot, CustomData = customData, InstanceId = instanceId });
             }
 
             public async Task<int> Stored(string itemId)

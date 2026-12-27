@@ -105,7 +105,11 @@ bag it holds; that is not built yet. Each transfer carries `guild_storage_transf
 receipt commits with it, so a retried request returns success without moving the items twice. The
 receipt belongs to the account: the same ID sent after the session switched characters is refused
 with `transfer_id_reused`. A withdrawal is refused with `bag_displaced` while the bag has rows outside
-its slots, since the zone server moves those into free slots when it next loads the bag. A
+its slots and the 13 equipment slots, since the zone server moves those into free slots when it next
+loads the bag. It also moves an equipped item there when the item no longer fits its equipment slot,
+which the backend cannot tell, so a withdrawal leaves one bag slot free per equipped item or is
+refused with `inventory_full`. A deposit of an item the player locked (`bLocked` in `CustomData`) is
+refused with `item_locked`, as the game refuses to trade, sell or drop one. A
 transfer for a character with more than one `CharInventory` row is refused with
 `multiple_inventories`, as the whole-bag saves refuse it: the bag loads every row's items, and a
 transfer works on one row, so it could fill a slot another row already uses.

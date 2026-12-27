@@ -145,6 +145,7 @@ namespace OWSTests.Guild
         [InlineData("not_owner", StatusCode.PermissionDenied)]
         [InlineData("not_member", StatusCode.PermissionDenied)]
         [InlineData("insufficient_items", StatusCode.FailedPrecondition)]
+        [InlineData("item_locked", StatusCode.FailedPrecondition)]
         [InlineData("insufficient_storage", StatusCode.FailedPrecondition)]
         [InlineData("inventory_full", StatusCode.FailedPrecondition)]
         [InlineData("bad_request", StatusCode.InvalidArgument)]
