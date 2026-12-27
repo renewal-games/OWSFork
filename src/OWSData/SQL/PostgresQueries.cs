@@ -120,6 +120,12 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 
 		public static readonly string AcquireMapAllocationLock = @"SELECT pg_advisory_xact_lock(hashtextextended(CAST(@CustomerGUID AS text), 0))";
 
+		//Session-level (not transaction-level): ShutDownServerInstance holds it across its status change, the RabbitMQ publish
+		//and any rollback, which span several connections and a network call. The prefix keeps the key apart from other locks.
+		private const string ZoneInstanceShutdownLockKey = @"hashtextextended('zone_shutdown:' || CAST(@CustomerGUID AS text) || ':' || CAST(@MapInstanceID AS text), 0)";
+		public static readonly string AcquireZoneInstanceShutdownLock = @"SELECT pg_advisory_lock(" + ZoneInstanceShutdownLockKey + ")";
+		public static readonly string ReleaseZoneInstanceShutdownLock = @"SELECT pg_advisory_unlock(" + ZoneInstanceShutdownLockKey + ")";
+
 		public static readonly string UpdateWorldServerSQL = @"UPDATE WorldServers
 				SET ActiveStartTime=NOW(),
 				ServerStatus=1,
