@@ -17,8 +17,10 @@
 -- SaveSequence are refused; a token claimed without it (every token claimed before this script) has its saves ordered
 -- by receipt, and any SaveSequence it sends is not used. Its combined saves and reward claims store their SaveSeq in the
 -- SaveSequence column instead, and two of those are ordered by it, as Characters.ProgressSaveSeq orders combined saves
--- (AddProgressSaveSeq_2026-12-15.sql). HighestSaveSequence keeps the highest number that wrote the row: a later save
--- without a number clears SaveSequence, and a combined save older than the one before it must still be told apart.
+-- (AddProgressSaveSeq_2026-12-15.sql). HighestSaveSequence keeps the highest number that wrote the row or lost to
+-- it: a later save without a number clears SaveSequence, and a combined save older than the one before it, or sent again
+-- after losing the row, must still be told apart. A combined save older than one its token already stored has
+-- SaveReceivedAt -infinity on the rows it writes, since its receipt time says nothing about its place in the order.
 --
 -- Idempotent: safe to run more than once.
 ALTER TABLE CharStats ADD COLUMN IF NOT EXISTS SaveOwnerToken UUID NULL;

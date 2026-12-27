@@ -940,17 +940,38 @@ namespace OWSData.Repositories.Implementations.Postgres
                 UpsertStats(conn, tx, customerGUID, characterID, updateCharacterStats, ownerToken, writeOrder));
         }
 
-        private static Task UpsertStats(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+        private static async Task UpsertStats(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
             IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken, SaveOrder saveOrder)
         {
+            string[] statIdentifiers = updateCharacterStats.Select(s => s.StatIdentifier).ToArray();
             var p = new DynamicParameters();
             p.Add("@CustomerGUID", customerGUID);
             p.Add("@CharacterID", characterID);
-            p.Add("@StatIdentifiers", updateCharacterStats.Select(s => s.StatIdentifier).ToArray(), dbType: DbType.Object, direction: ParameterDirection.Input);
+            p.Add("@StatIdentifiers", statIdentifiers, dbType: DbType.Object, direction: ParameterDirection.Input);
             p.Add("@StatValues", updateCharacterStats.Select(s => s.Value).ToArray(), dbType: DbType.Object, direction: ParameterDirection.Input);
             AddSaveOrder(p, ownerToken, saveOrder);
 
-            return conn.ExecuteAsync(PostgresQueries.UpsertManyCharacterStatsOrdered, p, transaction: tx, commandType: CommandType.Text);
+            int written = await conn.ExecuteAsync(PostgresQueries.UpsertManyCharacterStatsOrdered, p, transaction: tx, commandType: CommandType.Text);
+            if (written < statIdentifiers.Length)
+            {
+                await RecordSupersededSave(PostgresQueries.RecordSupersededStatSave, conn, tx, customerGUID, characterID, statIdentifiers, ownerToken, saveOrder);
+            }
+        }
+
+        // A save that lost a key to a newer one still leaves its number on the row (HighestSaveSequence). Only a combined
+        // save of a receipt-ordered token needs it: the row's last writer can be a standalone save, which has no number,
+        // and without this the same combined save sent again would be compared with it by receipt alone and win.
+        private static async Task RecordSupersededSave(string sql, DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            string[] keys, Guid? ownerToken, SaveOrder saveOrder)
+        {
+            if (!ownerToken.HasValue || saveOrder.Sequenced || !saveOrder.Sequence.HasValue)
+            {
+                return;
+            }
+
+            await conn.ExecuteAsync(sql,
+                new { CustomerGUID = customerGUID, CharacterID = characterID, Keys = keys, SaveOwnerToken = ownerToken, SaveSequence = saveOrder.Sequence.Value },
+                transaction: tx, commandType: CommandType.Text);
         }
 
         // The version a stat, quest or ability save stamps on the keys it writes (PostgresQueries.SaveOrderSet). A version
@@ -973,7 +994,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         //  - any other token: ordered by receipt, and a SaveSequence it sends is dropped. Its combined saves and reward
         //    claims also carry the bag's SaveSeq, one counter on the zone server, so two of them are ordered by that
         //    (stored in the SaveSequence column, which such a token has no other use for): receipt could call the save
-        //    that ProgressSaveSeq lets through the older one, and its quests and stats would be dropped for good.
+        //    with the higher SaveSeq the older one, and its quests and stats would be dropped for good.
         // The mode is fixed by the claim, never by an earlier save, so a writer that starts sending numbers cannot get
         // another writer's save already on its way refused. Run under the character row lock, which claims take too.
         private static async Task<SaveOrder> SaveOrderForTokenUnderLock(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
@@ -1593,13 +1614,20 @@ namespace OWSData.Repositories.Implementations.Postgres
                 // older snapshot. revision_required is decided first, as the request layer does for
                 // UpdateCharacterInventory.
                 //
-                // That skips the whole section, so it also loses a quest or stat the newer save did not carry. A token
-                // claimed with SequencedSaves does not need it: writeOrder places every key by SaveSequence, so its older
-                // save keeps off the newer keys and still writes the others. Every other save, one without a token
-                // included (its rows carry no version), keeps the section check of issue #343.
+                // Skipping the whole section would also lose a quest or stat the newer save did not carry, so an older
+                // save of the same token is placed per key instead (writeOrder): by SaveSequence for a token claimed with
+                // SequencedSaves, else by SaveSeq. The latter is known to be out of order, so its receipt time counts for
+                // nothing (AsReceivedFirst): it adds missing keys and replaces the ones SaveSeq proves older, no others.
+                // The section check of issue #343 stays for a save without a token, whose rows carry no version, and for
+                // a replaced owner's save after the new owner has saved these sections.
                 SaveOrderRow storedOrder = await ReadSaveOrder(conn, tx, customerGUID, character.CharacterID, saveSeq);
                 long? progressSupersededBy = SupersedingProgress(storedOrder, ownerToken, saveSeq);
-                bool writeProgress = writeOrder.Sequenced || !progressSupersededBy.HasValue;
+                bool olderSaveOfSameOwner = progressSupersededBy.HasValue && ownerToken.HasValue && storedOrder.ProgressSaveSeqOwner == ownerToken;
+                bool writeProgress = writeOrder.Sequenced || !progressSupersededBy.HasValue || olderSaveOfSameOwner;
+                if (olderSaveOfSameOwner && !writeOrder.Sequenced)
+                {
+                    writeOrder = writeOrder.AsReceivedFirst();
+                }
 
                 string bagRefusal = null;
                 long? supersededBy = null;
@@ -1630,7 +1658,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                         ? new HashSet<string>()
                         : await QuestsClaimedAfter(conn, tx, customerGUID, character.CharacterID, storedOrder, ownerToken, saveSeq);
 
-                    await UpsertQuests(conn, tx, customerGUID, characterName,
+                    await UpsertQuests(conn, tx, customerGUID, character.CharacterID, characterName,
                         updateCharacterQuests.Where(q => !claimedQuests.Contains(q.QuestIDTag)), ownerToken, writeOrder);
                 }
 
@@ -1787,7 +1815,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 // again, and that retry is received after the save that refused it, so ordered by receipt it would win
                 // and put its older journal back. The other refusals need no record: sent again they are decided on the
                 // stored revision and SaveSeq, not on when they were received.
-                if (await UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, questOrder) > 0)
+                if (await UpsertQuests(conn, tx, customerGUID, character.CharacterID, characterName, updateCharacterQuests, ownerToken, questOrder) > 0)
                 {
                     await tx.RollbackAsync(RewardClaimWrites);
                     UpdateCharacterDataResponse refusal = CharacterDataFail("quest_superseded");
@@ -2001,14 +2029,14 @@ namespace OWSData.Repositories.Implementations.Postgres
         {
             saveOrder ??= SaveOrder.Now();
             return WriteAsCharacterOwner(customerGUID, characterName, ownerToken, callerZoneInstanceId, saveOrder, (conn, tx, characterID, writeOrder) =>
-                UpsertQuests(conn, tx, customerGUID, characterName, updateCharacterQuests, ownerToken, writeOrder));
+                UpsertQuests(conn, tx, customerGUID, characterID, characterName, updateCharacterQuests, ownerToken, writeOrder));
         }
 
         // Returns how many of the quests were not written because a newer save already wrote them (SaveOrderSet).
-        private static async Task<int> UpsertQuests(DbConnection conn, DbTransaction tx, Guid customerGUID, string characterName,
+        private static async Task<int> UpsertQuests(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID, string characterName,
             IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken, SaveOrder saveOrder)
         {
-            int superseded = 0;
+            var superseded = new List<string>();
             // A save that lists a quest more than once keeps its last entry for it, as before saves were ordered. Each
             // entry is written with this save's version, and SaveOrderSet writes a key only for a newer version, so
             // without this every entry after the first for a quest would be skipped. Ordinal, like the QuestIDTag key.
@@ -2026,11 +2054,16 @@ namespace OWSData.Repositories.Implementations.Postgres
                 // The callers hold the character row lock, so the character exists.
                 if (await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx, commandType: CommandType.Text) == 0)
                 {
-                    superseded++;
+                    superseded.Add(quest.QuestIDTag);
                 }
             }
 
-            return superseded;
+            if (superseded.Count > 0)
+            {
+                await RecordSupersededSave(PostgresQueries.RecordSupersededQuestSave, conn, tx, customerGUID, characterID, superseded.ToArray(), ownerToken, saveOrder);
+            }
+
+            return superseded.Count;
         }
 
         public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false)

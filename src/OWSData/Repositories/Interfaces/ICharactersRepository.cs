@@ -77,17 +77,19 @@ namespace OWSData.Repositories.Interfaces
         // and stats still commit (together), and the response reports the refusal with Success = false.
         // saveSeq orders the bag as in UpdateCharacterInventory: a superseded bag is skipped and the response
         // reports "superseded" with Success = true. It orders the quests and stats separately, against
-        // Characters.ProgressSaveSeq / ProgressSaveSeqOwner with the same owner rules: they are skipped together
-        // when the same owner already wrote them with a higher saveSeq (the same saveSeq again is written), and
-        // otherwise written and the saveSeq stored with its owner. A bag-only save never moves that order, so
+        // Characters.ProgressSaveSeq / ProgressSaveSeqOwner with the same owner rules. When the same ownerToken already
+        // wrote them with a higher saveSeq, this older save still writes the quests and stats no newer save wrote: ones
+        // with no row, and ones last written with a lower saveSeq. It leaves alone the rest, a standalone save's and
+        // rows without a version included. They are skipped together only for a save without a token, and for a
+        // replaced owner's once the new owner has written them. Otherwise (the same saveSeq again included) they are
+        // written and the saveSeq stored with its owner. A bag-only save never moves that order, so
         // a combined save it superseded still writes its quests and stats. Neither does a reward claim, but the quest
         // rows it wrote keep its saveSeq (CharQuests.ClaimSaveSeq / ClaimSaveSeqOwner), and a combined save that claim
         // outranks skips those rows only (not for a token with sequencedSaves, whose quests follow SaveSequence alone).
-        // saveOrder orders the quests and stats per key as in UpdateCharacterStats, after that check: a save it lets
-        // through still leaves alone a key that a newer save (a standalone one, say) already wrote. A token without
-        // sequencedSaves orders its combined saves and reward claims among themselves by saveSeq, not by receipt, so
-        // both checks agree on which is newer. A token with sequencedSaves skips the ProgressSaveSeq check: its quests and
-        // stats are ordered per key only, so an older save still writes those no newer save carried.
+        // saveOrder orders the quests and stats per key as in UpdateCharacterStats: a save leaves alone a key that a newer
+        // save (a standalone one, say) already wrote, and so does the same save sent again. A token without
+        // sequencedSaves orders its combined saves and reward claims among themselves by saveSeq, not by receipt. A token
+        // with sequencedSaves orders its quests and stats by SaveSequence alone, never by ProgressSaveSeq.
         // saveOrder does not affect the bag. A "save_sequence_required" refusal writes none of the three sections and
         // stores neither order.
         Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,

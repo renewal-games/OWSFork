@@ -40,6 +40,13 @@ namespace OWSData.Models.Composites
         /// </summary>
         public DateTime ReceivedAt { get; }
 
+        /// <summary>
+        /// This save, counted as received before every other. For a combined save whose SaveSeq is below one its token has
+        /// already stored: it arrived out of order, so its receipt time cannot make it newer than a save without a number.
+        /// Postgres stores it as -infinity, so any later save without a number replaces what it writes.
+        /// </summary>
+        internal SaveOrder AsReceivedFirst() => new SaveOrder(Sequence, DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc), Sequenced);
+
         /// <summary>A save stamped now, for callers that have no earlier receipt time.</summary>
         public static SaveOrder Now(long? sequence = null) => new SaveOrder(sequence, SaveClock.Next());
     }

@@ -30,9 +30,10 @@ namespace OWSCharacterPersistence.Requests.Characters
 
         // Order of this caller's saves; same contract and same counter as UpdateCharacterInventoryRequest.SaveSeq.
         // The bag and the quests and stats are ordered separately: a superseded bag skips CharInventory and the
-        // reply is Success with ReasonCode "superseded"; CharQuests and CharStats are skipped only when a newer
-        // save of them through this request is stored (this owner's with a higher SaveSeq, or the owner's that
-        // replaced this one), so a newer bag-only save does not hold them back. A newer CommitRewardClaim holds back
+        // reply is Success with ReasonCode "superseded". When this owner already stored a higher SaveSeq through this
+        // request, an older one still writes the quests and stats no newer save wrote; they are skipped altogether only
+        // when the owner that replaced this one has saved them, or without an OwnerToken. A newer bag-only save does not
+        // hold them back. Sent again, a save does not write the ones it lost before. A newer CommitRewardClaim holds back
         // only the quests it wrote. For a token claimed with SequencedSaves SaveSeq orders only the bag: each quest and
         // stat, a reward claim's quests included, is ordered by SaveSequence, and an older save still writes the ones no
         // newer save carried.

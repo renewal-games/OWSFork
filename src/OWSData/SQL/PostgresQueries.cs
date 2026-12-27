@@ -199,7 +199,8 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         // Each row keeps the version of the save that last wrote it (owner token, the caller's SaveSequence if it sent
         // one, and when CharacterPersistence received the save), and a save writes a key only if:
         //  - it has no owner token (only possible while the character has no owner at all: last write wins), or
-        //  - the row has no version yet, or
+        //  - the row has no version yet (a combined save known to be older than a stored one leaves it alone, since the row
+        //    may be from that one: SaveOrder.AsReceivedFirst, SaveReceivedAt = -infinity), or
         //  - the row was written by the same token and this save is newer (below), or
         //  - the row was written by another token that is not the current owner. The current owner's save wins over the
         //    replaced owner's; a replaced owner's late save during the handover cannot undo a key the new owner wrote.
@@ -210,12 +211,13 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         // a combined save or reward claim instead, and null for every other save (SaveOrderForTokenUnderLock).
         //
         // Newer, within one token. SaveSequence is the number of the save that last wrote the row, null if it had none;
-        // HighestSaveSequence is the highest number that ever wrote it, which a save without one leaves alone:
+        // HighestSaveSequence is the highest number that ever wrote it or lost to it (RecordSupersededStatSave), which a save
+        // without one leaves alone:
         //  - a number below the highest is older, also when a save without a number has written the row since;
         //  - a number above the last writer's is newer, whatever the receipt times;
         //  - the highest number again is that save sent again. For a SequencedSaves token (@SaveSequenced) its values are
         //    already stored, and a changed snapshot needs a new number. For any other token it writes again, as
-        //    Characters.ProgressSaveSeq lets it, if it was received later and no unnumbered save has written the row since;
+        //    Characters.ProgressSaveSeq lets it, if it was received later and the last writer is not an unnumbered save;
         //  - anything else has a save without a number on one side, and is ordered by receipt.
         private static string SaveOrderSet(string row) => $@"
             SaveOwnerToken = CASE WHEN EXCLUDED.SaveOwnerToken IS NULL THEN {row}.SaveOwnerToken ELSE EXCLUDED.SaveOwnerToken END,
@@ -226,7 +228,7 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
                                        THEN GREATEST({row}.HighestSaveSequence, EXCLUDED.HighestSaveSequence)
                                        ELSE EXCLUDED.HighestSaveSequence END
         WHERE EXCLUDED.SaveOwnerToken IS NULL
-           OR {row}.SaveOwnerToken IS NULL
+           OR ({row}.SaveOwnerToken IS NULL AND EXCLUDED.SaveReceivedAt > '-infinity')
            OR ({row}.SaveOwnerToken = EXCLUDED.SaveOwnerToken
                AND CASE WHEN EXCLUDED.SaveSequence < {row}.HighestSaveSequence THEN false
                         WHEN EXCLUDED.SaveSequence > {row}.SaveSequence THEN true
@@ -258,6 +260,19 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         ON CONFLICT (CustomerGUID, CharacterID, StatIdentifier)
         DO UPDATE SET
             Value = EXCLUDED.Value," + SaveOrderSet("T");
+
+        // Run after a numbered save of this token lost some of @Keys (SaveOrderSet): the rows keep their values and their last
+        // writer, and remember the number, so the same save sent again is known to be older however late it is received. Rows
+        // the save did write already have it.
+        private static string RecordSupersededSave(string table, string keyColumn) => $@"
+        UPDATE {table}
+        SET HighestSaveSequence = @SaveSequence
+        WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND {keyColumn} = ANY(@Keys)
+          AND SaveOwnerToken = @SaveOwnerToken
+          AND (HighestSaveSequence IS NULL OR HighestSaveSequence < @SaveSequence)";
+
+        public static readonly string RecordSupersededStatSave = RecordSupersededSave("CharStats", "StatIdentifier");
+        public static readonly string RecordSupersededQuestSave = RecordSupersededSave("CharQuests", "QuestIDTag");
 
         // The supplied abilities only; omitted ones are kept. Ordered as SaveOrderSet describes.
         public static readonly string UpsertCharacterAbilitiesJson = @"
