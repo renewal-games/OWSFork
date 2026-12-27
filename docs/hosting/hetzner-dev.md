@@ -272,16 +272,32 @@ dc exec messaging rabbitmqctl version
 
 1. Block new joins and administrative commands. Wait for in-flight joins and
    active zones to finish. Stopping a launcher stops its tracked zone servers.
-2. Stop command producers with `dc stop owspublicapi owsinstancemanagement`.
-   Leave the broker and launchers running. Run
+2. Stop the command sources with `dc --profile admin stop owspublicapi owsmanagement`.
+   **Keep Instance Management, the broker and the launchers running.** Launchers
+   need Instance Management to validate a spin-up and to finish a shutdown. Without it,
+   spin-ups requeue forever, and shutdowns are acknowledged with their cleanup undone. Run
    `dc exec messaging rabbitmqctl list_queues name consumers messages_ready messages_unacknowledged`.
    **Abort if either message count stays nonzero** or an expected consumer is missing.
    Resolve pending work on 3.9 before proceeding.
-3. Stop the launchers, recheck both message counts and stop `messaging`.
-   Keep the old revision and volume for rollback. Update the checkout. The new
+3. Stop the launchers gracefully (Ctrl+C or a normal service stop, not a kill) while
+   Instance Management is still reachable. Each one clears its World Server's state on
+   exit. Empty queues and a clean launcher log do not prove that worked, so check the database:
+
+   ```bash
+   dc exec database psql -U postgres -d openworldserver \
+     -c 'SELECT worldserverid, serverstatus FROM worldservers' \
+     -c 'SELECT mapinstanceid, worldserverid, status FROM mapinstances'
+   ```
+
+   Every stopped launcher's World Server must have `serverstatus` 0 and no map instances.
+   If not, start that launcher again and repeat from step 2.
+4. Stop Instance Management with `dc stop owsinstancemanagement` and recheck both
+   message counts promptly, before the unused queues expire. If either is nonzero, start
+   Instance Management and the launchers again and repeat from step 2. Otherwise stop
+   `messaging`. Keep the old revision and volume for rollback. Update the checkout. The new
    volume adds `-v4` to `<project>-rabbitmq-data` (local development uses
    `ows2-messaging-v4`). Check that it is unused before starting the new broker.
-4. Run `dc up -d --no-deps messaging`. Check `dc logs messaging` for startup
+5. Run `dc up -d --no-deps messaging`. Check `dc logs messaging` for startup
    errors and verify `dc exec messaging rabbitmq-diagnostics -q server_version`
    reports 4.4.2. Start Instance Management with
    `dc up -d --no-deps owsinstancemanagement`, then the launchers. Verify
@@ -290,15 +306,17 @@ dc exec messaging rabbitmqctl version
    `ows.servershutdown.<id>.launcher`. Run
    `dc exec messaging rabbitmq-diagnostics check_if_any_deprecated_features_are_used`
    and require exit code zero.
-5. Start Public API with `dc up -d --no-deps owspublicapi` and traffic still
+6. Start Public API with `dc up -d --no-deps owspublicapi` and traffic still
    restricted. Use `GetServerToConnectTo` to start a new zone, verify status 2
    within 90 seconds and confirm its idle shutdown completes before reopening joins.
+   If you use the admin console, start it with `dc --profile admin up -d --no-deps owsmanagement`.
 
-For rollback, quiesce and drain 4.4 using the same checks, stop the launchers
-and broker, restore only the previous `messaging` image and RabbitMQ volume name
-in the Compose files and start 3.9 with `dc up -d --no-deps messaging`. Restoring
-the whole older file could point the database back at its Postgres 14 volume. Repeat
-the consumer and join checks before reopening traffic.
+For rollback, drain 4.4 with steps 1 to 4 in the same order: Instance Management stops
+only after the launchers have. Instead of updating the checkout, restore only the previous
+`messaging` image and RabbitMQ volume name in the Compose files. Restoring the whole
+older file could point the database back at its Postgres 14 volume. Then follow steps 5
+and 6, expecting version 3.9.0 on its original volume. Skip the deprecated features
+check, which 3.9 does not have.
 
 ## Updating The Server
 
