@@ -64,6 +64,7 @@ Edit `.env.hetzner-dev` and set a unique Postgres password. Keep
 RabbitMQ uses the existing repo config at `.docker/rabbitmq/rabbitmq.conf`, which
 defaults to `dev` / `test`. The broker ports are bound to `127.0.0.1` on the host
 and are only used internally by OWS services in this profile.
+For an existing 3.9 broker, [drain launcher commands before updating](#rabbitmq-39-to-44).
 
 Additional env vars for production hardening (set in `.env.hetzner-dev`):
 
@@ -248,6 +249,57 @@ manually without starting anything else:
 docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml run --rm migrations
 ```
 
+## RabbitMQ 3.9 to 4.4
+
+Do this once **before the first Compose update** on an existing stack. Both stacks
+start 4.4 with an empty volume. Never point it at 3.9 data or run `down -v`.
+A confirmed command can still be waiting for a launcher to acknowledge it.
+The ten-minute queue expiry does not guarantee delivery.
+
+The same checkout also moves the database to Postgres 17. On a Postgres 14 volume,
+tag the running database image as the [Postgres 17 upgrade](postgres-17.md) describes
+before updating the checkout. The two cutovers can run in either order. Until both are
+done, name the services and pass `--no-deps` on every `up`. Otherwise Compose can
+recreate the database or broker before its own cutover.
+
+From `src/`, use the current deployment's Compose files and environment. For
+local development substitute your usual Compose command for `dc` below.
+
+```bash
+dc() { docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml "$@"; }
+dc exec messaging rabbitmqctl version
+```
+
+1. Block new joins and administrative commands. Wait for in-flight joins and
+   active zones to finish. Stopping a launcher stops its tracked zone servers.
+2. Stop command producers with `dc stop owspublicapi owsinstancemanagement`.
+   Leave the broker and launchers running. Run
+   `dc exec messaging rabbitmqctl list_queues name consumers messages_ready messages_unacknowledged`.
+   **Abort if either message count stays nonzero** or an expected consumer is missing.
+   Resolve pending work on 3.9 before proceeding.
+3. Stop the launchers, recheck both message counts and stop `messaging`.
+   Keep the old revision and volume for rollback. Update the checkout. The new
+   volume adds `-v4` to `<project>-rabbitmq-data` (local development uses
+   `ows2-messaging-v4`). Check that it is unused before starting the new broker.
+4. Run `dc up -d --no-deps messaging`. Check `dc logs messaging` for startup
+   errors and verify `dc exec messaging rabbitmq-diagnostics -q server_version`
+   reports 4.4.2. Start Instance Management with
+   `dc up -d --no-deps owsinstancemanagement`, then the launchers. Verify
+   `dc exec messaging rabbitmqctl list_queues name consumers` shows exactly one
+   consumer per World Server on both `ows.serverspinup.<id>.launcher` and
+   `ows.servershutdown.<id>.launcher`. Run
+   `dc exec messaging rabbitmq-diagnostics check_if_any_deprecated_features_are_used`
+   and require exit code zero.
+5. Start Public API with `dc up -d --no-deps owspublicapi` and traffic still
+   restricted. Use `GetServerToConnectTo` to start a new zone, verify status 2
+   within 90 seconds and confirm its idle shutdown completes before reopening joins.
+
+For rollback, quiesce and drain 4.4 using the same checks, stop the launchers
+and broker, restore only the previous `messaging` image and RabbitMQ volume name
+in the Compose files and start 3.9 with `dc up -d --no-deps messaging`. Restoring
+the whole older file could point the database back at its Postgres 14 volume. Repeat
+the consumer and join checks before reopening traffic.
+
 ## Updating The Server
 
 The server should usually follow `origin/main`.
@@ -257,6 +309,9 @@ The server should usually follow `origin/main`.
 > A full `up --build` would start Postgres 17 on the incompatible 14 volume and take the backend offline.
 > Until the cutover is verified, including between rehearsal and cutover, deploy only compatible
 > app changes with `up -d --no-deps --build <service>` using the same Compose file and environment.
+>
+> **Still using a RabbitMQ 3.9 broker?** Complete the [RabbitMQ cutover](#rabbitmq-39-to-44) first.
+> A full `up` would replace the broker without draining launcher commands.
 
 ```bash
 cd /opt/owsfork/src
@@ -673,7 +728,7 @@ GRANT SELECT (mapinstanceid) ON charonmapinstance TO alloy_monitor;
 Postgres and RabbitMQ data are stored in named Docker volumes:
 
 - `ows-hetzner-dev-postgres-data` by default, or `POSTGRES_DATA_VOLUME` after a major upgrade
-- `ows-hetzner-dev-rabbitmq-data`
+- `ows-hetzner-dev-rabbitmq-data-v4`
 
 ### Scheduled backups
 

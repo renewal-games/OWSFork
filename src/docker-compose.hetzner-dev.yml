@@ -95,7 +95,8 @@ services:
       retries: 10
 
   messaging:
-    image: rabbitmq:3.9.0-management-alpine
+    # Drain 3.9 before switching volumes. See docs/hosting/hetzner-dev.md#rabbitmq-39-to-44.
+    image: rabbitmq:4.4.2-management-alpine@sha256:6d46b6db6905068152b2930d3301ec7a8ab5ed4b287e2c8f57f23c86a338cd5a
     restart: unless-stopped
     logging: *default-logging
     volumes:
@@ -402,7 +403,7 @@ volumes:
     # Set only after restoring and verifying a new major in a separate volume.
     name: "${POSTGRES_DATA_VOLUME:-${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-postgres-data}"
   hetzner-rabbitmq-data:
-    name: "${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-rabbitmq-data"
+    name: "${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-rabbitmq-data-v4"
   hetzner-valkey-data:
     name: "${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-valkey-data"
   hetzner-caddy-data:
