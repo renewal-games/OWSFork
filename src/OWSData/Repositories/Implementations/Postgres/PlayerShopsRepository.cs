@@ -95,8 +95,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             int charInventoryID = charInventoryIDs[0];
 
-            await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID,
-                inventory ?? Enumerable.Empty<UpdateCharacterInventory>());
+            await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID, inventory);
         }
 
         private static async Task RecordOperation(DbConnection conn, DbTransaction tx, Guid customerGUID,
@@ -135,7 +134,8 @@ namespace OWSData.Repositories.Implementations.Postgres
         public async Task<PlayerShopResult> CreateShop(Guid customerGUID, CreateShopInput input, Guid? ownerToken = null)
         {
             // Before the replay probe: every caller that omits its OperationId shares the empty key (see VendorTrade).
-            if (input == null || input.OperationId == Guid.Empty)
+            if (input == null || input.OperationId == Guid.Empty
+                || input.Listings == null || input.PostEscrowInventory == null)
                 return FailResult("bad_request");
 
             using DbConnection conn = CreateConnection();
@@ -511,6 +511,9 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         public async Task<SuccessAndErrorMessage> ConfirmDelivery(Guid customerGUID, ConfirmDeliveryInput input, Guid? ownerToken = null)
         {
+            if (input?.PostDeliveryInventory == null)
+                return Err("bad_request");
+
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
             using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -778,7 +781,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         public async Task<ClaimEscrowResult> ClaimEscrow(Guid customerGUID, ClaimEscrowInput input, Guid? ownerToken = null)
         {
-            if (input == null || input.OperationId == Guid.Empty)
+            if (input == null || input.OperationId == Guid.Empty || input.PostClaimInventory == null)
                 return ClaimEscrowFail("bad_request");
 
             using DbConnection conn = CreateConnection();
@@ -908,7 +911,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             // that key, and every later empty-key trade short-circuits on the replay below and
             // returns the *first* trade's cached result — reporting success with a stale NewGold
             // while moving no money and no items.
-            if (input == null || input.OperationId == Guid.Empty)
+            if (input == null || input.OperationId == Guid.Empty || input.PostTradeInventory == null)
                 return VendorTradeFail("bad_request");
             if (input.SellGoldTotal < 0 || input.BuyGoldTotal < 0)
                 return VendorTradeFail("bad_request");
@@ -994,7 +997,8 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         public async Task<PlayerTradeResult> PlayerTrade(Guid customerGUID, PlayerTradeInput input)
         {
-            if (input == null || input.OperationId == Guid.Empty || input.First == null || input.Second == null)
+            if (input == null || input.OperationId == Guid.Empty
+                || input.First?.PostTradeInventory == null || input.Second?.PostTradeInventory == null)
                 return PlayerTradeFail("bad_request");
             if (input.First.CharacterID <= 0 || input.Second.CharacterID <= 0
                 || input.First.CharacterID == input.Second.CharacterID

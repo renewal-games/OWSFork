@@ -6,6 +6,9 @@ namespace OWSData.Models.Composites
 {
     // ---- Inputs ----
 
+    // Listings and post-operation inventories must be supplied. An explicit empty array is valid
+    // and, for an inventory, replaces the entire stored bag with an empty one.
+
     public class PlayerShopListingInput
     {
         public int ListingIndex { get; set; }
@@ -34,8 +37,8 @@ namespace OWSData.Models.Composites
         public double MinShopSpacingUnits { get; set; }
         public long ReopenCooldownSeconds { get; set; }
         public int PostEscrowGold { get; set; }
-        public List<PlayerShopListingInput> Listings { get; set; } = new List<PlayerShopListingInput>();
-        public List<UpdateCharacterInventory> PostEscrowInventory { get; set; } = new List<UpdateCharacterInventory>();
+        public List<PlayerShopListingInput> Listings { get; set; }
+        public List<UpdateCharacterInventory> PostEscrowInventory { get; set; }
     }
 
     public class PurchaseInput
@@ -55,7 +58,7 @@ namespace OWSData.Models.Composites
         public Guid OperationId { get; set; }
         public int BuyerCharacterID { get; set; }
         public long ExpectedRevision { get; set; }
-        public List<UpdateCharacterInventory> PostDeliveryInventory { get; set; } = new List<UpdateCharacterInventory>();
+        public List<UpdateCharacterInventory> PostDeliveryInventory { get; set; }
     }
 
     // NPC vendor trade. The sell half and the buy half of one Trade used to be two independent
@@ -73,7 +76,7 @@ namespace OWSData.Models.Composites
         public int BuyGoldTotal { get; set; }
         // 0 = uncapped. Enforced here so "you can't carry that much gold" fails the WHOLE trade.
         public int GoldCap { get; set; }
-        public List<UpdateCharacterInventory> PostTradeInventory { get; set; } = new List<UpdateCharacterInventory>();
+        public List<UpdateCharacterInventory> PostTradeInventory { get; set; }
     }
 
     public class VendorTradeResult
@@ -95,7 +98,7 @@ namespace OWSData.Models.Composites
         // The zone's live wallet before the trade, which may hold changes not saved yet. When set, the new balance is
         // computed from it instead of the stored gold; ExpectedRevision proves no other write landed since the zone's.
         public long? CurrentGold { get; set; }
-        public List<UpdateCharacterInventory> PostTradeInventory { get; set; } = new List<UpdateCharacterInventory>();
+        public List<UpdateCharacterInventory> PostTradeInventory { get; set; }
     }
 
     public class PlayerTradeInput
@@ -136,7 +139,7 @@ namespace OWSData.Models.Composites
         // once no caller populates it.
         public int PostClaimGold { get; set; }
         public List<ClaimItemInput> ClaimedItems { get; set; } = new List<ClaimItemInput>();
-        public List<UpdateCharacterInventory> PostClaimInventory { get; set; } = new List<UpdateCharacterInventory>();
+        public List<UpdateCharacterInventory> PostClaimInventory { get; set; }
     }
 
     // ---- Outputs ----
