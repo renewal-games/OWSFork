@@ -434,6 +434,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                 var parameters = new DynamicParameters();
                 parameters.Add("@CustomerGUID", customerGUID);
                 parameters.Add("@CharacterMinutes", 1); // TODO Add Configuration Parameter
+                // LastAccess can predate the join. Allow time for zone startup, map loading and the first save.
+                parameters.Add("@ReservationMinutes", 3);
                 parameters.Add("@MapMinutes", 2); // TODO Add Configuration Parameter
 
                 await transaction.ExecuteAsync(PostgresQueries.RemoveCharactersFromAllInactiveInstances,

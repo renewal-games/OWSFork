@@ -162,6 +162,7 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         public static readonly string RemoveCharactersFromAllInactiveInstances = @"
         DELETE FROM CharOnMapInstance
         WHERE CustomerGUID = @CustomerGUID::UUID
+        AND ReservedAt < NOW() - make_interval(mins => @ReservationMinutes)
         AND CharacterID IN (
             SELECT C.CharacterID
             FROM Characters C

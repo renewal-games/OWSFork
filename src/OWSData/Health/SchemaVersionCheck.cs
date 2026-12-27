@@ -16,7 +16,7 @@ namespace OWSData.Health
     public static class SchemaVersionCheck
     {
         /// <summary>The last line of migration-manifest.txt. OWSTests fails until this follows a new script.</summary>
-        public const string ExpectedLastScript = "SamsaraUpdates/AddQuestClaimSaveSeq_2026-12-20.sql";
+        public const string ExpectedLastScript = "SamsaraUpdates/MapReservationAge_2026-12-27.sql";
 
         /// <summary>Tables and columns the code reads directly, as (table, column); a null column checks the table only.</summary>
         public static readonly IReadOnlyList<(string Table, string Column)> RequiredObjects = new[]
@@ -25,6 +25,7 @@ namespace OWSData.Health
             ("loginqueue", (string)null),           // AddSamsaraManagement2_2026-10-22.sql, read by every login
             ("loginfailures", (string)null),        // LoginBackoff_2026-10-30.sql, read by every password login
             ("worldservers", "lastheartbeat"),      // AddWorldServerHeartbeat_2026-11-09.sql, read by every zone spin-up
+            ("charonmapinstance", "reservedat"),   // MapReservationAge_2026-12-27.sql, used by cleanup and ticket claims
             ("characters", "inventorysaveseq"),     // AddInventorySaveSeq_2026-11-14.sql, read by every bag save that sends a SaveSeq
             ("characters", "inventorysaveseqowner"),
             ("characters", "progresssaveseq"),      // AddProgressSaveSeq_2026-12-15.sql, read by every UpdateCharacterData that sends a SaveSeq

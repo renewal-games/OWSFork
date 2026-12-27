@@ -29,10 +29,12 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         // A late logout on the same instance can remove the reservation between ticket issue and claim.
         // Only restore it if the instance still exists. CharOnMapInstance has no foreign key to MapInstances.
+        // Renew an existing reservation until the first position save can update LastAccess.
         private const string EnsureMembershipSql = @"INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID)
                 SELECT CustomerGUID, @CharacterID, MapInstanceID FROM MapInstances
                 WHERE CustomerGUID = @CustomerGUID AND MapInstanceID = @MapInstanceID
-                ON CONFLICT DO NOTHING";
+                ON CONFLICT (CustomerGUID, CharacterID, MapInstanceID)
+                DO UPDATE SET ReservedAt = EXCLUDED.ReservedAt";
 
         private const string CharacterByNameSql = @"SELECT CharacterID, CharName AS CharacterName FROM Characters
                 WHERE CustomerGUID = @CustomerGUID AND CharName = @CharacterName";

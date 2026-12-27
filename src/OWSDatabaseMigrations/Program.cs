@@ -175,6 +175,10 @@ namespace OWSDatabaseMigrations
         // List only scripts that are safe to run on a database that has the rest of the schema.
         private static readonly IReadOnlyDictionary<string, string> BaselineChecks = new Dictionary<string, string>
         {
+            ["SamsaraUpdates/MapReservationAge_2026-12-27.sql"] =
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' " +
+                "    AND table_name = 'charonmapinstance' AND column_name = 'reservedat')",
+
             // With a SaveSeq, every reward claim writes these columns and UpdateCharacterData reads them; without them
             // each one fails.
             ["SamsaraUpdates/AddQuestClaimSaveSeq_2026-12-20.sql"] =
