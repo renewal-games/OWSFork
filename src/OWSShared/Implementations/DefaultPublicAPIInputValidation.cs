@@ -39,7 +39,7 @@ namespace OWSShared.Implementations
         }
 
         // Matches the Users table columns (setup.sql) so a bad value gets a clear message instead of a database error.
-        private const int MaxEmailLength = 255;
+        public const int MaxEmailLength = 255;
         private const int MaxNameLength = 50;
         // bcrypt reads only the first 72 bytes of a password; Postgres AddUser refuses anything longer.
         private const int MaxPasswordBytes = 72;

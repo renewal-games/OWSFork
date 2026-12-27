@@ -29,6 +29,56 @@ namespace OWSTests.PublicAPI
         private static readonly Guid SessionGUID = new("00112233-4455-6677-8899-aabbccddeeff");
         private static readonly Guid UserGUID = Guid.NewGuid();
 
+        [Theory]
+        [InlineData(255, 100)]
+        [InlineData(20, 1024)]
+        public async Task PasswordLogin_AllowsTrimmedEmailAndLegacyPasswords(int emailLength, int passwordLength)
+        {
+            var env = new Env(banned: false);
+            string email = new string('a', emailLength - 12) + "@example.com";
+            string password = new string('p', passwordLength);
+
+            Assert.True((await env.Password(" " + email + " ", password)).Authenticated);
+
+            var call = Assert.Single(env.Users.Calls, c => c.Method == "LoginAndCreateSession");
+            Assert.Equal(email, call.Args[1]);
+            Assert.Equal(password, call.Args[2]);
+        }
+
+        [Fact]
+        public async Task PasswordLogin_TrimsOnlySpaces_LikeTheLoginSql()
+        {
+            var env = new Env(banned: false);
+
+            await env.Password(" player@example.com\t ");
+
+            var call = Assert.Single(env.Users.Calls, c => c.Method == "LoginAndCreateSession");
+            Assert.Equal("player@example.com\t", call.Args[1]);
+        }
+
+        [Theory]
+        [InlineData(256, 10)]
+        [InlineData(20, 1025)]
+        public async Task PasswordLogin_RefusesOversizedCredentialsBeforeDatabase(int emailLength, int passwordLength)
+        {
+            var env = new Env(banned: false);
+            string email = new string('a', emailLength - 12) + "@example.com";
+            string password = new string('p', passwordLength);
+            using var log = new RejectionLog();
+
+            var result = await env.Password(email, password);
+
+            Assert.False(result.Authenticated);
+            Assert.Null(result.UserSessionGuid);
+            Assert.Equal("Invalid email or password", result.ErrorMessage);
+            Assert.Empty(env.Users.Calls);
+            Assert.Empty(env.Audit.Calls);
+            LogEvent logged = Assert.Single(log.Events);
+            Assert.Equal("oversized", RejectionLog.Property(logged, "Result"));
+            Assert.DoesNotContain(email, logged.RenderMessage());
+            Assert.DoesNotContain(password, logged.RenderMessage());
+        }
+
         [Fact]
         public async Task PasswordLogin_Banned_LogsOutTheNewSession_KeepsEarlierOnes()
         {
@@ -157,6 +207,8 @@ namespace OWSTests.PublicAPI
         private sealed class Env
         {
             private readonly Fake<IUsersRepository> _users;
+            public Fake<IUsersRepository> Users => _users;
+            public Fake<IAuditRepository> Audit { get; }
             private readonly IUsersRepository _usersProxy;
             private readonly IAuditRepository _audit;
             private readonly LoginGate _gate;
@@ -187,8 +239,8 @@ namespace OWSTests.PublicAPI
                 settingsFake.Handlers["GetAll"] = _ => Task.FromResult<IReadOnlyDictionary<string, string>>(
                     new Dictionary<string, string> { [ConsoleSettingKeys.LoginsOpen] = loginsOpen ? "true" : "false" });
 
-                (_audit, Fake<IAuditRepository> auditFake) = Fake<IAuditRepository>.Create();
-                auditFake.Handlers["Add"] = _ => Task.CompletedTask;
+                (_audit, Audit) = Fake<IAuditRepository>.Create();
+                Audit.Handlers["Add"] = _ => Task.CompletedTask;
 
                 (_steam, Fake<ISteamAuthService> steamFake) = Fake<ISteamAuthService>.Create();
                 steamFake.Handlers["ValidateAuthTicket"] = _ => Task.FromResult(new SteamTicketValidationResult { IsValid = true, SteamId = "76561198000000001" });
@@ -197,9 +249,9 @@ namespace OWSTests.PublicAPI
                 _gate = new LoginGate(sanctions, settings, _usersProxy);
             }
 
-            public async Task<PlayerLoginAndCreateSession> Password()
+            public async Task<PlayerLoginAndCreateSession> Password(string email = "player@example.com", string password = "pw")
             {
-                var request = new LoginAndCreateSessionRequest { Email = "player@example.com", Password = "pw" };
+                var request = new LoginAndCreateSessionRequest { Email = email, Password = password };
                 request.SetData(_usersProxy, _customer, _audit, _gate);
                 return Body(await request.Handle());
             }

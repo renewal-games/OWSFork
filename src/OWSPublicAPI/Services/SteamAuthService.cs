@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -10,6 +11,8 @@ namespace OWSPublicAPI.Services
 {
     public class SteamAuthService : ISteamAuthService
     {
+        private const int MaxTicketHexLength = 8192;
+
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly SteamOptions _steamOptions;
         private readonly ILogger<SteamAuthService> _logger;
@@ -28,6 +31,13 @@ namespace OWSPublicAPI.Services
             if (string.IsNullOrWhiteSpace(ticketHex))
             {
                 result.ErrorMessage = "Missing Steam auth ticket";
+                return result;
+            }
+
+            // Each ticket byte is encoded as two hex digits.
+            if (ticketHex.Length > MaxTicketHexLength || ticketHex.Length % 2 != 0 || !ticketHex.All(char.IsAsciiHexDigit))
+            {
+                result.ErrorMessage = "Steam ticket rejected";
                 return result;
             }
 
