@@ -186,8 +186,8 @@ returns a non-throwing result describing what was skipped.
 - **`UpdatePosition` Z+1** is applied once per load against a physics-reported position; there is no
   feedback loop and gravity settles it. Not a defect.
 - **Guild on Postgres** calls stored procedures (`AddNewGuild`, `AddNewGuildMember`,
-  `GetInitialGuildMembers`) that do not exist in any Postgres migration, and swallows the resulting
-  exceptions into empty `catch` blocks. Broken — but OWSGuild is deliberately omitted from the
+  `GetInitialGuildMembers`) that do not exist in any Postgres migration, so every guild write fails
+  (logged and returned to the caller as an error). Broken — but OWSGuild is deliberately omitted from the
   deployment profile. Out of MVP scope; confirm the guild UI is disabled client-side.
 - **TLS.** The deployment profile ships a Caddy TLS proxy for the public-facing services. Real gap
   only if `OWS_PUBLIC_API_DOMAIN` is unset while `OWS_API_BIND=0.0.0.0`. Config checklist, not code.
@@ -242,10 +242,10 @@ Known and accepted:
   caller's optimistic lock is precisely the failure mode this spec exists to remove. Loud failure is
   intended, and a review finding that treats it as a shipping regression is out of scope. Deleting
   `src/OWSData/Repositories/Implementations/MSSQL/` outright is reasonable future cleanup.
-- **`FOR UPDATE` hold time.** The inventory save now holds a per-character row lock across the
-  DELETE plus one round-trip per item. Contention is per-character, not global, so this is a
-  throughput cost rather than a correctness one — batch the inserts into a single multi-row
-  statement if bag saves show up hot.
+- **`FOR UPDATE` hold time.** The inventory save holds a per-character row lock for its whole
+  transaction. Contention is per-character, not global, so this is a throughput cost rather than a
+  correctness one. The bag itself is one statement (`PostgresQueries.ReplaceInventoryItems`) that
+  writes only the slots that changed.
 - **`PostEscrowGold`** is now unread but stays on the wire for client compatibility. Remove it from
   `CreateShopInput` once the client stops sending it.
 

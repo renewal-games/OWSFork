@@ -19,9 +19,11 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OWSChat.Service;
+using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSShared.Grpc;
+using OWSTests.Party;
 using Xunit;
 
 namespace OWSTests.Grpc
@@ -100,7 +102,6 @@ namespace OWSTests.Grpc
             using var settings = new Settings(("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", "1"),
                 ("OWS_GRPC_MAX_CONNECTIONS", "1"), ("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS", "2"));
             await using var chat = new ChatHarness();
-            // Without RunContinuationsAsynchronously, completing it frees the lookup slots before SetResult returns.
             var stall = new TaskCompletionSource<GetUserSession>();
             try
             {
@@ -129,11 +130,49 @@ namespace OWSTests.Grpc
                 stall.SetResult(null);
                 b.Complete();
                 await b.Running.WaitAsync(TimeSpan.FromSeconds(5));
-                await chat.Connect("F");
+                await chat.ConnectOnceALookupSlotIsFree("F");
             }
             finally
             {
                 stall.TrySetResult(null);
+            }
+        }
+
+        [Fact]
+        public async Task StalledBanRead_HoldsOnlyItsLookupSlot_IsCancelled_AndTimesOut()
+        {
+            using var settings = new Settings(("OWS_CHAT_HANDSHAKE_TIMEOUT_SECONDS", "1"),
+                ("OWS_GRPC_MAX_CONNECTIONS", "1"), ("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS", "1"));
+            await using var chat = new ChatHarness();
+            // A database that ignores the cancel: the ban read runs on after its stream has given up.
+            var stall = new TaskCompletionSource<ActiveSanctions>();
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            chat.Sanctions = FakeRepository.Create<ISanctionsRepository>((_, args) =>
+            {
+                ((CancellationToken)args[2]).Register(() => cancelled.TrySetResult());
+                return stall.Task;
+            });
+            try
+            {
+                // The session is live, so only the ban read is left. It runs under the stream's lookup slot.
+                var stalled = chat.Start("A");
+                stalled.ExpectedFailure = true;
+                Assert.Contains("session checks", (await AssertRefused(chat.Start("B"), StatusCode.ResourceExhausted)).Status.Detail);
+
+                // The handshake timeout covers it: the stream gives up and asks the repository to stop.
+                var timedOut = await Assert.ThrowsAsync<RpcException>(() => stalled.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal(StatusCode.DeadlineExceeded, timedOut.StatusCode);
+                await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // The slot stays taken until the read itself ends.
+                await AssertRefused(chat.Start("C"), StatusCode.ResourceExhausted);
+                chat.Sanctions = ChatBanTests.NoSanctions();
+                stall.SetResult(new ActiveSanctions());
+                await chat.ConnectOnceALookupSlotIsFree("D");
+            }
+            finally
+            {
+                stall.TrySetResult(new ActiveSanctions());
             }
         }
 
@@ -171,7 +210,7 @@ namespace OWSTests.Grpc
 
                 // Once the queries finish, the first address gets its slots back.
                 stall.SetResult(null);
-                await chat.Connect("X3", peer: flooder);
+                await chat.ConnectOnceALookupSlotIsFree("X3", peer: flooder);
             }
             finally
             {
@@ -660,7 +699,7 @@ namespace OWSTests.Grpc
 
         private sealed class FastRecheckChatService : ChatService
         {
-            public FastRecheckChatService(IUsersRepository users) : base(users, null, new ChatLogWriter(null), null) { }
+            public FastRecheckChatService(IUsersRepository users) : base(users, ChatBanTests.NoSanctions(), new ChatLogWriter(null), null) { }
             protected override TimeSpan SessionRecheckInterval => TimeSpan.FromMilliseconds(25);
         }
 
@@ -687,6 +726,7 @@ namespace OWSTests.Grpc
         {
             public Guid Customer { get; } = Guid.NewGuid();
             public MembershipRepository Membership { get; } = new();
+            public ISanctionsRepository Sanctions { get; set; } = ChatBanTests.NoSanctions();
             private readonly List<Connection> _connections = new();
             private readonly IUsersRepository _users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
             public SessionRepository Sessions => (SessionRepository)(object)_users;
@@ -697,6 +737,25 @@ namespace OWSTests.Grpc
                 var connection = Start(name, customer, user, peer: peer, call: call);
                 await connection.Identified.WaitAsync(TimeSpan.FromSeconds(5));
                 return connection;
+            }
+
+            /// <summary>
+            /// Connects once a stalled lookup the test has just let finish gives its slot back, which happens on
+            /// another thread shortly after.
+            /// </summary>
+            public async Task<Connection> ConnectOnceALookupSlotIsFree(string name, string peer = null)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (true)
+                {
+                    var connection = Start(name, peer: peer);
+                    await Task.WhenAny(connection.Identified, connection.Running).WaitAsync(TimeSpan.FromSeconds(5));
+                    if (connection.Running.Exception?.InnerException is not RpcException { StatusCode: StatusCode.ResourceExhausted })
+                        return connection;
+                    Assert.True(DateTime.UtcNow < deadline, "The finished lookup kept its slot.");
+                    connection.ExpectedFailure = true;
+                    await Task.Delay(20);
+                }
             }
 
             public Connection Start(string name, Guid? customer = null, Guid? user = null, bool firstFrame = true,
@@ -715,7 +774,7 @@ namespace OWSTests.Grpc
                         PlayerName = GrpcSessionAuth.IsRequired ? "Spoofed" : name
                     });
                 }
-                connection.Running = new ChatService(_users, null, new ChatLogWriter(null), Membership)
+                connection.Running = new ChatService(_users, Sanctions, new ChatLogWriter(null), Membership)
                     .Chat(connection, connection, new CallContext(customer ?? Customer, session, peer ?? "ipv4:127.0.0.1:1", call));
                 return connection;
             }

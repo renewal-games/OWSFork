@@ -22,7 +22,7 @@ namespace OWSChat.Service
 
         /// <summary>
         /// Database connections kept out of reach of session lookups, for what established streams query:
-        /// sanctions, group membership, the chat log and the periodic session recheck.
+        /// sanctions, group membership, the chat log and the periodic session and ban recheck.
         /// </summary>
         internal const int ConnectionsReservedForStreams = 2;
 
@@ -49,9 +49,9 @@ namespace OWSChat.Service
         }
 
         /// <summary>
-        /// Session lookups allowed at once. Each holds a pooled connection while it runs, so with a known pool
-        /// this is at most the pool less <see cref="ConnectionsReservedForStreams"/>: lookups alone never make
-        /// another query wait for a connection.
+        /// Session lookups allowed at once. Each reads the session and then the account's ban, holding one pooled
+        /// connection at a time, so with a known pool this is at most the pool less
+        /// <see cref="ConnectionsReservedForStreams"/>: lookups alone never make another query wait for a connection.
         /// </summary>
         internal static int MaxPendingSessionLookups
         {
@@ -72,11 +72,11 @@ namespace OWSChat.Service
             Math.Min(Setting("OWS_CHAT_MAX_PENDING_SESSION_LOOKUPS_PER_IP", 8), Math.Max(1, MaxPendingSessionLookups - 1));
 
         /// <summary>
-        /// Reserves a slot for one session lookup from <paramref name="peer"/>, or returns null when too many
-        /// are running, overall or from that address. This is the only allowance a stream holds before it
+        /// Reserves a slot for one session lookup (and the ban read that follows it) from <paramref name="peer"/>, or
+        /// returns null when too many are running, overall or from that address. This is the only allowance a stream holds before it
         /// authenticates; lookups are counted apart from admitted streams, so lookups that stall take neither
-        /// the global stream slots nor the address's stream slots. The caller holds the slot until the query
-        /// itself finishes, not just until its call ends: an address that drops its calls while their queries
+        /// the global stream slots nor the address's stream slots. The caller holds the slot until the queries
+        /// themselves finish, not just until its call ends: an address that drops its calls while their queries
         /// are still running keeps those slots, so it cannot take the whole lookup pool from other addresses.
         /// </summary>
         internal static IDisposable TryBeginSessionLookup(string peer)

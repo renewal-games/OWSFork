@@ -64,6 +64,7 @@ Edit `.env.hetzner-dev` and set a unique Postgres password. Keep
 RabbitMQ uses the existing repo config at `.docker/rabbitmq/rabbitmq.conf`, which
 defaults to `dev` / `test`. The broker ports are bound to `127.0.0.1` on the host
 and are only used internally by OWS services in this profile.
+For an existing 3.9 broker, [drain launcher commands before updating](#rabbitmq-39-to-44).
 
 Additional env vars for production hardening (set in `.env.hetzner-dev`):
 
@@ -96,12 +97,16 @@ Additional env vars for production hardening (set in `.env.hetzner-dev`):
   short TTL and DB fallback; a Valkey outage degrades to Postgres via a circuit breaker, so
   auth never depends on the cache. Set `OWS_SESSION_CACHE_ENABLED=false` to bypass it.
 - `OWS_GRPC_MAX_CONNECTIONS` / `OWS_GRPC_MSGS_PER_WINDOW` / `OWS_GRPC_RATE_WINDOW_SECONDS` —
-  Chat/Party connection cap and per-connection message rate limit (always enforced).
+  Chat/Party connection cap and message rate limit (always enforced). Party counts messages per
+  connection; Chat counts them per account, across its streams (at most two) and its reconnects.
 - `OWS_GRPC_REQUIRE_SESSION_AUTH` — gRPC session validation, on unless set to `false`. With it off,
   a caller can chat or act in parties as any character, and Chat and Party log
   `grpc_session_auth_disabled` at startup outside Development. Set `false` only to roll back a
   client build that sends no `customerguid`/`usersessionguid` gRPC metadata. See
   `docs/hosting/scaling-roadmap.md` (4.1).
+
+**Existing Postgres 14 volume?** Follow the [Postgres 17 upgrade](postgres-17.md) before
+rebuilding or recreating the database. A major upgrade requires a dump and restore.
 
 Start the lean stack:
 
@@ -138,7 +143,8 @@ instances and edits zones. Every write needs the `X-Samsara-Console` header and 
 with the staff member's name and Steam ID.
 
 **Bans and mutes** live in `AccountSanctions`, on the account. PublicAPI refuses a banned login (Steam and
-password) and `GetServerToConnectTo`; OWSChat drops a muted sender's messages (needs `OWS_GRPC_REQUIRE_SESSION_AUTH`).
+password) and `GetServerToConnectTo`; OWSChat drops a muted sender's messages, refuses a banned account's stream and
+closes an open one within about 30 s of the ban (all need `OWS_GRPC_REQUIRE_SESSION_AUTH`).
 The in-game `/ban`, `/mute` and `/warn` write the same table through CharacterPersistence `api/Sanctions`.
 
 **Zone commands.** Kick, mute, warn, announce, unstuck and gifts go into `ZoneCommands`. Each zone server picks up
@@ -248,9 +254,87 @@ manually without starting anything else:
 docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml run --rm migrations
 ```
 
+## RabbitMQ 3.9 to 4.4
+
+Do this once **before the first Compose update** on an existing stack. Both stacks
+start 4.4 with an empty volume. Never point it at 3.9 data or run `down -v`.
+A confirmed command can still be waiting for a launcher to acknowledge it.
+The ten-minute queue expiry does not guarantee delivery.
+
+The same checkout also moves the database to Postgres 17. On a Postgres 14 volume,
+tag the running database image as the [Postgres 17 upgrade](postgres-17.md) describes
+before updating the checkout. The two cutovers can run in either order. Until both are
+done, name the services and pass `--no-deps` on every `up`. Otherwise Compose can
+recreate the database or broker before its own cutover.
+
+From `src/`, use the current deployment's Compose files and environment. For
+local development substitute your usual Compose command for `dc` below.
+
+```bash
+dc() { docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml "$@"; }
+dc exec messaging rabbitmqctl version
+```
+
+1. Block new joins and administrative commands. Wait for in-flight joins and
+   active zones to finish. Stopping a launcher stops its tracked zone servers.
+2. Stop the command sources with `dc --profile admin stop owspublicapi owsmanagement`.
+   **Keep Instance Management, the broker and the launchers running.** Launchers
+   need Instance Management to validate a spin-up and to finish a shutdown. Without it,
+   spin-ups requeue forever, and shutdowns are acknowledged with their cleanup undone. Run
+   `dc exec messaging rabbitmqctl list_queues name consumers messages_ready messages_unacknowledged`.
+   **Abort if either message count stays nonzero** or an expected consumer is missing.
+   Resolve pending work on 3.9 before proceeding.
+3. Stop the launchers gracefully (Ctrl+C or a normal service stop, not a kill) while
+   Instance Management is still reachable. Each one clears its World Server's state on
+   exit. Empty queues and a clean launcher log do not prove that worked, so check the database:
+
+   ```bash
+   dc exec database psql -U postgres -d openworldserver \
+     -c 'SELECT worldserverid, serverstatus FROM worldservers' \
+     -c 'SELECT mapinstanceid, worldserverid, status FROM mapinstances'
+   ```
+
+   Every stopped launcher's World Server must have `serverstatus` 0 and no map instances.
+   If not, start that launcher again and repeat from step 2.
+4. Stop Instance Management with `dc stop owsinstancemanagement` and recheck both
+   message counts promptly, before the unused queues expire. If either is nonzero, start
+   Instance Management and the launchers again and repeat from step 2. Otherwise stop
+   `messaging`. Keep the old revision and volume for rollback. Update the checkout. The new
+   volume adds `-v4` to `<project>-rabbitmq-data` (local development uses
+   `ows2-messaging-v4`). Check that it is unused before starting the new broker.
+5. Run `dc up -d --no-deps messaging`. Check `dc logs messaging` for startup
+   errors and verify `dc exec messaging rabbitmq-diagnostics -q server_version`
+   reports 4.4.2. Start Instance Management with
+   `dc up -d --no-deps owsinstancemanagement`, then the launchers. Verify
+   `dc exec messaging rabbitmqctl list_queues name consumers` shows exactly one
+   consumer per World Server on both `ows.serverspinup.<id>.launcher` and
+   `ows.servershutdown.<id>.launcher`. Run
+   `dc exec messaging rabbitmq-diagnostics check_if_any_deprecated_features_are_used`
+   and require exit code zero.
+6. Start Public API with `dc up -d --no-deps owspublicapi` and traffic still
+   restricted. Use `GetServerToConnectTo` to start a new zone, verify status 2
+   within 90 seconds and confirm its idle shutdown completes before reopening joins.
+   If you use the admin console, start it with `dc --profile admin up -d --no-deps owsmanagement`.
+
+For rollback, drain 4.4 with steps 1 to 4 in the same order: Instance Management stops
+only after the launchers have. Instead of updating the checkout, restore only the previous
+`messaging` image and RabbitMQ volume name in the Compose files. Restoring the whole
+older file could point the database back at its Postgres 14 volume. Then follow steps 5
+and 6, expecting version 3.9.0 on its original volume. Skip the deprecated features
+check, which 3.9 does not have.
+
 ## Updating The Server
 
-The server should usually follow `origin/main`:
+The server should usually follow `origin/main`.
+
+> **Still using a Postgres 14 volume? Stop before the commands below.**
+> Follow the [Postgres 17 upgrade](postgres-17.md) to tag the running image before pulling.
+> A full `up --build` would start Postgres 17 on the incompatible 14 volume and take the backend offline.
+> Until the cutover is verified, including between rehearsal and cutover, deploy only compatible
+> app changes with `up -d --no-deps --build <service>` using the same Compose file and environment.
+>
+> **Still using a RabbitMQ 3.9 broker?** Complete the [RabbitMQ cutover](#rabbitmq-39-to-44) first.
+> A full `up` would replace the broker without draining launcher commands.
 
 ```bash
 cd /opt/owsfork/src
@@ -282,8 +366,12 @@ which an `owsinstancemanagement` image predating the change can still register a
 them needs `up -d --no-deps --force-recreate owspublicapi` (no rebuild). See
 `docs/hosting/thailand-demo.md`.
 
-> **CAUTION — `--build` also recreates the `database` container.** The `database`
-> service has a `build:` context, so `up --build` rebuilds and **recreates** it, which
+> **CAUTION — a full `up --build` also recreates the `database` container.**
+> During the [Postgres 17 upgrade](postgres-17.md), avoid a full `up --build` until
+> `POSTGRES_DATA_VOLUME` points to the restored volume and the cutover is verified.
+> Use `up -d --no-deps --build <service>` for compatible app changes in the meantime.
+>
+> The `database` service has a `build:` context, so a full rebuild **recreates** it, which
 > severs every service's live Postgres connection pool. On reconnect, any service still
 > holding a **stale DB password** (e.g. `.env.hetzner-dev` was rotated but that container
 > was never recreated) fails with `Npgsql 28P01: password authentication failed for user
@@ -441,8 +529,9 @@ whose shape depends on `Action`), and `ClientIP`, which only the admin console f
 | `zone` | `trade_completed` | the trade's first player | the second player | `actorGave` / `targetGave` (item tag, quantity, refine, instanceId) and `actorJuri` / `targetJuri` |
 
 Zone servers write through `OWSCharacterPersistence` `POST api/Audit/Add` with the service key. A write that fails
-is logged as `audit_write_failed` (zone log, or the service's log) and is not retried. Read it on the console's
-Audit Log page, or in SQL:
+is logged as `audit_write_failed` (zone log, or the service's log) and is not retried. For a `publicapi` row the
+service's line leaves the actor out: it names a player, and the logs leave the box. Read the audit log on the
+console's Audit Log page, or in SQL:
 
 ```sql
 SELECT CreateDate, Source, Actor, Action, Target, Detail FROM AuditLog ORDER BY AuditLogID DESC LIMIT 50;
@@ -532,11 +621,12 @@ Health checks stay green while chat or party refuses every stream, as in the 202
 session auth on (the default), each refused stream logs
 `grpc_session_rejected {Service} {Reason} {Method} {Cause} {Session}` at Warning: `no_credentials` means the client
 sent no session (a client bug); `invalid_session` means the session is unknown, expired, or bound to another
-character. `Method` is the gRPC method (for example `/party.PartyApp/SendPartyMsg`). `Cause` is the check that refused
+character, or (chat) its account is banned. `Method` is the gRPC method (for example `/party.PartyApp/SendPartyMsg`). `Cause` is the check that refused
 the call: `no_credentials`, `customer_mismatch` (party: the body's customer GUID is not the session's),
 `session_missing_or_expired`, `character_mismatch` (the session has another character selected; for chat, also a
 character switch while the stream is open), `no_actor` (party: the body names no acting character, such as a leader
-action with no `party_leader`), or `no_selected_character` (chat: the session is live but has no character selected).
+action with no `party_leader`), `no_selected_character` (chat: the session is live but has no character selected), or
+`banned` (chat: the session is live but its account is banned, at connect or while the stream is open).
 Guild logs `unclassified`. `Session` is the first 8 hex characters of the SHA-256 of the `usersessionguid` metadata,
 or `none` when the call carried no usable one: the same session always gets the same tag, and the GUID itself (a
 bearer credential) and the IP are not logged.
@@ -661,8 +751,8 @@ GRANT SELECT (mapinstanceid) ON charonmapinstance TO alloy_monitor;
 
 Postgres and RabbitMQ data are stored in named Docker volumes:
 
-- `ows-hetzner-dev-postgres-data`
-- `ows-hetzner-dev-rabbitmq-data`
+- `ows-hetzner-dev-postgres-data` by default, or `POSTGRES_DATA_VOLUME` after a major upgrade
+- `ows-hetzner-dev-rabbitmq-data-v4`
 
 ### Scheduled backups
 

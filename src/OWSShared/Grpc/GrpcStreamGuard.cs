@@ -81,11 +81,12 @@ namespace OWSShared.Grpc
 
             public bool Allow()
             {
-                long now = DateTime.UtcNow.Ticks;
-                long cutoff = now - _windowTicks;
-
                 lock (_timestamps)
                 {
+                    // Read inside the lock: streams share a limiter, and the queue must stay in time order.
+                    long now = DateTime.UtcNow.Ticks;
+                    long cutoff = now - _windowTicks;
+
                     while (_timestamps.Count > 0 && _timestamps.Peek() < cutoff)
                     {
                         _timestamps.Dequeue();
@@ -143,9 +144,9 @@ namespace OWSShared.Grpc
         /// <summary>
         /// Logs a refused stream as grpc_session_rejected, which a Grafana alert counts by Service and Reason.
         /// Reason: no_credentials, the client sent no session (a client bug); invalid_session, the session is unknown,
-        /// expired, or another character's. Method is the gRPC method, and Cause says which check refused the call
+        /// expired, or another character's, or (chat) its account is banned. Method is the gRPC method, and Cause says which check refused the call
         /// (see <see cref="RejectCause"/>), or "unclassified" when the caller does not say. Session is
-        /// <see cref="SessionTag"/>, so one client retrying with a dead session can be told apart from many players.
+        /// <see cref="SessionTag(ServerCallContext)"/>, so one client retrying with a dead session can be told apart from many players.
         /// </summary>
         public static void LogRejected(ServerCallContext context, string service, RejectCause? cause = null)
         {
@@ -158,13 +159,16 @@ namespace OWSShared.Grpc
         public const string NoSessionTag = "none";
 
         /// <summary>
-        /// A stable, non-reversible tag for the call's usersessionguid: the first 8 hex characters of the SHA-256 of
-        /// the GUID's "D" form. The same session always gets the same tag, and the session GUID (a bearer credential)
-        /// never reaches the logs. <see cref="NoSessionTag"/> when the header is missing or not a GUID.
+        /// Tags the call's session, returning <see cref="NoSessionTag"/> for a missing or invalid header.
         /// </summary>
-        public static string SessionTag(ServerCallContext context)
+        public static string SessionTag(ServerCallContext context) => SessionTag(ReadGuid(context, UserSessionGuidHeader));
+
+        /// <summary>
+        /// Log the first 8 hex characters of the SHA-256 of the GUID's "D" form so the same session can be
+        /// correlated across services without logging the session GUID (a bearer credential).
+        /// </summary>
+        public static string SessionTag(Guid userSessionGuid)
         {
-            Guid userSessionGuid = ReadGuid(context, UserSessionGuidHeader);
             if (userSessionGuid == Guid.Empty)
             {
                 return NoSessionTag;
@@ -191,7 +195,9 @@ namespace OWSShared.Grpc
             /// <summary>The request body names no acting character (for example a leader action with no party_leader).</summary>
             NoActor,
             /// <summary>The session is live but has no character selected, so chat has no name to speak as.</summary>
-            NoSelectedCharacter
+            NoSelectedCharacter,
+            /// <summary>The session is live but its account is banned (chat, at connect or mid-stream).</summary>
+            Banned
         }
 
         public static string CauseLabel(RejectCause cause) => cause switch
@@ -202,6 +208,7 @@ namespace OWSShared.Grpc
             RejectCause.CharacterMismatch => "character_mismatch",
             RejectCause.NoActor => "no_actor",
             RejectCause.NoSelectedCharacter => "no_selected_character",
+            RejectCause.Banned => "banned",
             _ => "unclassified"
         };
 

@@ -50,13 +50,6 @@ namespace OWSData.SQL
                 WHERE CI.CharacterID = @CharacterID
                   AND CI.CustomerGUID = @CustomerGUID";
 
-        public static readonly string DeleteInventoryItemsByInventoryID = @"DELETE FROM CharInventoryItems
-                WHERE CharInventoryID = @CharInventoryID AND CustomerGUID = @CustomerGUID";
-
-        public static readonly string InsertInventoryItem = @"INSERT INTO CharInventoryItems
-                (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
-                VALUES (@CustomerGUID, @CharInventoryID, @ItemIDTag, @Quantity, @InSlotNumber, @CustomData, @InstanceId)";
-
         // ---- Operations idempotency ----
 
         public static readonly string GetOperation = @"SELECT OperationId, OpType, State, ResultJson
@@ -234,6 +227,17 @@ namespace OWSData.SQL
                 SET QuantityPendingReturn = QuantityPendingReturn + QuantityRemainingForSale,
                     QuantityRemainingForSale = 0
                 WHERE PlayerShopID = @PlayerShopID";
+
+        // GetPendingClaims skips claimed shops. ClaimEscrow used to accept claims on open shops, so a shop can
+        // reach its close already 'claimed' and still owe the owner. Run after MoveRemainingToPendingReturn;
+        // a settled shop with nothing pending keeps its status.
+        public static readonly string UnsettleShopStillOwing = @"UPDATE PlayerShops
+                SET SettlementStatus = 'pending'
+                WHERE PlayerShopID = @PlayerShopID AND CustomerGUID = @CustomerGUID
+                  AND SettlementStatus = 'claimed'
+                  AND (ProceedsGoldPending > 0 OR MerchantXpPending > 0
+                       OR EXISTS (SELECT 1 FROM PlayerShopItems I
+                                  WHERE I.PlayerShopID = @PlayerShopID AND I.QuantityPendingReturn > 0))";
 
         // ---- Claim ----
 

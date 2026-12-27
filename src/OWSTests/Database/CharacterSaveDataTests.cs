@@ -87,7 +87,7 @@ namespace OWSTests.Database
             {
                 OWSDBBackend = "postgres",
                 OWSDBConnectionString = _databases.ConnectionString(source)
-            }));
+            }), Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
         }
 
         private async Task SeedCharacter(SchemaSource source, Guid customerGUID, Guid? charGuid, string charName, int gold, int? characterID = null)

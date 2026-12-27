@@ -17,6 +17,7 @@ using OWSData.Repositories.Interfaces;
 using OWSShared.Grpc;
 using OWSShared.Options;
 using OWSTests.Grpc;
+using OWSTests.Party;
 using Xunit;
 
 namespace OWSTests.Database
@@ -150,7 +151,7 @@ namespace OWSTests.Database
                 // One account keeps replacing its oldest stream, with a message waiting on the database in each.
                 for (int i = 1; i <= PoolSize + 1; i++)
                 {
-                    var stream = Start(users, customer, flooder, $"ipv4:10.9.1.1:{i}", sanctions, membership);
+                    var stream = Start(users, customer, flooder, $"ipv4:10.9.1.1:{i}", UnlockedAtAdmission(sanctions), membership);
                     streams.Add(stream);
                     await stream.Identified.WaitAsync(TimeSpan.FromSeconds(4));
                     var message = new ClientMessage { MesssageType = type, Chat = new ClientMessageChat { Text = "stalled" } };
@@ -159,7 +160,7 @@ namespace OWSTests.Database
                 }
 
                 // Another account still authenticates, well inside the handshake timeout.
-                var other = Start(users, customer, honest, "ipv4:10.9.1.2:1", sanctions, membership);
+                var other = Start(users, customer, honest, "ipv4:10.9.1.2:1", UnlockedAtAdmission(sanctions), membership);
                 streams.Add(other);
                 await other.Identified.WaitAsync(TimeSpan.FromSeconds(4));
                 Assert.False(other.Running.IsCompleted);
@@ -192,9 +193,23 @@ namespace OWSTests.Database
         {
             var connection = new ChatRoutingTests.Connection();
             connection.Identified = connection.Queue(new ClientMessage { PlayerName = "Spoofed" });
-            connection.Running = new ChatService(users, sanctions, new ChatLogWriter(null), membership)
+            connection.Running = new ChatService(users, sanctions ?? ChatBanTests.NoSanctions(), new ChatLogWriter(null), membership)
                 .Chat(connection, connection, new ChatRoutingTests.CallContext(customer, session, peer));
             return connection;
+        }
+
+        /// <summary>
+        /// One stream's sanctions: the ban read that admits it finds nothing without touching the table the test has
+        /// locked, and every later read, for a message, is the real query.
+        /// </summary>
+        private static ISanctionsRepository UnlockedAtAdmission(ISanctionsRepository real)
+        {
+            int reads = 0;
+            return FakeRepository.Create<ISanctionsRepository>((method, args) => method.Name != nameof(ISanctionsRepository.GetActive)
+                ? throw new NotSupportedException(method.Name)
+                : Interlocked.Increment(ref reads) == 1
+                    ? Task.FromResult(new ActiveSanctions())
+                    : real.GetActive((Guid)args[0], (Guid)args[1], (CancellationToken)args[2]));
         }
 
         private static async Task WaitUntil(Func<bool> condition)

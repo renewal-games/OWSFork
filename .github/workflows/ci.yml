@@ -35,7 +35,7 @@ jobs:
     # Throwaway server for the database tests in OWSTests/Database. Same major version as .docker/postgres.
     services:
       postgres:
-        image: postgres:14
+        image: postgres:17
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -51,6 +51,49 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+
+    - name: Check game and test database versions
+      run: |
+        docker exec "${{ job.services.postgres.id }}" postgres -V | grep -E 'PostgreSQL\) 17\.'
+        docker build -t ows-postgres-check .docker/postgres
+        docker run --rm --entrypoint sh ows-postgres-check -ec '
+          postgres -V | grep -E "PostgreSQL\) 17\."
+          grep -E "^3\.24\." /etc/alpine-release
+          test "$PGDATA" = /var/lib/postgresql/data
+        '
+
+    - name: Check local Compose service key forwarding
+      env:
+        OWS_SAMSARA_SERVICE_KEY: test
+        APPDATA: /tmp
+      run: |
+        for platform in windows linux osx; do
+          docker compose -f docker-compose.yml -f "docker-compose.override.$platform.yml" config --format json |
+            jq -e '.services | .owscharacterpersistence.environment.OWS_SAMSARA_SERVICE_KEY == env.OWS_SAMSARA_SERVICE_KEY
+              and .owsglobaldata.environment.OWS_SAMSARA_SERVICE_KEY == env.OWS_SAMSARA_SERVICE_KEY'
+        done
+
+    - name: Check launcher broker pins and start RabbitMQ with the shared config
+      env:
+        APPDATA: /tmp
+        OWS_SAMSARA_SERVICE_KEY: test
+      run: |
+        local_config=$(docker compose -f docker-compose.yml -f docker-compose.override.linux.yml config --format json)
+        hosted_config=$(docker compose --env-file .env.hetzner-dev.example -f docker-compose.hetzner-dev.yml config --format json)
+        image=$(jq -er '.services.messaging.image' <<< "$local_config")
+        [[ $image =~ ^rabbitmq:(4\.4\.[0-9]+)-management-alpine@sha256:[0-9a-f]{64}$ ]]
+        version=${BASH_REMATCH[1]}
+        jq -e '.volumes.messaging.name == "ows2-messaging-v4"' <<< "$local_config"
+        jq -e --arg image "$image" '.services.messaging.image == $image and
+          .volumes["hetzner-rabbitmq-data"].name == "ows-hetzner-dev-rabbitmq-data-v4"' <<< "$hosted_config"
+
+        broker=$(docker run -d -v "$PWD/.docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" "$image")
+        trap 'docker logs "$broker"; docker rm -fv "$broker"' EXIT
+        timeout 90 docker exec --user rabbitmq "$broker" sh -c '
+          until rabbitmq-diagnostics -q check_running; do sleep 2; done'
+        test "$(docker exec "$broker" rabbitmq-diagnostics -q server_version)" = "$version"
+        docker exec "$broker" rabbitmqctl authenticate_user dev test
+        docker exec "$broker" rabbitmq-diagnostics check_if_any_deprecated_features_are_used
 
     - name: Setup .NET
       uses: actions/setup-dotnet@v6
@@ -73,7 +116,7 @@ jobs:
     - name: Test
       run: dotnet test OWS.sln --configuration Release --no-build --verbosity normal
 
-  # The Vue app of the admin console. The .NET build doesn't touch it, and CI doesn't build the images.
+  # The Vue app of the admin console. The .NET build doesn't touch it, and CI doesn't build the admin image.
   admin-console-frontend:
     name: Admin console frontend
     runs-on: ubuntu-latest

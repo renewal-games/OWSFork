@@ -105,16 +105,12 @@ namespace OWSChat.Service
                 }
                 else
                 {
-                    var session = await LookUpSession(customerGuid, userSessionGuid, context.Peer, context.CancellationToken);
+                    (GetUserSession session, cause) =
+                        await LookUpSession(customerGuid, userSessionGuid, context.Peer, context.CancellationToken);
                     me.Name = session?.SelectedCharacterName?.Trim();
                     me.UserGuid = session?.UserGuid;
                     me.CustomerGuid = customerGuid;
                     me.UserSessionGuid = userSessionGuid;
-
-                    if (!me.UserGuid.HasValue)
-                        cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
-                    else if (string.IsNullOrEmpty(me.Name))
-                        cause = GrpcSessionAuth.RejectCause.NoSelectedCharacter;
                 }
 
                 if (cause.HasValue)
@@ -237,32 +233,24 @@ namespace OWSChat.Service
         }
 
         /// <summary>
-        /// Reads the stream's session under a pending-lookup slot rather than a global stream slot, and gives
-        /// up after the handshake timeout. The slot is freed when the query itself finishes, not when the
-        /// stream gives up, so the cap also bounds how many lookups can be running against the database, in
-        /// total and from one address. The query is cancelled when the call ends or the timeout passes, so a
-        /// dropped call normally hands its slot back as soon as the database stops the command.
+        /// Reads the stream's session and its account's ban (ReadSessionAndBan) under a pending-lookup slot rather
+        /// than a global stream slot, and gives up after the handshake timeout, which covers both reads. The slot is
+        /// freed when the queries themselves finish, not when the stream gives up, so the cap also bounds how many
+        /// lookups can be running against the database, in total and from one address. The running query is cancelled
+        /// when the call ends or the timeout passes, so a dropped call normally hands its slot back as soon as the
+        /// database stops the command.
         /// </summary>
-        private async Task<GetUserSession> LookUpSession(Guid customerGuid, Guid userSessionGuid, string peer,
-            CancellationToken callCancellation)
+        private async Task<(GetUserSession Session, GrpcSessionAuth.RejectCause? Cause)> LookUpSession(Guid customerGuid,
+            Guid userSessionGuid, string peer, CancellationToken callCancellation)
         {
             IDisposable pending = ChatAdmissionGuard.TryBeginSessionLookup(peer);
             if (pending == null)
                 throw new RpcException(new Status(StatusCode.ResourceExhausted, "Too many chat session checks in progress."));
 
             var queryCancellation = CancellationTokenSource.CreateLinkedTokenSource(callCancellation);
-            Task<GetUserSession> lookup;
-            try
-            {
-                queryCancellation.CancelAfter(ChatAdmissionGuard.HandshakeTimeout);
-                lookup = _usersRepository.GetUserSession(customerGuid, userSessionGuid, queryCancellation.Token);
-            }
-            catch
-            {
-                queryCancellation.Dispose();
-                pending.Dispose();
-                throw;
-            }
+            queryCancellation.CancelAfter(ChatAdmissionGuard.HandshakeTimeout);
+            Task<(GetUserSession, GrpcSessionAuth.RejectCause?)> lookup =
+                ReadSessionAndBan(customerGuid, userSessionGuid, queryCancellation.Token);
             _ = lookup.ContinueWith(finished =>
             {
                 _ = finished.Exception; // Observed here in case the stream stopped waiting.
@@ -283,8 +271,26 @@ namespace OWSChat.Service
         }
 
         /// <summary>
-        /// Re-reads the stream's session every SessionRecheckInterval. Returns why the session stopped matching the
-        /// stream after cancelling it, or null when the stream ended first.
+        /// Reads the session and then, if it can chat, the account's ban: one query at a time, so a lookup slot never
+        /// holds more than one pooled connection. Cause says why the stream must be refused, or is null.
+        /// </summary>
+        private async Task<(GetUserSession Session, GrpcSessionAuth.RejectCause? Cause)> ReadSessionAndBan(Guid customerGuid,
+            Guid userSessionGuid, CancellationToken cancellationToken)
+        {
+            GetUserSession session = await _usersRepository.GetUserSession(customerGuid, userSessionGuid, cancellationToken);
+            if (session?.UserGuid is not Guid userGuid)
+                return (session, GrpcSessionAuth.RejectCause.SessionMissingOrExpired);
+            if (string.IsNullOrWhiteSpace(session.SelectedCharacterName))
+                return (session, GrpcSessionAuth.RejectCause.NoSelectedCharacter);
+
+            // A failed read refuses the stream, as a failed session read above does. The error reaches the client
+            // as Unknown, not Unauthenticated, so it reconnects instead of asking the player to log in again.
+            return (session, await IsBanned(customerGuid, userGuid, cancellationToken) ? GrpcSessionAuth.RejectCause.Banned : null);
+        }
+
+        /// <summary>
+        /// Re-reads the stream's session and the account's ban every SessionRecheckInterval. Returns why the stream may
+        /// not continue after cancelling it, or null when the stream ended first.
         /// </summary>
         private async Task<GrpcSessionAuth.RejectCause?> CheckSessionLifetime(Client client, CancellationTokenSource lifetime)
         {
@@ -295,11 +301,22 @@ namespace OWSChat.Service
                 {
                     await Task.Delay(SessionRecheckInterval, cancellationToken);
 
-                    GetUserSession session;
+                    GrpcSessionAuth.RejectCause cause;
                     try
                     {
-                        session = await _usersRepository.GetUserSession(client.CustomerGuid.Value, client.UserSessionGuid.Value,
-                            cancellationToken).WaitAsync(cancellationToken);
+                        GetUserSession session = await _usersRepository.GetUserSession(client.CustomerGuid.Value,
+                            client.UserSessionGuid.Value, cancellationToken).WaitAsync(cancellationToken);
+
+                        if (session == null || session.UserGuid != client.UserGuid)
+                            cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
+                        else if (!string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
+                            cause = GrpcSessionAuth.RejectCause.CharacterMismatch;
+                        // A ban only writes AccountSanctions; it does not end the session.
+                        else if (await IsBanned(client.CustomerGuid.Value, client.UserGuid.Value, cancellationToken)
+                            .WaitAsync(cancellationToken))
+                            cause = GrpcSessionAuth.RejectCause.Banned;
+                        else
+                            continue;
                     }
                     catch (Exception)
                     {
@@ -309,14 +326,6 @@ namespace OWSChat.Service
                     }
 
                     cancellationToken.ThrowIfCancellationRequested();
-                    GrpcSessionAuth.RejectCause cause;
-                    if (session == null || session.UserGuid != client.UserGuid)
-                        cause = GrpcSessionAuth.RejectCause.SessionMissingOrExpired;
-                    else if (!string.Equals(session.SelectedCharacterName?.Trim(), client.Name, StringComparison.Ordinal))
-                        cause = GrpcSessionAuth.RejectCause.CharacterMismatch;
-                    else
-                        continue;
-
                     lifetime.Cancel();
                     return cause;
                 }
@@ -350,6 +359,10 @@ namespace OWSChat.Service
                 sender.QuerySlot.Release();
             }
         }
+
+        /// <summary>Whether the account has a ban that is neither revoked nor expired.</summary>
+        private async Task<bool> IsBanned(Guid customerGuid, Guid userGuid, CancellationToken cancellationToken) =>
+            (await _sanctionsRepository.GetActive(customerGuid, userGuid, cancellationToken)).Ban != null;
 
         /// <summary>The sender's active mute, re-read from AccountSanctions at most every 30 s.</summary>
         private async Task<Sanction> GetActiveMute(Client sender, CancellationToken cancellationToken)

@@ -9,6 +9,7 @@ using Npgsql;
 using System.Threading;
 using System.Threading.Tasks;
 using Dapper.Transaction;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OWSData.Models;
 using OWSData.Models.Composites;
@@ -16,6 +17,7 @@ using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSData.Models.Tables;
 using OWSData.SQL;
+using OWSShared;
 using OWSShared.Options;
 using PartyServiceApp.Protos;
 using GuildServiceApp.Protos;
@@ -25,11 +27,16 @@ namespace OWSData.Repositories.Implementations.Postgres
 {
     public class CharactersRepository : ICharactersRepository
     {
-        private readonly IOptions<StorageOptions> _storageOptions;
+        // Sent to the client in GuildError instead of the exception, so Npgsql/Postgres error text never reaches it.
+        public const string LoadGuildFailedMessage = "Guild information could not be loaded. Please try again.";
 
-        public CharactersRepository(IOptions<StorageOptions> storageOptions)
+        private readonly IOptions<StorageOptions> _storageOptions;
+        private readonly ILogger<CharactersRepository> _logger;
+
+        public CharactersRepository(IOptions<StorageOptions> storageOptions, ILogger<CharactersRepository> logger)
         {
             _storageOptions = storageOptions;
+            _logger = logger;
         }
 
         private readonly AsyncLocal<ScopedDbConnection> _scopedConnection = new AsyncLocal<ScopedDbConnection>();
@@ -1178,13 +1185,12 @@ namespace OWSData.Repositories.Implementations.Postgres
         public async Task<UpdateCharacterInventoryResponse> UpdateCharacterInventory(Guid customerGUID, string characterName,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, Guid? ownerToken, long? expectedRevision = null, long? saveSeq = null)
         {
-            // A whole-bag rewrite is DELETE-then-INSERT, so it has to be one transaction. This ran
-            // on an auto-committing connection before: a failure part-way through the insert loop
-            // left the player holding a truncated bag with nothing to roll back to, and it is the
-            // most frequent write in the game.
+            // The checks, the bag write (InventoryItemsWriter) and the save order and revision that go
+            // with it are one transaction: all of them are stored or none. This is the most frequent
+            // write in the game.
             // The character row is locked for the duration so the save serializes with the shop
             // economy transactions (Purchase/ClaimEscrow/VendorTrade) that rewrite the same table.
-            // A missing bag is refused, not treated as empty: the DELETE below would wipe every item
+            // A missing bag is refused, not treated as empty: the write below would delete every item
             // and report success. An empty list is a real empty bag and still saves. Same rule as
             // UpdateCharacterData.
             if (updateCharacterInventory == null)
@@ -1258,13 +1264,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return InventoryFail(inventoryRefusal, character.EconomyRevision);
                 }
 
-                parameters.Add("@CharInventoryID", charInventoryID);
-
-                await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
-                    parameters,
-                    transaction: tx, commandType: CommandType.Text);
-
-                await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
+                await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
                 await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
 
                 // Bump only for callers on the protocol. UpdateCharacterCurrency bumps
@@ -1448,8 +1448,8 @@ namespace OWSData.Repositories.Implementations.Postgres
         // that commits in between (zone handoff, second login) would otherwise let the replaced zone server overwrite the
         // new owner's data. Call this after locking the Characters row: claims lock that row before changing the owner,
         // so the answer holds until commit. Same policy as the controller: the replaced owner's saves still land during
-        // the handover window.
-        private static Task<bool> IsStaleOwnerUnderLock(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID, Guid? ownerToken) =>
+        // the handover window. PlayerShopsRepository runs it for the shop actions that write a character.
+        internal static Task<bool> IsStaleOwnerUnderLock(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID, Guid? ownerToken) =>
             conn.ExecuteScalarAsync<bool>(CharacterOwnersRepository.StaleByIdSql, new
             {
                 CustomerGUID = customerGUID,
@@ -1458,33 +1458,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                 AllowPrevious = true
             }, transaction: tx, commandType: CommandType.Text);
 
-        // Callers refuse a null bag before deleting the old one, so there is no "treat null as empty" here.
-        private static async Task InsertInventoryItems(DbConnection conn, DbTransaction tx, Guid customerGUID, int charInventoryID,
-            IEnumerable<UpdateCharacterInventory> updateCharacterInventory)
-        {
-            foreach (UpdateCharacterInventory inventoryItem in updateCharacterInventory)
-            {
-                await conn.ExecuteAsync(PostgresQueries.InsertCharacterInventoryItem,
-                    new
-                    {
-                        CustomerGUID = customerGUID,
-                        CharInventoryID = charInventoryID,
-                        inventoryItem.ItemIDTag,
-                        inventoryItem.Quantity,
-                        inventoryItem.InSlotNumber,
-                        inventoryItem.CustomData,
-                        InstanceId = inventoryItem.ParsedInstanceId
-                    },
-                    transaction: tx, commandType: CommandType.Text);
-            }
-        }
-
         public async Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null)
         {
-            // A missing section is refused, not skipped: the inventory write deletes the bag before
-            // inserting, so a null CharInventory would read as "empty bag" and wipe it.
+            // A missing section is refused, not skipped: the inventory write deletes every stored
+            // item the bag does not have, so a null CharInventory would read as "empty bag" and wipe it.
             if (updateCharacterQuests == null || updateCharacterInventory == null || updateCharacterStats == null)
             {
                 return CharacterDataFail("bad_request");
@@ -1597,13 +1576,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                         return CharacterDataFail(inventoryRefusal);
                     }
 
-                    parameters.Add("@CharInventoryID", charInventoryID);
-
-                    await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
-                        parameters,
-                        transaction: tx, commandType: CommandType.Text);
-
-                    await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
+                    await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
                     await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
 
                     // Bump only for callers on the protocol, as in UpdateCharacterInventory.
@@ -1723,11 +1696,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return CharacterDataFail(inventoryRefusal);
                 }
 
-                parameters.Add("@CharInventoryID", charInventoryID);
-                await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
-                    parameters,
-                    transaction: tx, commandType: CommandType.Text);
-                await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
+                await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
                 await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
                 long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevisionByName,
                     parameters,
@@ -1787,7 +1756,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         // The CharInventory row a whole-bag save may replace, or the reason code for refusing the save.
         // The bag is loaded (PostgresQueries.GetCharInventoryByCharName) from the items of every CharInventory
-        // row the character has, but a save deletes and re-inserts one row's items. With two rows, the save
+        // row the character has, but a save replaces one row's items. With two rows, the save
         // would write both rows' items into one and keep the other row's originals, so they would load twice
         // at the next login. Until load and save are scoped per CharInventoryID (a storage inventory, for
         // example), a character with more than one row is refused.
@@ -2985,6 +2954,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
+                _logger.LogError(ex, "CreateGuildOrAddMember failed for customer {CustomerGuid}, action {GuildAction}, guild {GuildName}",
+                    customerGUID, guildRequest.GuildAction, LogSanitizer.Sanitize(guildRequest.GuildInfo?.GuildName));
+                throw;
             }
             return guildRequest;
         }
@@ -3004,9 +2976,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                     p.Add("@CharName", charName);
 
                     
-                    int guildId = await Connection.QuerySingleAsync<int>(GenericQueries.GetGuildId,
+                    int? guildId = await Connection.QuerySingleOrDefaultAsync<int?>(GenericQueries.GetGuildId,
                     p,
                     commandType: CommandType.Text);
+
+                    // Not being in a guild is normal, not a failure to log or report.
+                    if (guildId == null)
+                    {
+                        return guildRequest;
+                    }
 
                     p = new DynamicParameters();
                     p.Add("@CustomerGUID", customerGUID);
@@ -3029,7 +3007,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
-                guildRequest.GuildError = ex.ToString();
+                _logger.LogError(ex, "GetInitialGuildSettings failed for customer {CustomerGuid}, character {CharacterName}",
+                    customerGUID, LogSanitizer.Sanitize(charName));
+                guildRequest.GuildError = LoadGuildFailedMessage;
             }
             guildRequest.GuildInfo.GuildGuid = guildRequest.GuildInfo.GuildGuid.Replace("-", "");
             return guildRequest;
@@ -3067,7 +3047,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
-
+                _logger.LogError(ex, "AddGuildAbilities failed for customer {CustomerGuid}, guild {GuildGuid}",
+                    customerGUID, LogSanitizer.Sanitize(guildInfo.GuildInfo?.GuildGuid));
+                throw;
             }
             return guildInfo;
         }

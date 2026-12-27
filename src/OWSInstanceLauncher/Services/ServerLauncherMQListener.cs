@@ -13,18 +13,33 @@ using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using System;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Serilog;
 
 namespace OWSInstanceLauncher.Services
 {
+    /// <summary>
+    /// Instance Management could not answer the zone instance lookup of a spin-up right now: no response, a timeout, or an
+    /// HTTP 408, 429 or 5xx. Nothing has been started yet, so the command can safely be tried again.
+    /// </summary>
+    internal sealed class SpinUpLookupUnavailableException : Exception
+    {
+        public SpinUpLookupUnavailableException(string message, Exception innerException = null)
+            : base(message, innerException)
+        {
+        }
+    }
+
     public class ServerLauncherMQListener : IInstanceLauncherJob //BackgroundService
     {
         private const int CompleteZoneInstanceShutdownAttempts = 5;
         private static readonly TimeSpan CompleteZoneInstanceShutdownRetryDelay = TimeSpan.FromMilliseconds(500);
+        internal static readonly TimeSpan SpinUpLookupRetryDelay = TimeSpan.FromSeconds(5);
 
         private IConnection connection;
         private IModel serverSpinUpChannel;
@@ -50,8 +65,15 @@ namespace OWSInstanceLauncher.Services
         //Serialize startup attempts and keep shutdown from racing an in-flight activation.
         private readonly object _startupLock = new object();
         private bool _launcherRegistered;
-        private bool _consumersStarted;
+        //RabbitMQ callbacks can run during BasicConsume or Abort. Never hold this lock across broker calls.
+        private readonly object _readinessLock = new object();
+        private IConnection _consumerConnection;
         private bool _disposed;
+
+        //Null outside tests, which means Task.Delay.
+        private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+        //Cancelled by Dispose. Never disposed itself: a delivery still being handled may read its token afterwards.
+        private readonly CancellationTokenSource _stopping = new CancellationTokenSource();
 
         public ServerLauncherMQListener(IWritableOptions<OWSInstanceLauncherOptions> owsInstanceLauncherOptions, IOptions<APIPathOptions> owsAPIPathOptions, IOptions<RabbitMQOptions> rabbitMQOptions, IHttpClientFactory httpClientFactory, IZoneServerProcessesRepository zoneServerProcessesRepository,
             IOWSInstanceLauncherDataRepository owsInstanceLauncherDataRepository)
@@ -60,11 +82,13 @@ namespace OWSInstanceLauncher.Services
         {
         }
 
-        //Not public: SimpleInjector builds the listener through the single public constructor. Tests pass a fake broker here.
+        //Not public: SimpleInjector builds the listener through the single public constructor. Tests pass a fake broker, and a delay that doesn't sleep, here.
         internal ServerLauncherMQListener(IWritableOptions<OWSInstanceLauncherOptions> owsInstanceLauncherOptions, IOptions<APIPathOptions> owsAPIPathOptions, IHttpClientFactory httpClientFactory, IZoneServerProcessesRepository zoneServerProcessesRepository,
-            IOWSInstanceLauncherDataRepository owsInstanceLauncherDataRepository, IConnectionFactory connectionFactory)
+            IOWSInstanceLauncherDataRepository owsInstanceLauncherDataRepository, IConnectionFactory connectionFactory,
+            Func<TimeSpan, CancellationToken, Task> delay = null)
         {
             _connectionFactory = connectionFactory;
+            _delay = delay;
             _owsInstanceLauncherOptions = owsInstanceLauncherOptions;
             _owsAPIPathOptions = owsAPIPathOptions;
             _httpClientFactory = httpClientFactory;
@@ -125,20 +149,19 @@ namespace OWSInstanceLauncher.Services
 
             serverShutDownQueueName = LauncherCommandChannel.DeclareLauncherQueue(serverShutDownChannel, LauncherCommandChannel.ShutDownExchange, _worldServerId);
             serverShutDownChannel.BasicQos(0, 1, false);
-
-
-            connection.ConnectionShutdown += RabbitMQ_ConnectionShutdown;
         }
 
-        //TimedHostedService retries failed startup attempts every 10 seconds. RabbitMQ.Client recovers the consumers
-        //after a connection drop once startup has succeeded.
+        //TimedHostedService retries failed startup attempts and lost consumers every 10 seconds.
         public void DoWork()
         {
             lock (_startupLock)
             {
-                if (_disposed || _consumersStarted)
+                lock (_readinessLock)
                 {
-                    return;
+                    if (_disposed || _consumerConnection != null)
+                    {
+                        return;
+                    }
                 }
 
                 if (!_launcherRegistered)
@@ -154,7 +177,13 @@ namespace OWSInstanceLauncher.Services
 
                 try
                 {
+                    //Retire the other consumer before replacing the pair.
+                    CloseRabbitMQ();
                     InitRabbitMQ();
+                    lock (_readinessLock)
+                    {
+                        _consumerConnection = connection;
+                    }
                     StartConsumers();
                 }
                 catch (Exception ex)
@@ -165,9 +194,15 @@ namespace OWSInstanceLauncher.Services
                     throw;
                 }
 
-                //Start seeds the database heartbeat. Let health monitoring renew it only once both queues are consuming.
-                _owsInstanceLauncherDataRepository.SetWorldServerID(_worldServerId);
-                _consumersStarted = true;
+                lock (_readinessLock)
+                {
+                    //The first consumer may have stopped while the second was starting.
+                    if (_consumerConnection == null)
+                    {
+                        return;
+                    }
+                    _owsInstanceLauncherDataRepository.SetWorldServerID(_worldServerId);
+                }
                 Log.Information("Registered OWS Instance Launcher with RabbitMQ ServerSpinUp Queue Success!");
             }
         }
@@ -176,6 +211,10 @@ namespace OWSInstanceLauncher.Services
         {
             if (connection != null)
             {
+                lock (_readinessLock)
+                {
+                    _consumerConnection = null;
+                }
                 //Abort, not Close: it doesn't throw on a connection that is already broken, and its channels and consumers go with it.
                 RunShutDownStep("aborting the RabbitMQ connection", connection.Abort);
             }
@@ -190,7 +229,7 @@ namespace OWSInstanceLauncher.Services
             //Server Spin Up
             var serverSpinUpConsumer = new AsyncEventingBasicConsumer(serverSpinUpChannel);
 
-            serverSpinUpConsumer.Received += (model, ea) => ProcessDelivery(serverSpinUpChannel, ea, "spin-up", async () =>
+            serverSpinUpConsumer.Received += (model, ea) => ProcessDelivery(serverSpinUpConsumer.Model, ea, "spin-up", async () =>
             {
                 MQSpinUpServerMessage serverSpinUpMessage = MQSpinUpServerMessage.Deserialize(ea.Body.ToArray());
                 Log.Information($"Server Spin Up Message Received: {serverSpinUpMessage.CustomerGUID} WorldServerID: {serverSpinUpMessage.WorldServerID} ZoneInstanceID: {serverSpinUpMessage.ZoneInstanceID} MapName: {serverSpinUpMessage.MapName} Port: {serverSpinUpMessage.Port} Redelivered: {ea.Redelivered}");
@@ -200,12 +239,9 @@ namespace OWSInstanceLauncher.Services
                     serverSpinUpMessage.ZoneInstanceID,
                     serverSpinUpMessage.MapName,
                     serverSpinUpMessage.Port);
-            });
+            }, _delay, _stopping.Token);
 
-            serverSpinUpConsumer.Shutdown += OnServerSpinUpConsumerShutdown;
-            serverSpinUpConsumer.Registered += OnServerSpinUpConsumerRegistered;
-            serverSpinUpConsumer.Unregistered += OnServerSpinUpConsumerUnregistered;
-            serverSpinUpConsumer.ConsumerCancelled += OnServerSpinUpConsumerConsumerCancelled;
+            WatchConsumer(serverSpinUpConsumer, serverSpinUpQueueName);
 
             //Manual ack: a command is only removed from the queue once it has been handled (see ProcessDelivery).
             serverSpinUpChannel.BasicConsume(queue: serverSpinUpQueueName,
@@ -215,7 +251,7 @@ namespace OWSInstanceLauncher.Services
             //Server Shut Down
             var serverShutDownConsumer = new AsyncEventingBasicConsumer(serverShutDownChannel);
 
-            serverShutDownConsumer.Received += (model, ea) => ProcessDelivery(serverShutDownChannel, ea, "shut-down", async () =>
+            serverShutDownConsumer.Received += (model, ea) => ProcessDelivery(serverShutDownConsumer.Model, ea, "shut-down", async () =>
             {
                 MQShutDownServerMessage serverShutDownMessage = MQShutDownServerMessage.Deserialize(ea.Body.ToArray());
                 Log.Information($"Server Shut Down Message Received: {serverShutDownMessage.CustomerGUID} ZoneInstanceID: {serverShutDownMessage.ZoneInstanceID} Redelivered: {ea.Redelivered}");
@@ -223,12 +259,9 @@ namespace OWSInstanceLauncher.Services
                     serverShutDownMessage.CustomerGUID,
                     serverShutDownMessage.ZoneInstanceID
                 );
-            });
+            }, _delay, _stopping.Token);
 
-            serverShutDownConsumer.Shutdown += OnServerShutDownConsumerShutdown;
-            serverShutDownConsumer.Registered += OnServerShutDownConsumerRegistered;
-            serverShutDownConsumer.Unregistered += OnServerShutDownConsumerUnregistered;
-            serverShutDownConsumer.ConsumerCancelled += OnServerShutDownConsumerConsumerCancelled;
+            WatchConsumer(serverShutDownConsumer, serverShutDownQueueName);
 
             serverShutDownChannel.BasicConsume(queue: serverShutDownQueueName,
                                          autoAck: false,
@@ -239,11 +272,32 @@ namespace OWSInstanceLauncher.Services
         //delivered again. A handler that throws is requeued once; if the redelivery throws too it is dropped, so one bad
         //command cannot loop forever. Handlers deal with their own expected failures (port conflict, bad path) and
         //return normally, which acks: retrying those would not help.
-        public static async Task ProcessDelivery(IModel channel, BasicDeliverEventArgs ea, string commandName, Func<Task> handle)
+        //The exception is a spin-up whose lookup Instance Management could not answer: it is requeued after a delay however
+        //often that happens, so it outlasts the outage. Later spin-ups wait behind it (prefetch 1), but they need the same lookup.
+        public static async Task ProcessDelivery(IModel channel, BasicDeliverEventArgs ea, string commandName, Func<Task> handle,
+            Func<TimeSpan, CancellationToken, Task> delay = null, CancellationToken stopping = default)
         {
             try
             {
                 await handle();
+            }
+            catch (SpinUpLookupUnavailableException ex)
+            {
+                Log.Warning(ex, $"Server {commandName} command (delivery {ea.DeliveryTag}) could not be checked with Instance Management. Requeuing it in {SpinUpLookupRetryDelay.TotalSeconds} seconds.");
+
+                try
+                {
+                    await (delay ?? Task.Delay)(SpinUpLookupRetryDelay, stopping);
+                }
+                catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+                {
+                    //Left unacked: the broker requeues it when Dispose closes the channel. A nack would hand it straight back
+                    //to this launcher, which is shutting down.
+                    return;
+                }
+
+                channel.BasicNack(ea.DeliveryTag, multiple: false, requeue: true);
+                return;
             }
             catch (Exception ex)
             {
@@ -412,13 +466,29 @@ namespace OWSInstanceLauncher.Services
             //Readiness (Status = 2) is now reported by the dedicated server itself via UpdateNumberOfPlayers (see AOWSGameMode::StartPlay).
         }
 
-        //A failed lookup throws, so the command is requeued once: an Instance Management restart must not lose a spin-up.
+        //A failed lookup throws. SpinUpLookupUnavailableException keeps the command until Instance Management answers again (see
+        //ProcessDelivery): an Instance Management restart must not lose a spin-up. Any other failure is retried only once.
         private async Task<bool> SpinUpMatchesZoneInstanceRow(int worldServerID, int zoneInstanceID, string mapName, int port)
         {
             var instanceManagementHttpClient = _httpClientFactory.CreateClient("OWSInstanceManagement");
 
             var zoneInstanceRequest = new StringContent(zoneInstanceID.ToString(), Encoding.UTF8, "application/json");
-            var responseMessage = await instanceManagementHttpClient.PostAsync("api/Instance/GetZoneInstanceForSpinUp", zoneInstanceRequest);
+            HttpResponseMessage responseMessage;
+            try
+            {
+                responseMessage = await instanceManagementHttpClient.PostAsync("api/Instance/GetZoneInstanceForSpinUp", zoneInstanceRequest);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+            {
+                //No response, or HttpClient's own timeout, which it reports as a cancellation.
+                throw new SpinUpLookupUnavailableException($"Instance Management did not answer the lookup of Zone Instance {zoneInstanceID}.", ex);
+            }
+
+            if (responseMessage.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError)
+            {
+                throw new SpinUpLookupUnavailableException($"Instance Management answered the lookup of Zone Instance {zoneInstanceID} with HTTP {(int)responseMessage.StatusCode}.");
+            }
+
             responseMessage.EnsureSuccessStatusCode();
 
             string responseContentString = await responseMessage.Content.ReadAsStringAsync();
@@ -715,18 +785,27 @@ namespace OWSInstanceLauncher.Services
             return false;
         }
 
-        private Task OnServerSpinUpConsumerConsumerCancelled(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerSpinUpConsumerUnregistered(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerSpinUpConsumerRegistered(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerSpinUpConsumerShutdown(object sender, ShutdownEventArgs e) { return Task.CompletedTask; }
+        private void WatchConsumer(AsyncEventingBasicConsumer consumer, string queue)
+        {
+            var owner = connection;
+            //RabbitMQ.Client 6.8.1 also raises ConsumerCancelled on channel shutdown.
+            consumer.ConsumerCancelled += (_, _) =>
+            {
+                lock (_readinessLock)
+                {
+                    //Ignore callbacks from retired consumers and leave connection drops to automatic recovery.
+                    if (_consumerConnection != owner || !owner.IsOpen)
+                    {
+                        return Task.CompletedTask;
+                    }
 
-        private Task OnServerShutDownConsumerConsumerCancelled(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerShutDownConsumerUnregistered(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerShutDownConsumerRegistered(object sender, ConsumerEventArgs e) { return Task.CompletedTask; }
-        private Task OnServerShutDownConsumerShutdown(object sender, ShutdownEventArgs e) { return Task.CompletedTask; }
-
-
-        private void RabbitMQ_ConnectionShutdown(object sender, ShutdownEventArgs e) { }
+                    _consumerConnection = null;
+                    _owsInstanceLauncherDataRepository.SetWorldServerID(0);
+                }
+                Log.Warning("RabbitMQ consumer for {Queue} stopped. Pausing launcher heartbeats until both consumers restart.", queue);
+                return Task.CompletedTask;
+            };
+        }
 
         private static void RunShutDownStep(string description, Action step)
         {
@@ -750,10 +829,17 @@ namespace OWSInstanceLauncher.Services
                 }
 
                 _disposed = true;
-                _owsInstanceLauncherDataRepository.SetWorldServerID(0);
+                lock (_readinessLock)
+                {
+                    _consumerConnection = null;
+                    _owsInstanceLauncherDataRepository.SetWorldServerID(0);
+                }
             }
 
             Log.Information("Shutting Down OWS Instance Launcher...");
+
+            //Ends a spin-up's wait before its next lookup, so nothing is requeued to this launcher while it shuts down.
+            _stopping.Cancel();
 
             if (_worldServerId > 0)
             {

@@ -13,8 +13,8 @@ using Xunit;
 namespace OWSTests.Database
 {
     /// <summary>
-    /// The bag is loaded from the items of every CharInventory row a character has, but each whole-bag save deletes and
-    /// re-inserts the items of one row. A character with a second row (storage built as another CharInventory, or a manual
+    /// The bag is loaded from the items of every CharInventory row a character has, but each whole-bag save replaces
+    /// the items of one row. A character with a second row (storage built as another CharInventory, or a manual
     /// insert) would have both rows' items written into one and the other row's originals kept, so every relog would load
     /// them twice. The saves refuse such a character instead. Character creation inserts one 'Bag' row, so this is not
     /// reachable today. Migrated schema only: EconomyRevision and InventorySaveSeq are not in setup.sql.
@@ -102,7 +102,7 @@ namespace OWSTests.Database
                 PostTradeInventory = bag
             };
 
-            Exception refusal = await Record.ExceptionAsync(() => Shops(source).VendorTrade(customerGUID, input));
+            Exception refusal = await Record.ExceptionAsync(() => Shops(source).VendorTrade(customerGUID, input, ownerToken: null));
 
             await AssertInventoriesUnchanged(source, customerGUID);
             Assert.IsType<InvalidOperationException>(refusal);
@@ -137,7 +137,7 @@ namespace OWSTests.Database
         private StorageOptions Storage(SchemaSource source) =>
             new() { OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(source) };
 
-        private CharactersRepository Characters(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)));
+        private CharactersRepository Characters(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)), Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
 
         private PlayerShopsRepository Shops(SchemaSource source) => new(Microsoft.Extensions.Options.Options.Create(Storage(source)));
 
