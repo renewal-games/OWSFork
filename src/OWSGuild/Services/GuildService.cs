@@ -168,7 +168,7 @@ namespace OWSGuild.Service
                 {
                     initial.GuildMembers.Add(ToProto(snapshot.Members));
                 }
-                // The failed legacy read leaves its exception text here; it is not for the client.
+                // The failed legacy read leaves LoadGuildFailedMessage here, but the guild did load, from the query above.
                 initial.GuildError = "";
                 initial.GuildBank = new GuildStorage { GuildStorageVersion = snapshot.StorageVersion };
                 initial.GuildBank.GuildCurrentStoredItems.Add(ToProto(snapshot.StoredItems));
@@ -332,16 +332,11 @@ namespace OWSGuild.Service
         }
 
         /// <summary>
-        /// Announces a guild change to the members the repository read back. Null means the change failed, so there is
-        /// nothing to announce.
+        /// Announces a guild change to the members the repository read back. A change that failed threw before this, so
+        /// it is announced to nobody.
         /// </summary>
-        private static void PublishToMembers(Guid customerGuid, GuildToSend guild)
-        {
-            if (guild != null)
-            {
-                Publish(customerGuid, guild.GuildMembers.Select(m => m.CharName), guild);
-            }
-        }
+        private static void PublishToMembers(Guid customerGuid, GuildToSend guild) =>
+            Publish(customerGuid, guild.GuildMembers.Select(m => m.CharName), guild);
 
         /// <summary>
         /// Queues a message once for every open stream, within the tenant, of the named characters, however often a name

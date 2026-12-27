@@ -85,6 +85,11 @@ namespace OWSData.Repositories.Implementations.Postgres
                 ORDER BY s
                 LIMIT @Needed";
 
+        // One new stack in an empty slot. The whole-bag writes go through InventoryItemsWriter, which would need every row.
+        private const string InsertBagRow = @"INSERT INTO CharInventoryItems
+                (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
+                VALUES (@CustomerGUID, @CharInventoryID, @ItemIDTag, @Quantity, @InSlotNumber, @CustomData, @InstanceId)";
+
         private const string GetStoredRows = @"SELECT GuildStorageID, Quantity, InstanceId, SourceStackQuantity
                 FROM GuildStorage
                 WHERE CustomerGUID = @CustomerGUID AND GuildID = @GuildID AND ItemIDTag = @ItemIDTag
@@ -511,7 +516,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
             for (int i = 0; i < newStacks.Count; i++)
             {
-                await conn.ExecuteAsync(PlayerShopQueries.InsertInventoryItem,
+                await conn.ExecuteAsync(InsertBagRow,
                     new
                     {
                         CustomerGUID = customerGUID,

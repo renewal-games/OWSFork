@@ -313,10 +313,10 @@ namespace OWSTests.Database
         }
 
         /// <summary>
-        /// The same older zone copy through the two writers that replace a whole bag beside the saves: a player trade and
-        /// a dialogue reward claim, each with the fresh revision. Both are refused as stale_owner and nothing moves, for
-        /// the trade partner either. The next claim's combined save is written although its SaveSeq starts below the one
-        /// the old copy had stored.
+        /// The same older zone copy through writers that replace a whole bag beside the saves: a player trade, a vendor
+        /// trade and a dialogue reward claim, each with the fresh revision. All are refused as stale_owner
+        /// and nothing moves, for the trade partner either. The next claim's combined save is written although its SaveSeq
+        /// starts below the one the old copy had stored.
         /// </summary>
         [PostgresTheory]
         [InlineData(true)]
@@ -355,6 +355,16 @@ namespace OWSTests.Database
             });
             Assert.False(trade.Success);
             Assert.Equal("stale_owner", trade.ReasonCode);
+
+            VendorTradeResult vendor = await new PlayerShopsRepository(world.Options).VendorTrade(world.Customer, new VendorTradeInput
+            {
+                OperationId = Guid.NewGuid(),
+                CharacterID = world.Caller("A").CharacterID,
+                ExpectedRevision = revisionAfter,
+                PostTradeInventory = zoneBag
+            }, token);
+            Assert.False(vendor.Success);
+            Assert.Equal("stale_owner", vendor.ReasonCode);
 
             UpdateCharacterDataResponse reward = await world.CharactersRepository().CommitRewardClaim(world.Customer, "A", Guid.NewGuid(),
                 zoneBag, new List<UpdateCharacterQuest>(), "CharacterPersistentData", "claimed", token, revisionAfter, saveSeq: 1001);
@@ -697,13 +707,14 @@ namespace OWSTests.Database
 
         /// <summary>
         /// The Postgres schema has none of the routines the legacy guild messages call, so creating a guild, adding a
-        /// member and adding abilities all fail. A failed change is announced to nobody, whoever the request names.
+        /// member and adding abilities all fail. A failed change reaches the caller as an error and is announced to nobody,
+        /// whoever the request names.
         /// </summary>
         [PostgresTheory]
         [InlineData(GuildAction.MessageTypeCreate)]
         [InlineData(GuildAction.MessageTypeAdd)]
         [InlineData(GuildAction.MessageTypeAbility)]
-        public async Task LegacyGuildChangeThatFails_IsAnnouncedToNobody(GuildAction action)
+        public async Task LegacyGuildChangeThatFails_IsAnErrorToTheCaller_AndIsAnnouncedToNobody(GuildAction action)
         {
             var world = await World.Create(_databases);
             using var b = Register(world.Customer, world.Id("B"), "B");
@@ -716,7 +727,7 @@ namespace OWSTests.Database
             };
             request.GuildMembers.Add(new GuildMemberInfo { CharName = "B", CharGuid = Guid.NewGuid().ToString() });
 
-            await world.Service().SendGuildMsg(request, world.Context("O"));
+            await Assert.ThrowsAsync<PostgresException>(() => world.Service().SendGuildMsg(request, world.Context("O")));
 
             Assert.Empty(await b.Delivered());
         }
@@ -1118,7 +1129,7 @@ namespace OWSTests.Database
             /// <summary>GuildService as OWSGuild builds it on Postgres: sessions resolved by the real GetUserSession.</summary>
             public GuildService Service() =>
                 CreateService(Repository, new UsersRepository(Options, NullLogger<UsersRepository>.Instance),
-                    characters: new CharactersRepository(Options));
+                    characters: CharactersRepository());
 
             public Task Send(string sessionCharacter, bool deposit, string itemId, int quantity, string[] claimedMembers = null) =>
                 Service().SendGuildMsg(
@@ -1297,7 +1308,7 @@ namespace OWSTests.Database
                 return new CharacterRestoreRepository(_connectionString, stagingConnectionString);
             }
 
-            public CharactersRepository CharactersRepository() => new CharactersRepository(Options);
+            public CharactersRepository CharactersRepository() => new CharactersRepository(Options, NullLogger<CharactersRepository>.Instance);
 
             /// <summary>A zone server's api/Characters/ClaimCharacter for this character; returns its owner token.</summary>
             public async Task<Guid> Claim(string character)
