@@ -60,12 +60,23 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 	            AND US.UserSessionGUID=@UserSessionGUID
 	            AND " + LiveSessionPredicate;
 
+        // Lets one login per account end earlier sessions at a time, until the transaction ends. It takes no lock when the
+        // session is already gone; EndEarlierSessionsSQL then ends nothing. The prefix keeps the key apart from the other
+        // hashtextextended locks, such as AcquireMapAllocationLock.
+        public static readonly string LockSessionAccountSQL = @"SELECT pg_advisory_xact_lock(hashtextextended(
+	                'end-earlier-sessions:' || US.CustomerGUID::TEXT || ':' || US.UserGUID::TEXT, 0))
+	            FROM UserSessions US
+	            WHERE US.CustomerGUID=@CustomerGUID::UUID
+	            AND US.UserSessionGUID=@UserSessionGUID::UUID";
+
         // Only sessions older than the kept one, ordered by (LoginDate, UserSessionGUID): when two admitted logins
         // overlap, the newer session survives whichever request finishes last.
         // Checking the kept session and ending the earlier ones is one statement, so one transaction: a failure ends
         // nothing, and nothing runs after the commit that could refuse a login whose replacement already happened.
-        // FOR UPDATE makes the check wait for a newer login that is deleting the kept row right now; once that commits,
-        // the row is skipped, Kept is empty, nothing is deleted and the kept session is reported not live.
+        // FOR UPDATE makes the check wait for anything that is deleting the kept row right now, such as a logout; once
+        // that commits, the row is skipped, Kept is empty, nothing is deleted and the kept session is reported not live.
+        // Run it after LockSessionAccountSQL in the same READ COMMITTED transaction. It locks the kept row before the
+        // earlier ones, so without that lock two overlapping logins can each hold a row the other wants and deadlock.
         public static readonly string EndEarlierSessionsSQL = @"WITH Kept AS (
 	                SELECT US.CustomerGUID, US.UserGUID, US.LoginDate, US.UserSessionGUID
 	                FROM UserSessions US

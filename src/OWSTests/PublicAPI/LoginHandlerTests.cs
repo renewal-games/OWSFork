@@ -276,11 +276,14 @@ namespace OWSTests.PublicAPI
                     : _ => Task.FromResult(new PlayerLoginAndCreateSession { Authenticated = true, UserSessionGuid = SessionGUID, ErrorMessage = "" });
                 _users.Handlers["LoginAndCreateSession"] = login;
                 _users.Handlers["SteamLoginAndCreateSession"] = login;
-                _users.Handlers["GetUserSessionORM"] = _ => ended && readsFailAfterEnding
+                Func<object[], object> readSession = _ => ended && readsFailAfterEnding
                     ? Task.FromException<GetUserSession>(new InvalidOperationException("connection reset"))
                     : Task.FromResult(sessionResolves
                         ? new GetUserSession { UserGuid = UserGUID, UserSessionGUID = SessionGUID, Role = "Player" }
                         : null);
+                // The gate reads GetUserSessionORM and the logout handler GetUserSession; both see the same session.
+                _users.Handlers["GetUserSessionORM"] = readSession;
+                _users.Handlers["GetUserSession"] = readSession;
                 _users.Handlers["Logout"] = _ => Task.FromResult(new SuccessAndErrorMessage { Success = true });
                 _users.Handlers["EndEarlierSessions"] = _ =>
                 {

@@ -134,13 +134,58 @@ namespace OWSTests.Database
             // The older login's admission starts now. It must wait for the newer one rather than check a row that is
             // about to go, or it would end the oldest session and be admitted with a dead GUID.
             Task<EarlierSessionsEnded> olderAdmission = env.Users.EndEarlierSessions(env.CustomerGUID, older);
-            await env.UntilALockWaitOrDone(olderAdmission);
+            await env.UntilLockWaits(1, olderAdmission);
             await newerAdmission.CommitAsync();
 
             EarlierSessionsEnded result = await olderAdmission;
             Assert.False(result.KeptSessionLive);
             Assert.Empty(result.Ended);
             Assert.Equal(new[] { oldest, newer }, await env.SessionsOf(userGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task OverlappingLogins_AdmittedWhileTheNewerOneIsEndingAnEarlierSession_DoNotDeadlock(SchemaSource source)
+        {
+            var env = new Env(_databases.ConnectionString(source));
+            Assert.True((await env.Users.RegisterUser(env.CustomerGUID, "player@example.com", "pw", "P", "L")).Success);
+
+            Guid existing = await env.RawLogin("player@example.com");
+            Guid older = await env.RawLogin("player@example.com");
+            Guid newer = await env.RawLogin("player@example.com");
+            Guid userGUID = await env.UserOf(existing);
+
+            // Deleting the existing session waits, with its row locked, until this test lets go of the gate.
+            const long gateKey = 318;
+            await using var gate = await env.OpenConnection();
+            await gate.ExecuteAsync("SELECT pg_advisory_lock(@Key)", new { Key = gateKey });
+            await env.Execute(@"CREATE FUNCTION TestHoldSessionDelete() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_advisory_xact_lock_shared(" + gateKey + @"); RETURN OLD; END $$");
+            await env.Execute(@"CREATE TRIGGER TestHoldSessionDelete BEFORE DELETE ON UserSessions FOR EACH ROW
+                WHEN (OLD.UserSessionGUID = '" + existing.ToString("D") + "'::UUID) EXECUTE FUNCTION TestHoldSessionDelete()");
+            try
+            {
+                // The newer login is ending the existing session and has the older one still to end. The older login has
+                // passed its first read and now also wants to end the existing session. If it holds its own row while it
+                // waits, each login waits for the other and PostgreSQL aborts one of them.
+                Task<(string Result, string Message)> newerAdmission = env.Admit(newer);
+                Assert.True(await env.UntilLockWaits(1, newerAdmission));
+                Task<(string Result, string Message)> olderAdmission = env.Admit(older);
+                Assert.True(await env.UntilLockWaits(2, olderAdmission));
+                await gate.ExecuteAsync("SELECT pg_advisory_unlock(@Key)", new { Key = gateKey });
+
+                Assert.Equal((null, null), await newerAdmission);
+                Assert.Equal(("session_replaced", LoginGate.ReplacedMessage), await olderAdmission);
+            }
+            finally
+            {
+                await gate.ExecuteAsync("SELECT pg_advisory_unlock_all()");
+                await env.Execute("DROP TRIGGER TestHoldSessionDelete ON UserSessions");
+                await env.Execute("DROP FUNCTION TestHoldSessionDelete()");
+            }
+
+            Assert.Equal(new[] { newer }, await env.SessionsOf(userGUID));
         }
 
         [PostgresTheory]
@@ -338,8 +383,10 @@ namespace OWSTests.Database
                 await connection.ExecuteAsync(sql);
             }
 
-            /// <summary>Returns once a backend in this database waits on a lock, or pending finishes, or 10 s pass.</summary>
-            public async Task UntilALockWaitOrDone(Task pending)
+            /// <summary>
+            /// True once this many backends in this database wait on a lock; false if pending finishes first or 10 s pass.
+            /// </summary>
+            public async Task<bool> UntilLockWaits(int count, Task pending)
             {
                 await using var connection = await OpenConnection();
                 DateTime deadline = DateTime.UtcNow.AddSeconds(10);
@@ -347,12 +394,13 @@ namespace OWSTests.Database
                 {
                     int waiting = await connection.ExecuteScalarAsync<int>(
                         "SELECT COUNT(*)::INT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'");
-                    if (waiting > 0)
+                    if (waiting >= count)
                     {
-                        return;
+                        return true;
                     }
                     await Task.Delay(20);
                 }
+                return false;
             }
 
             /// <summary>The account's sessions, oldest first.</summary>
