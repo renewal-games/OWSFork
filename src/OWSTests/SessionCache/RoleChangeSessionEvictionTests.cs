@@ -14,6 +14,7 @@ using OWSData.Repositories.Implementations.ValKey;
 using OWSData.Repositories.Interfaces;
 using OWSShared.Extensions;
 using OWSShared.Options;
+using StackExchange.Redis;
 using Xunit;
 
 namespace OWSTests.SessionCache
@@ -125,11 +126,12 @@ namespace OWSTests.SessionCache
         [ValkeyFact]
         public async Task Valkey_cache_evicts_a_users_sessions_and_blocks_a_straddling_repopulate()
         {
+            string prefix = $"test:{Guid.NewGuid():N}:";
             var cache = new UserSessionRepository(Microsoft.Extensions.Options.Options.Create(new UserSessionCacheOptions
             {
                 Enabled = true,
                 ConnectionString = ValkeyFactAttribute.ConnectionString,
-                KeyPrefix = $"test:{Guid.NewGuid():N}:",
+                KeyPrefix = prefix,
             }));
             Guid demoted = Guid.NewGuid();
             Guid bystander = Guid.NewGuid();
@@ -142,15 +144,27 @@ namespace OWSTests.SessionCache
             await UserSessionInvalidationTests.SetWithCurrentGeneration(cache, Customer, other, Session(bystander, other, UserRoles.Admin), ttl);
             Assert.NotNull(await cache.TryGetUserSession(Customer, first));
 
+            Guid unindexed = Guid.NewGuid();
+            var before = await cache.StartUserSessionGeneration(Customer, unindexed, demoted);
+            Assert.NotNull(before);
             await cache.RemoveUserSessionsForUser(Customer, demoted);
 
             Assert.Null(await cache.TryGetUserSession(Customer, first));
             Assert.Null(await cache.TryGetUserSession(Customer, second));
             Assert.Equal(UserRoles.Admin, (await cache.TryGetUserSession(Customer, other)).Role);
 
-            // A reader that loaded the pre-change row before the eviction must not re-cache it.
+            // The short tombstone blocks even a reader with a fresh generation.
             await UserSessionInvalidationTests.SetWithCurrentGeneration(cache, Customer, first, Session(demoted, first, UserRoles.Admin), ttl);
             Assert.Null(await cache.TryGetUserSession(Customer, first));
+
+            // Once the tombstone expires, the old user generation still cannot fill a session
+            // that wasn't indexed when the role changed. A fresh read can cache the new role.
+            using var connection = await ConnectionMultiplexer.ConnectAsync(ValkeyFactAttribute.ConnectionString);
+            Assert.True(await connection.GetDatabase().KeyDeleteAsync($"{prefix}user:{Customer}:{demoted}:invalidated"));
+            await cache.SetUserSession(Customer, unindexed, Session(demoted, unindexed, UserRoles.Admin), ttl, before);
+            Assert.Null(await cache.TryGetUserSession(Customer, unindexed));
+            await UserSessionInvalidationTests.SetWithCurrentGeneration(cache, Customer, unindexed, Session(demoted, unindexed, UserRoles.Player), ttl);
+            Assert.Equal(UserRoles.Player, (await cache.TryGetUserSession(Customer, unindexed)).Role);
         }
 
         private static GetUserSession Session(Guid user, Guid session, string role) => new GetUserSession
@@ -229,11 +243,11 @@ namespace OWSTests.SessionCache
             public Task<GetUserSession> TryGetUserSession(Guid customerGuid, Guid userSessionGuid)
                 => Task.FromResult(_sessions.TryGetValue((customerGuid, userSessionGuid), out GetUserSession s) ? s : null);
 
-            public Task<string> TryGetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid) => Task.FromResult("current");
+            public Task<UserSessionGeneration> TryGetUserSessionGeneration(Guid customerGuid, Guid userSessionGuid) => Task.FromResult(new UserSessionGeneration("current", "current"));
 
-            public Task<string> StartUserSessionGeneration(Guid customerGuid, Guid userSessionGuid) => Task.FromResult("current");
+            public Task<UserSessionGeneration> StartUserSessionGeneration(Guid customerGuid, Guid userSessionGuid, Guid? userGuid) => Task.FromResult(new UserSessionGeneration("current", "current"));
 
-            public Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive, string generation)
+            public Task SetUserSession(Guid customerGuid, Guid userSessionGuid, GetUserSession userSession, TimeSpan timeToLive, UserSessionGeneration generation)
             {
                 _sessions[(customerGuid, userSessionGuid)] = userSession;
                 return Task.CompletedTask;

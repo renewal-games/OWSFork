@@ -7,6 +7,7 @@ using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Models.Tables;
 using OWSData.Repositories.Interfaces;
+using OWSShared.Grpc;
 using OWSShared.Options;
 using Serilog;
 
@@ -51,7 +52,7 @@ namespace OWSData.Repositories.Implementations
 
             // Taken before the database read: an invalidation that commits after this read ends the
             // generation, so the row read here is not cached however long this request stalls.
-            string generation = await _cache.TryGetUserSessionGeneration(customerGUID, userSessionGUID);
+            UserSessionGeneration generation = await _cache.TryGetUserSessionGeneration(customerGUID, userSessionGUID);
             GetUserSession fromDb = await _inner.GetUserSession(customerGUID, userSessionGUID);
 
             // Only cache valid sessions, so a not-yet-created or just-invalidated session is
@@ -66,7 +67,7 @@ namespace OWSData.Repositories.Implementations
             // without a generation, so it is read again under the new one before it is cached.
             if (generation == null)
             {
-                generation = await _cache.StartUserSessionGeneration(customerGUID, userSessionGUID);
+                generation = await _cache.StartUserSessionGeneration(customerGUID, userSessionGUID, fromDb.UserGuid);
                 if (generation == null)
                 {
                     return fromDb;
@@ -108,7 +109,7 @@ namespace OWSData.Repositories.Implementations
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "user_session_revoke could not read session {UserSessionGuid}", userSessionGuid);
+                Log.Error(ex, "user_session_revoke could not read session {Session}", GrpcSessionAuth.SessionTag(userSessionGuid));
                 return TimeSpan.Zero;
             }
         }
@@ -133,7 +134,7 @@ namespace OWSData.Repositories.Implementations
                 }
                 catch (Exception ex)
                 {
-                    Log.Error(ex, "user_logout could not invalidate cached session {UserSessionGuid}", userSessionGuid);
+                    Log.Error(ex, "user_logout could not invalidate cached session {Session}", GrpcSessionAuth.SessionTag(userSessionGuid));
                     if (result.Success)
                     {
                         return new SuccessAndErrorMessage
@@ -165,7 +166,7 @@ namespace OWSData.Repositories.Implementations
                     {
                         // Keep trying the remaining sessions. A cache outage must not turn
                         // an admitted login into an unavailable response.
-                        Log.Error(ex, "user_login could not invalidate earlier cached session {UserSessionGuid}", session);
+                        Log.Error(ex, "user_login could not invalidate earlier cached session {Session}", GrpcSessionAuth.SessionTag(session));
                     }
                 }
             }
@@ -183,7 +184,7 @@ namespace OWSData.Repositories.Implementations
                 }
                 catch (Exception ex)
                 {
-                    Log.Error(ex, "set_selected_character could not invalidate cached session {UserSessionGuid}", userSessionGUID);
+                    Log.Error(ex, "set_selected_character could not invalidate cached session {Session}", GrpcSessionAuth.SessionTag(userSessionGUID));
                 }
             }
             return result;

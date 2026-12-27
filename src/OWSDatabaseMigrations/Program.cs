@@ -91,16 +91,13 @@ namespace OWSDatabaseMigrations
 
         private static int Upgrade(string connectionString, List<SqlScript> scripts)
         {
-            // A database that predates this runner has the migrations applied but no journal.
-            // Running the manifest against it would re-execute everything, so refuse and ask
-            // for an explicit baseline. A freshly seeded database (base schema only, from
-            // .docker/postgres/setup.sql) must still migrate normally, so the sentinel is a
-            // table created by the newest fork migration, not one from the base schema.
+            // Early manifest scripts drop and recreate Characters. Refuse replay before
+            // DbUp creates a journal on an existing database.
             if (HasExistingSchemaWithoutJournal(connectionString))
             {
                 Console.Error.WriteLine(
                     "This database already has an OWS schema but no schemaversions journal. " +
-                    "Run once with --baseline (or OWS_MIGRATIONS_BASELINE=true) to adopt it, then re-run normally.");
+                    "Verify the schema is up to date before adopting it with --baseline (or OWS_MIGRATIONS_BASELINE=true).");
                 return 1;
             }
 
@@ -216,6 +213,24 @@ namespace OWSDatabaseMigrations
             ["SamsaraUpdates/UniqueCharacterNames_2026-10-30.sql"] =
                 "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'ux_characters_customerguid_lowercharname')",
 
+            // Both owner scripts also alter JoinTickets. If either table is missing, keep the scripts
+            // that add its columns pending so the upgrade restores them after recreating the table.
+            ["SamsaraUpdates/AddCharacterOwnerHandover_2026-10-22.sql"] =
+                "SELECT COUNT(*) = 4 FROM information_schema.columns WHERE table_schema = 'public' AND (" +
+                "    (table_name = 'characterowners' AND column_name IN ('lastconfirmedat', 'previousownertoken', 'previousowneruntil')) " +
+                "    OR (table_name = 'jointickets' AND column_name = 'handoffownertoken'))",
+
+            ["SamsaraUpdates/AddCharacterOwners_2026-10-22.sql"] =
+                "SELECT to_regclass('public.characterowners') IS NOT NULL AND " +
+                "    (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' " +
+                "    AND table_name = 'jointickets' AND column_name IN ('claimedat', 'cancelledat')) = 2",
+
+            ["SamsaraUpdates/AddJoinTickets_2026-10-21.sql"] =
+                "SELECT to_regclass('public.jointickets') IS NOT NULL",
+
+            ["SamsaraUpdates/AddQuestTable_2026-08-02.sql"] =
+                "SELECT to_regclass('public.quest') IS NOT NULL",
+
             // Only the function bodies change. With the older ones, concurrent first Steam logins fail with 23505, and a
             // login refused by LoginGate has already deleted the account's live session.
             ["SamsaraUpdates/LoginLockAndSessionReplace_2026-11-01.sql"] =
@@ -237,12 +252,17 @@ namespace OWSDatabaseMigrations
             using var connection = new NpgsqlConnection(connectionString);
             connection.Open();
 
-            // playershops is created by the newest migration in the manifest; keep this
-            // sentinel current when the manifest grows so the check stays meaningful.
-            using var command = new NpgsqlCommand(
-                "SELECT to_regclass('public.playershops') IS NOT NULL AND to_regclass('public.schemaversions') IS NULL",
-                connection);
-            return (bool)command.ExecuteScalar();
+            if (IsInPlace(connection, "SELECT to_regclass('public.schemaversions') IS NOT NULL"))
+            {
+                return false;
+            }
+
+            // PlayerShops indicates prior migrations. Older databases may have characters
+            // already, while setup.sql creates an empty Characters table. Check for the
+            // table separately so Postgres never tries to resolve a missing relation.
+            return IsInPlace(connection, "SELECT to_regclass('public.playershops') IS NOT NULL")
+                || (IsInPlace(connection, "SELECT to_regclass('public.characters') IS NOT NULL")
+                    && IsInPlace(connection, "SELECT EXISTS (SELECT 1 FROM public.characters)"));
         }
 
         private static string GetArg(string[] args, string name)

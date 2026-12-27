@@ -107,19 +107,6 @@ namespace OWSCharacterPersistence.Controllers
             }
 
             var response = new ZoneSyncResponse();
-            foreach (ZoneCommand command in await _zoneOps.TakePendingCommands(_customerGuid.CustomerGUID, request.ZoneInstanceId))
-            {
-                response.Commands.Add(new ZoneSyncCommand
-                {
-                    CommandId = command.CommandID,
-                    Attempt = command.DeliveryAttempt,
-                    Command = command.Command,
-                    CharacterName = command.CharacterName ?? "",
-                    CreatedBy = command.CreatedBy,
-                    Args = ParseArgs(command.Args)
-                });
-            }
-
             IReadOnlyDictionary<string, string> settings = await _settings.GetAll();
             response.Motd = settings.TryGetValue(ConsoleSettingKeys.Motd, out string motd) ? motd : "";
 
@@ -143,6 +130,20 @@ namespace OWSCharacterPersistence.Controllers
                     StartsInSeconds = (int)Math.Floor((maintenance.StartsAt - now).TotalSeconds),
                     Message = maintenance.PlayerMessage()
                 };
+            }
+
+            // Last, because taking marks them delivered and a gift is never taken twice: a failure after this loses it.
+            foreach (ZoneCommand command in await _zoneOps.TakePendingCommands(_customerGuid.CustomerGUID, request.ZoneInstanceId))
+            {
+                response.Commands.Add(new ZoneSyncCommand
+                {
+                    CommandId = command.CommandID,
+                    Attempt = command.DeliveryAttempt,
+                    Command = command.Command,
+                    CharacterName = command.CharacterName ?? "",
+                    CreatedBy = command.CreatedBy,
+                    Args = ParseArgs(command.Args)
+                });
             }
 
             if (response.Commands.Count > 0)

@@ -95,25 +95,8 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             int charInventoryID = charInventoryIDs[0];
 
-            await conn.ExecuteAsync(PlayerShopQueries.DeleteInventoryItemsByInventoryID,
-                new { CustomerGUID = customerGUID, CharInventoryID = charInventoryID },
-                transaction: tx, commandType: CommandType.Text);
-
-            foreach (UpdateCharacterInventory item in inventory ?? Enumerable.Empty<UpdateCharacterInventory>())
-            {
-                await conn.ExecuteAsync(PlayerShopQueries.InsertInventoryItem,
-                    new
-                    {
-                        CustomerGUID = customerGUID,
-                        CharInventoryID = charInventoryID,
-                        item.ItemIDTag,
-                        item.Quantity,
-                        item.InSlotNumber,
-                        item.CustomData,
-                        InstanceId = item.ParsedInstanceId
-                    },
-                    transaction: tx, commandType: CommandType.Text);
-            }
+            await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID,
+                inventory ?? Enumerable.Empty<UpdateCharacterInventory>());
         }
 
         private static async Task RecordOperation(DbConnection conn, DbTransaction tx, Guid customerGUID,
@@ -130,13 +113,18 @@ namespace OWSData.Repositories.Implementations.Postgres
                 transaction: tx, commandType: CommandType.Text);
         }
 
-        private async Task<T> ReplayOperation<T>(DbConnection conn, Guid customerGUID, Guid operationId) where T : class
+        // The recorded result of an earlier attempt at this operation, or null when there is none. An OperationId that
+        // another kind of operation already used gets otherOperation (a refusal) instead: that result read as a T can
+        // say Success with nothing done. An AbandonOperation tombstone fits every type and says "abandoned".
+        private async Task<T> ReplayOperation<T>(DbConnection conn, Guid customerGUID, Guid operationId,
+            string opType, T otherOperation) where T : class
         {
             OperationResultView existing = await conn.QuerySingleOrDefaultAsync<OperationResultView>(
                 PlayerShopQueries.GetOperation,
                 new { OperationId = operationId, CustomerGUID = customerGUID },
                 commandType: CommandType.Text);
             if (existing == null) return null;
+            if (existing.OpType != opType && existing.OpType != "Abandoned") return otherOperation;
             existing.Found = true;
             return string.IsNullOrEmpty(existing.ResultJson) ? null : JsonSerializer.Deserialize<T>(existing.ResultJson);
         }
@@ -144,12 +132,16 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // CreateShop
         // ------------------------------------------------------------------
-        public async Task<PlayerShopResult> CreateShop(Guid customerGUID, CreateShopInput input)
+        public async Task<PlayerShopResult> CreateShop(Guid customerGUID, CreateShopInput input, Guid? ownerToken = null)
         {
+            // Before the replay probe: every caller that omits its OperationId shares the empty key (see VendorTrade).
+            if (input == null || input.OperationId == Guid.Empty)
+                return FailResult("bad_request");
+
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
 
-            PlayerShopResult replay = await ReplayOperation<PlayerShopResult>(conn, customerGUID, input.OperationId);
+            PlayerShopResult replay = await ReplayOperation(conn, customerGUID, input.OperationId, "CreateShop", FailResult("bad_request"));
             if (replay != null) return replay;
 
             using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -162,6 +154,10 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 if (character == null || character.UserGUID == null)
                     { await tx.RollbackAsync(); return FailResult("bad_request"); }
+                // A claim does not bump EconomyRevision, so the revision check below cannot see a replaced owner. The
+                // shop would outlive the new owner's next save, which writes back the bag and gold from before it.
+                if (await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, input.OwnerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return FailResult("stale_owner"); }
                 if (character.EconomyRevision != input.ExpectedRevision)
                     { await tx.RollbackAsync(); return FailResult("stale_revision"); }
 
@@ -257,7 +253,8 @@ namespace OWSData.Repositories.Implementations.Postgres
             catch (PostgresException pg) when (pg.SqlState == "23505" && IsOperationIdTaken(pg))
             {
                 await SafeRollback(tx);
-                return await ReplayOperation<PlayerShopResult>(conn, customerGUID, input.OperationId) ?? FailResult("abandoned");
+                return await ReplayOperation(conn, customerGUID, input.OperationId, "CreateShop", FailResult("bad_request"))
+                    ?? FailResult("abandoned");
             }
             catch (PostgresException pg) when (pg.SqlState == "23505")
             {
@@ -344,8 +341,13 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // Purchase
         // ------------------------------------------------------------------
-        public async Task<PurchaseResult> Purchase(Guid customerGUID, PurchaseInput input)
+        public async Task<PurchaseResult> Purchase(Guid customerGUID, PurchaseInput input, Guid? ownerToken = null)
         {
+            // A negative Quantity passes TryDecrementStock: it would raise the stock and pay the buyer out of the
+            // shop's pending proceeds.
+            if (input == null || input.OperationId == Guid.Empty || input.Quantity <= 0)
+                return PurchaseFail("bad_request");
+
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
 
@@ -392,6 +394,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = input.BuyerCharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (buyer == null) { await tx.RollbackAsync(); return PurchaseFail("bad_request"); }
+                // See CreateShop. The rollback also puts back the stock taken above.
+                if (await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, input.BuyerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return PurchaseFail("stale_owner"); }
                 if (buyer.EconomyRevision != input.BuyerExpectedRevision) { await tx.RollbackAsync(); return PurchaseFail("stale_revision", buyer.EconomyRevision, buyer.Gold); }
                 if (buyer.Gold < totalWithTax) { await tx.RollbackAsync(); return PurchaseFail("insufficient_funds", buyer.EconomyRevision, buyer.Gold); }
 
@@ -504,7 +509,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // ConfirmDelivery
         // ------------------------------------------------------------------
-        public async Task<SuccessAndErrorMessage> ConfirmDelivery(Guid customerGUID, ConfirmDeliveryInput input)
+        public async Task<SuccessAndErrorMessage> ConfirmDelivery(Guid customerGUID, ConfirmDeliveryInput input, Guid? ownerToken = null)
         {
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
@@ -519,6 +524,8 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { OperationId = input.OperationId, CustomerGUID = customerGUID },
                     transaction: tx, commandType: CommandType.Text);
                 if (purchase == null) { await tx.RollbackAsync(); return Err("bad_request"); }
+                // Only the buyer's own bag may settle the purchase; the bag below replaces the stored one.
+                if ((int)purchase.buyercharacterid != input.BuyerCharacterID) { await tx.RollbackAsync(); return Err("bad_request"); }
                 string state = (string)purchase.state;
                 if (state == "delivered") { await tx.CommitAsync(); return Ok(); } // idempotent
                 if (state != "paid") { await tx.RollbackAsync(); return Err("already_resolved"); }
@@ -528,6 +535,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = input.BuyerCharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (buyer == null) { await tx.RollbackAsync(); return Err("bad_request"); }
+                // See CreateShop. Refused, the purchase stays 'paid' and the new owner can still take the delivery.
+                if (await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, input.BuyerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return Err("stale_owner"); }
                 if (buyer.EconomyRevision != input.ExpectedRevision) { await tx.RollbackAsync(); return Err("stale_revision"); }
 
                 await ReplaceInventory(conn, tx, customerGUID, input.BuyerCharacterID, input.PostDeliveryInventory);
@@ -622,16 +632,28 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = buyerCharacterID, Gold = (int)Math.Min((long)buyer.Gold + refund, int.MaxValue) },
                     transaction: tx, commandType: CommandType.Text);
 
-                await conn.ExecuteAsync(PlayerShopQueries.RestockItem,
+                // The item goes back on sale only if the shop is open once this commits: open now, or sold
+                // out and reopened here. Otherwise nothing would move it out of the for-sale stock again,
+                // so it goes straight to the owner's pending return.
+                // Reopening can wait for a CreateShop on the owner's account, which holds its character's row.
+                // That character can be this buyer, so the reopen comes after the buyer lock, never before it.
+                bool backOnSale = shop.SaleStatus == "open"
+                    || await TryReopenSoldOutShop(conn, tx, customerGUID, playerShopID);
+                await conn.ExecuteAsync(
+                    backOnSale ? PlayerShopQueries.RestockItem : PlayerShopQueries.RestockItemToPendingReturn,
                     new { PlayerShopItemID = playerShopItemID, Quantity = quantity },
                     transaction: tx, commandType: CommandType.Text);
+                if (!backOnSale && shop.SettlementStatus == "claimed")
+                {
+                    // GetPendingClaims skips claimed shops, and this one owes the owner an item again.
+                    await conn.ExecuteAsync(PlayerShopQueries.SetSettlementStatus,
+                        new { PlayerShopID = playerShopID, CustomerGUID = customerGUID, SettlementStatus = "partially_claimed" },
+                        transaction: tx, commandType: CommandType.Text);
+                }
                 int decredited = await conn.ExecuteAsync(PlayerShopQueries.DecreditProceedsAndXp,
                     new { CustomerGUID = customerGUID, PlayerShopID = playerShopID, Proceeds = proceeds, Xp = xp },
                     transaction: tx, commandType: CommandType.Text);
                 if (decredited != 1) { await tx.RollbackAsync(); return new ResolveUndeliveredResult { Success = false, ReasonCode = "proceeds_claimed" }; }
-                await conn.ExecuteAsync(PlayerShopQueries.RevertSoldOutToOpen,
-                    new { CustomerGUID = customerGUID, PlayerShopID = playerShopID },
-                    transaction: tx, commandType: CommandType.Text);
                 // Same assertion as ConfirmDelivery: 0 rows means the purchase was resolved
                 // concurrently and this refund + restock must not stand.
                 int restocked = await conn.ExecuteAsync(PlayerShopQueries.MarkPurchaseRestocked,
@@ -646,6 +668,30 @@ namespace OWSData.Repositories.Implementations.Postgres
             {
                 await SafeRollback(tx);
                 throw;
+            }
+        }
+
+        // One open shop per account (AddPlayerShops_2026-07-12.sql).
+        private const string OpenShopPerAccountIndex = "ux_playershops_open_per_account";
+
+        // Puts a sold-out, unclaimed shop back on sale. False when the shop is not in that state, or when the owner's
+        // account has opened another shop since: this one then stays sold_out. The index decides rather than a check
+        // beforehand, because a CreateShop can commit between the two. The savepoint keeps the caller's transaction usable.
+        private static async Task<bool> TryReopenSoldOutShop(DbConnection conn, DbTransaction tx, Guid customerGUID, long playerShopID)
+        {
+            const string savepoint = "reopen_sold_out_shop";
+            await tx.SaveAsync(savepoint);
+            try
+            {
+                return await conn.ExecuteAsync(PlayerShopQueries.RevertSoldOutToOpen,
+                    new { CustomerGUID = customerGUID, PlayerShopID = playerShopID },
+                    transaction: tx, commandType: CommandType.Text) == 1;
+            }
+            catch (PostgresException pg) when (pg.SqlState == PostgresErrorCodes.UniqueViolation
+                && pg.ConstraintName == OpenShopPerAccountIndex)
+            {
+                await tx.RollbackAsync(savepoint);
+                return false;
             }
         }
 
@@ -664,10 +710,13 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         public async Task<PlayerShopResult> CloseShop(Guid customerGUID, Guid operationId, long playerShopID, int ownerCharacterID)
         {
+            if (operationId == Guid.Empty)
+                return FailResult("bad_request");
+
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
 
-            PlayerShopResult replay = await ReplayOperation<PlayerShopResult>(conn, customerGUID, operationId);
+            PlayerShopResult replay = await ReplayOperation(conn, customerGUID, operationId, "CloseShop", FailResult("bad_request"));
             if (replay != null) return replay;
 
             using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -682,6 +731,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                 await conn.ExecuteAsync(PlayerShopQueries.MoveRemainingToPendingReturn,
                     new { PlayerShopID = playerShopID },
                     transaction: tx, commandType: CommandType.Text);
+                await conn.ExecuteAsync(PlayerShopQueries.UnsettleShopStillOwing,
+                    new { PlayerShopID = playerShopID, CustomerGUID = customerGUID },
+                    transaction: tx, commandType: CommandType.Text);
 
                 PlayerShopResult result = new PlayerShopResult { Success = true, PlayerShopID = playerShopID };
                 await RecordOperation(conn, tx, customerGUID, operationId, "CloseShop", result);
@@ -691,7 +743,8 @@ namespace OWSData.Repositories.Implementations.Postgres
             catch (PostgresException pg) when (pg.SqlState == "23505" && IsOperationIdTaken(pg))
             {
                 await SafeRollback(tx);
-                return await ReplayOperation<PlayerShopResult>(conn, customerGUID, operationId) ?? FailResult("abandoned");
+                return await ReplayOperation(conn, customerGUID, operationId, "CloseShop", FailResult("bad_request"))
+                    ?? FailResult("abandoned");
             }
             catch
             {
@@ -723,12 +776,15 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // ClaimEscrow
         // ------------------------------------------------------------------
-        public async Task<ClaimEscrowResult> ClaimEscrow(Guid customerGUID, ClaimEscrowInput input)
+        public async Task<ClaimEscrowResult> ClaimEscrow(Guid customerGUID, ClaimEscrowInput input, Guid? ownerToken = null)
         {
+            if (input == null || input.OperationId == Guid.Empty)
+                return ClaimEscrowFail("bad_request");
+
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
 
-            ClaimEscrowResult replay = await ReplayOperation<ClaimEscrowResult>(conn, customerGUID, input.OperationId);
+            ClaimEscrowResult replay = await ReplayOperation(conn, customerGUID, input.OperationId, "ClaimEscrow", ClaimEscrowFail("bad_request"));
             if (replay != null) return replay;
 
             using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -740,12 +796,20 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
                 if (shop == null || shop.OwnerCharacterID != input.OwnerCharacterID)
                 { await tx.RollbackAsync(); return new ClaimEscrowResult { Success = false, ReasonCode = "bad_request" }; }
+                // GetPendingClaims never lists an open shop, so this claim comes from a list read before a refund
+                // put the shop back on sale. The settlement below does not count for-sale stock: it would mark the
+                // shop 'claimed' and hide everything it owes the owner later. Not 'stale_revision': the owner's
+                // revision is current, and that code makes the zone resync it.
+                if (shop.SaleStatus == "open") { await tx.RollbackAsync(); return ClaimEscrowFail("stale"); }
 
                 CharLockRow owner = await conn.QuerySingleOrDefaultAsync<CharLockRow>(
                     PlayerShopQueries.LockCharacterForUpdate,
                     new { CustomerGUID = customerGUID, CharacterID = input.OwnerCharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (owner == null) { await tx.RollbackAsync(); return new ClaimEscrowResult { Success = false, ReasonCode = "bad_request" }; }
+                // See CreateShop. Refused, the items and gold stay claimable by the new owner.
+                if (await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, input.OwnerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return ClaimEscrowFail("stale_owner"); }
                 if (owner.EconomyRevision != input.ExpectedRevision) { await tx.RollbackAsync(); return new ClaimEscrowResult { Success = false, ReasonCode = "stale_revision" }; }
 
                 // Move claimed item quantities pending->returned. Backend validates each against the row.
@@ -821,8 +885,8 @@ namespace OWSData.Repositories.Implementations.Postgres
             catch (PostgresException pg) when (pg.SqlState == "23505" && IsOperationIdTaken(pg))
             {
                 await SafeRollback(tx);
-                return await ReplayOperation<ClaimEscrowResult>(conn, customerGUID, input.OperationId)
-                    ?? new ClaimEscrowResult { Success = false, ReasonCode = "abandoned" };
+                return await ReplayOperation(conn, customerGUID, input.OperationId, "ClaimEscrow", ClaimEscrowFail("bad_request"))
+                    ?? ClaimEscrowFail("abandoned");
             }
             catch
             {
@@ -831,10 +895,13 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
+        private static ClaimEscrowResult ClaimEscrowFail(string reason) =>
+            new ClaimEscrowResult { Success = false, ReasonCode = reason };
+
         // ------------------------------------------------------------------
         // VendorTrade — NPC vendor sell+buy, committed together or not at all.
         // ------------------------------------------------------------------
-        public async Task<VendorTradeResult> VendorTrade(Guid customerGUID, VendorTradeInput input)
+        public async Task<VendorTradeResult> VendorTrade(Guid customerGUID, VendorTradeInput input, Guid? ownerToken)
         {
             // Validate before the replay probe, not after. OperationId is the idempotency key: a
             // caller that omits it sends Guid.Empty, the first such trade records its result under
@@ -849,7 +916,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
 
-            VendorTradeResult replay = await ReplayOperation<VendorTradeResult>(conn, customerGUID, input.OperationId);
+            VendorTradeResult replay = await ReplayOperation(conn, customerGUID, input.OperationId, "VendorTrade", VendorTradeFail("bad_request"));
             if (replay != null) return replay;
 
             using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -860,6 +927,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = input.CharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (character == null) { await tx.RollbackAsync(); return VendorTradeFail("bad_request"); }
+                // A claim can replace the owner without changing EconomyRevision while we wait for the lock.
+                if (await conn.ExecuteScalarAsync<bool>(CharacterOwnersRepository.StaleByIdSql, new
+                    {
+                        CustomerGUID = customerGUID,
+                        CharacterID = input.CharacterID,
+                        OwnerToken = ownerToken,
+                        AllowPrevious = true
+                    }, transaction: tx, commandType: CommandType.Text))
+                    { await tx.RollbackAsync(); return VendorTradeFail("stale_owner"); }
                 if (character.EconomyRevision != input.ExpectedRevision)
                     { await tx.RollbackAsync(); return VendorTradeFail("stale"); }
 
@@ -900,7 +976,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             {
                 // Two concurrent retries of the same OperationId: the loser replays the winner's row.
                 await SafeRollback(tx);
-                VendorTradeResult committed = await ReplayOperation<VendorTradeResult>(conn, customerGUID, input.OperationId);
+                VendorTradeResult committed = await ReplayOperation(conn, customerGUID, input.OperationId, "VendorTrade", VendorTradeFail("bad_request"));
                 return committed ?? VendorTradeFail("bad_request");
             }
             catch
@@ -929,7 +1005,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
 
-            PlayerTradeResult replay = await ReplayOperation<PlayerTradeResult>(conn, customerGUID, input.OperationId);
+            PlayerTradeResult replay = await ReplayOperation(conn, customerGUID, input.OperationId, "PlayerTrade", PlayerTradeFail("bad_request"));
             if (replay != null) return replay;
 
             using DbTransaction tx = await conn.BeginTransactionAsync();
@@ -1000,7 +1076,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             catch (PostgresException pg) when (pg.SqlState == "23505" && IsOperationIdTaken(pg))
             {
                 await SafeRollback(tx);
-                PlayerTradeResult committed = await ReplayOperation<PlayerTradeResult>(conn, customerGUID, input.OperationId);
+                PlayerTradeResult committed = await ReplayOperation(conn, customerGUID, input.OperationId, "PlayerTrade", PlayerTradeFail("bad_request"));
                 return committed ?? PlayerTradeFail("abandoned");
             }
             catch

@@ -26,6 +26,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                 ORDER BY CreateDate DESC, AuditLogID DESC
                 LIMIT @Limit";
 
+        // The public API's actors are players: an email for a password login, else a persona, first or character name.
+        private const string PublicApiSource = "publicapi";
+
         private readonly IOptions<StorageOptions> _storageOptions;
 
         public AuditRepository(IOptions<StorageOptions> storageOptions)
@@ -56,7 +59,20 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "audit_write_failed {AuditAction} {AuditActor} {AuditTarget}", action, actor, target);
+                if (source == PublicApiSource)
+                {
+                    // An error from the server carries the failed command, and the exception details in our logs include its
+                    // parameters, so the actor would still be there.
+                    if (ex is NpgsqlException databaseError)
+                    {
+                        databaseError.BatchCommand = null;
+                    }
+
+                    Log.Error(ex, "audit_write_failed {AuditSource} {AuditAction} {AuditTarget}", source, action, target);
+                    return;
+                }
+
+                Log.Error(ex, "audit_write_failed {AuditSource} {AuditAction} {AuditActor} {AuditTarget}", source, action, actor, target);
             }
         }
 

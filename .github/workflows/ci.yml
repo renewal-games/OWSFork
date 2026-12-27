@@ -35,7 +35,7 @@ jobs:
     # Throwaway server for the database tests in OWSTests/Database. Same major version as .docker/postgres.
     services:
       postgres:
-        image: postgres:14
+        image: postgres:17
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -51,6 +51,27 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+
+    - name: Check game and test database versions
+      run: |
+        docker exec "${{ job.services.postgres.id }}" postgres -V | grep -E 'PostgreSQL\) 17\.'
+        docker build -t ows-postgres-check .docker/postgres
+        docker run --rm --entrypoint sh ows-postgres-check -ec '
+          postgres -V | grep -E "PostgreSQL\) 17\."
+          grep -E "^3\.24\." /etc/alpine-release
+          test "$PGDATA" = /var/lib/postgresql/data
+        '
+
+    - name: Check local Compose service key forwarding
+      env:
+        OWS_SAMSARA_SERVICE_KEY: test
+        APPDATA: /tmp
+      run: |
+        for platform in windows linux osx; do
+          docker compose -f docker-compose.yml -f "docker-compose.override.$platform.yml" config --format json |
+            jq -e '.services | .owscharacterpersistence.environment.OWS_SAMSARA_SERVICE_KEY == env.OWS_SAMSARA_SERVICE_KEY
+              and .owsglobaldata.environment.OWS_SAMSARA_SERVICE_KEY == env.OWS_SAMSARA_SERVICE_KEY'
+        done
 
     - name: Setup .NET
       uses: actions/setup-dotnet@v6
@@ -72,6 +93,34 @@ jobs:
 
     - name: Test
       run: dotnet test OWS.sln --configuration Release --no-build --verbosity normal
+
+  # The Vue app of the admin console. The .NET build doesn't touch it, and CI doesn't build the admin image.
+  admin-console-frontend:
+    name: Admin console frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ./src/OWSManagement/wwwroot
+
+    steps:
+    - uses: actions/checkout@v7
+
+    # Same major version as the build-node stage in src/OWSManagement/Dockerfile.
+    - name: Setup Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 26
+        cache: npm
+        cache-dependency-path: src/OWSManagement/wwwroot/package-lock.json
+
+    # Fails when package.json and package-lock.json disagree.
+    - name: Install
+      run: npm ci
+
+    # Type check (vue-tsc), then the production bundle (vite).
+    - name: Build
+      run: npm run build
 
   vulnerable-packages:
     name: Vulnerable packages

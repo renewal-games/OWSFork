@@ -17,6 +17,7 @@ using OWSData.Repositories.Interfaces;
 using OWSData.SQL;
 using OWSData.Models.Tables;
 using OWSShared;
+using OWSShared.Grpc;
 using OWSShared.Options;
 
 namespace OWSData.Repositories.Implementations.Postgres
@@ -27,6 +28,9 @@ namespace OWSData.Repositories.Implementations.Postgres
         // Returned instead of ex.Message so Npgsql/Postgres error text (table, column and type names) never reaches clients.
         public const string CreateCharacterFailedMessage = "Character creation failed. Please try again.";
         public const string RemoveCharacterFailedMessage = "Character removal failed. Please try again.";
+        public const string LogoutFailedMessage = "Logout failed. Please try again.";
+        public const string SetSelectedCharacterFailedMessage = "Character selection failed. Please try again.";
+        public const string SetPreferredServerRegionFailedMessage = "Server region selection failed. Please try again.";
 
         private readonly IOptions<StorageOptions> _storageOptions;
         private readonly ILogger<UsersRepository> _logger;
@@ -343,8 +347,6 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<PlayerLoginAndCreateSession> LoginAndCreateSession(Guid customerGUID, string email, string password, bool dontCheckPassword = false)
         {
-            PlayerLoginAndCreateSession outputObject;
-
             using (Connection)
             {
                 var p = new DynamicParameters();
@@ -353,12 +355,19 @@ namespace OWSData.Repositories.Implementations.Postgres
                 p.Add("@Password", password);
                 p.Add("@DontCheckPassword", dontCheckPassword);
 
-                outputObject = await Connection.QuerySingleOrDefaultAsync<PlayerLoginAndCreateSession>($"select * from PlayerLoginAndCreateSession(@CustomerGUID,@Email,@Password,@DontCheckPassword)",
-                    p,
-                    commandType: CommandType.Text);
+                try
+                {
+                    return await Connection.QuerySingleOrDefaultAsync<PlayerLoginAndCreateSession>($"select * from PlayerLoginAndCreateSession(@CustomerGUID,@Email,@Password,@DontCheckPassword)",
+                        p,
+                        commandType: CommandType.Text);
+                }
+                catch (NpgsqlException ex)
+                {
+                    // WithExceptionDetails would log the failed command's plaintext password and email.
+                    ex.BatchCommand = null;
+                    throw;
+                }
             }
-
-            return outputObject;
         }
 
         public async Task<PlayerLoginAndCreateSession> SteamLoginAndCreateSession(Guid customerGUID, string steamId, string personaName)
@@ -410,8 +419,10 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
+                // The session GUID is a bearer credential, so log only its tag.
+                _logger.LogError(ex, "Logout failed for customer {CustomerGUID} session {Session}", customerGuid, GrpcSessionAuth.SessionTag(userSessionGuid));
                 outputObject.Success = false;
-                outputObject.ErrorMessage = ex.Message;
+                outputObject.ErrorMessage = LogoutFailedMessage;
 
                 return outputObject;
             }
@@ -443,8 +454,10 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
+                // The session GUID is a bearer credential, so log only its tag.
+                _logger.LogError(ex, "UserSessionSetSelectedCharacter failed for customer {CustomerGUID} session {Session}", customerGUID, GrpcSessionAuth.SessionTag(userSessionGUID));
                 outputObject.Success = false;
-                outputObject.ErrorMessage = ex.Message;
+                outputObject.ErrorMessage = SetSelectedCharacterFailedMessage;
 
                 return outputObject;
             }
@@ -498,14 +511,19 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         public async Task<GetUserSession> GetUserFromEmail(Guid customerGUID, string email)
         {
-            GetUserSession outputObject;
-
             using (Connection)
             {
-                outputObject = await Connection.QueryFirstOrDefaultAsync<GetUserSession>(PostgresQueries.GetUserFromEmailSQL, new { @CustomerGUID = customerGUID, @Email = email });
+                try
+                {
+                    return await Connection.QueryFirstOrDefaultAsync<GetUserSession>(PostgresQueries.GetUserFromEmailSQL, new { @CustomerGUID = customerGUID, @Email = email });
+                }
+                catch (NpgsqlException ex)
+                {
+                    // Registration can pass this exception to the framework logger with the email attached.
+                    ex.BatchCommand = null;
+                    throw;
+                }
             }
-
-            return outputObject;
         }
 
         public async Task<SuccessAndErrorMessage> RemoveCharacter(Guid customerGUID, Guid userSessionGUID, string characterName)
@@ -718,9 +736,17 @@ namespace OWSData.Repositories.Implementations.Postgres
                     p.Add("@LastName", lastName);
                     p.Add("@Email", email);
 
-                    await Connection.ExecuteAsync(GenericQueries.UpdateUser,
+                    int rowsAffected = await Connection.ExecuteAsync(GenericQueries.UpdateUser,
                         p,
                         commandType: CommandType.Text);
+
+                    if (rowsAffected < 1)
+                    {
+                        outputObject.Success = false;
+                        outputObject.ErrorMessage = "User not found.";
+
+                        return outputObject;
+                    }
                 }
 
                 outputObject.Success = true;
@@ -772,8 +798,9 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             catch (Exception ex)
             {
+                _logger.LogError(ex, "SetPreferredServerRegion failed for customer {CustomerGUID}", customerGuid);
                 outputObject.Success = false;
-                outputObject.ErrorMessage = ex.Message;
+                outputObject.ErrorMessage = SetPreferredServerRegionFailedMessage;
 
                 return outputObject;
             }

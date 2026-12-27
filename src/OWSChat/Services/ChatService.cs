@@ -10,6 +10,7 @@ using Grpc.Core;
 using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
+using OWSShared;
 using OWSShared.Grpc;
 
 namespace OWSChat.Service
@@ -423,7 +424,7 @@ namespace OWSChat.Service
                 SenderName = sender.Name,
                 SenderUserGUID = sender.UserGuid,
                 TargetName = messageType == ChatType.MessageTypeWhisper ? recipientName : null,
-                Message = text.Length > 2000 ? text.Substring(0, 2000) : text,
+                Message = TextTruncation.Truncate(text, 2000),
                 Dropped = dropped
             });
         }

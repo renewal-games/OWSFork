@@ -49,6 +49,7 @@ namespace OWSPublicAPI.Requests.Users
         public string InitialPersistentData { get; set; }
 
         private const string NewCharacterFieldName = "bIsNewCharacter";
+        private const int MaxInitialPersistentDataLength = 16384;
 
         private CreateCharacter Output;
         private Guid CustomerGUID;
@@ -92,6 +93,15 @@ namespace OWSPublicAPI.Requests.Users
                 createCharacterErrorMessage.Success = false;
                 createCharacterErrorMessage.ErrorMessage = "InitialPersistentData is required.";
                 return new OkObjectResult(createCharacterErrorMessage);
+            }
+
+            if (InitialPersistentData.Length > MaxInitialPersistentDataLength)
+            {
+                return new OkObjectResult(new CreateCharacter
+                {
+                    Success = false,
+                    ErrorMessage = $"InitialPersistentData must be at most {MaxInitialPersistentDataLength} characters."
+                });
             }
 
             // The zone server keeps only the creation-screen fields of a new character's data, so the client must not be

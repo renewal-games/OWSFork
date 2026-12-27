@@ -47,7 +47,10 @@ builder.Services.AddSimpleInjector(container, options =>
 {
     options.AddAspNetCore()
            .AddControllerActivation();
+    // Registers the one singleton ChatService enqueues to.
+    options.AddHostedService<ChatLogWriter>();
 });
+builder.Services.Configure<HostOptions>(ChatLogWriter.ConfigureShutdown);
 
 container.Register<ChatService>();
 container.Register<IHeaderCustomerGUID, HeaderCustomerGUID>(Lifestyle.Scoped);
@@ -59,7 +62,6 @@ else
 container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Transient);
 container.Register<IChatMembershipRepository, OWSData.Repositories.Implementations.Postgres.ChatMembershipRepository>(Lifestyle.Transient);
 container.Register<IChatLogRepository, OWSData.Repositories.Implementations.Postgres.ChatLogRepository>(Lifestyle.Singleton);
-container.Register<ChatLogWriter>(Lifestyle.Singleton);
 
 builder.WebHost.ConfigureKestrel(options =>
 {

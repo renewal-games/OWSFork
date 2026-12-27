@@ -659,9 +659,38 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
                 WHERE CII.CharInventoryID = CI.CharInventoryID
                 AND CII.CUstomerGUID = @CustomerGUID";
 
-        public static readonly string InsertCharacterInventoryItem = @"INSERT INTO CharInventoryItems
-                (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
-                VALUES (@CustomerGUID, @CharInventoryID, @ItemIDTag, @Quantity, @InSlotNumber, @CustomData, @InstanceId)";
+        // Makes one inventory's items equal to the given arrays (one element per item) and writes only the slots that
+        // differ: an unchanged bag writes no row. Run it with the Characters row locked, as every bag write does.
+        // A slot given twice must fail as a unique violation on CharInventoryItems: CreateShop and VendorTrade catch
+        // that one. So the insert is a plain one, not ON CONFLICT (which raises 21000, or nothing when both copies equal
+        // the stored row), and Copies sends every copy of such a slot to it whatever is stored there.
+        // The three writes see the rows as they were before the statement and never touch the same slot.
+        public static readonly string ReplaceInventoryItems = @"WITH Incoming AS (
+                    SELECT I.InSlotNumber, I.ItemIDTag, I.Quantity, I.CustomData, I.InstanceId,
+                        COUNT(*) OVER (PARTITION BY I.InSlotNumber) AS Copies
+                    FROM unnest(@InSlotNumbers::int[], @ItemIDTags::text[], @Quantities::int[], @CustomDatas::text[], @InstanceIds::uuid[])
+                        AS I(InSlotNumber, ItemIDTag, Quantity, CustomData, InstanceId)
+                ), Removed AS (
+                    DELETE FROM CharInventoryItems CII
+                    WHERE CII.CustomerGUID = @CustomerGUID AND CII.CharInventoryID = @CharInventoryID
+                        AND NOT EXISTS (SELECT 1 FROM Incoming I WHERE I.InSlotNumber = CII.InSlotNumber)
+                ), Changed AS (
+                    UPDATE CharInventoryItems CII
+                    SET ItemIDTag = I.ItemIDTag, Quantity = I.Quantity, CustomData = I.CustomData, InstanceId = I.InstanceId
+                    FROM Incoming I
+                    WHERE CII.CustomerGUID = @CustomerGUID AND CII.CharInventoryID = @CharInventoryID
+                        AND CII.InSlotNumber = I.InSlotNumber AND I.Copies = 1
+                        AND (CII.ItemIDTag, CII.Quantity, CII.CustomData, CII.InstanceId)
+                            IS DISTINCT FROM (I.ItemIDTag, I.Quantity, I.CustomData, I.InstanceId)
+                )
+                INSERT INTO CharInventoryItems
+                    (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
+                SELECT @CustomerGUID, @CharInventoryID, I.ItemIDTag, I.Quantity, I.InSlotNumber, I.CustomData, I.InstanceId
+                FROM Incoming I
+                WHERE I.Copies > 1
+                    OR NOT EXISTS (SELECT 1 FROM CharInventoryItems CII
+                        WHERE CII.CustomerGUID = @CustomerGUID AND CII.CharInventoryID = @CharInventoryID
+                            AND CII.InSlotNumber = I.InSlotNumber)";
 
         // Save order: the bag's (Characters.InventorySaveSeq and InventorySaveSeqOwner, AddInventorySaveSeq_2026-11-14.sql)
         // and that of UpdateCharacterData's quests and stats (ProgressSaveSeq and ProgressSaveSeqOwner,

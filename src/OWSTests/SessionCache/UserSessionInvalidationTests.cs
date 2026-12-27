@@ -25,6 +25,58 @@ namespace OWSTests.SessionCache
         private static readonly TimeSpan ShortTombstone = TimeSpan.FromSeconds(10);
 
         [Fact]
+        public async Task RoleChangeWhileCircuitOpen_EvictsCachedSession()
+        {
+            var (users, cache, database, store, customer, session) = CreateRepositories();
+            try
+            {
+                store.Session.Role = UserRoles.Admin;
+                Assert.Equal(UserRoles.Admin, (await users.GetUserSession(customer, session)).Role);
+                Assert.Equal(1, database.SessionCount);
+                database.FailNextGet = true;
+                Assert.Null(await cache.TryGetUserSession(customer, session));
+
+                Assert.True((await users.UpdateUserRole(customer, store.Session.UserGuid.Value, UserRoles.Player)).Success);
+                Assert.Equal(0, database.SessionCount);
+                UserSessionRepository.CircuitReset();
+                Assert.Equal(UserRoles.Player, (await users.GetUserSession(customer, session)).Role);
+            }
+            finally
+            {
+                UserSessionRepository.CircuitReset();
+            }
+        }
+
+        [Fact]
+        public async Task RoleChangeDuringFirstFill_RejectsOldRoleAfterUserTombstoneExpires()
+        {
+            var (users, _, database, store, customer, session) = CreateRepositories();
+            try
+            {
+                store.Session.Role = UserRoles.Admin;
+                // The first read establishes the owner. Pause the reread under the generation,
+                // before this session has ever been added to the user's cache index.
+                store.AfterNextRead = () => store.AfterNextRead = () =>
+                {
+                    Assert.Equal(0, database.IndexedSessionCount);
+                    Assert.True(users.UpdateUserRole(customer, store.Session.UserGuid.Value, UserRoles.Player)
+                        .GetAwaiter().GetResult().Success);
+                    database.AdvanceTime(ShortTombstone + TimeSpan.FromSeconds(1));
+                };
+
+                Assert.Equal(UserRoles.Admin, (await users.GetUserSession(customer, session)).Role);
+                Assert.Equal(UserRoles.Player, store.Session.Role);
+                Assert.Equal(0, database.SessionCount);
+                Assert.Equal(UserRoles.Player, (await users.GetUserSession(customer, session)).Role);
+                Assert.Equal(1, database.SessionCount);
+            }
+            finally
+            {
+                UserSessionRepository.CircuitReset();
+            }
+        }
+
+        [Fact]
         public async Task LogoutWhileCircuitOpen_RemovesCachedSessionBeforeRecovery()
         {
             var (users, cache, database, store, customer, session) = CreateRepositories();
@@ -236,7 +288,7 @@ namespace OWSTests.SessionCache
                 Assert.Equal("Old", (await users.GetUserSession(customer, session)).SelectedCharacterName);
                 database.AdvanceTime(TimeSpan.FromSeconds(61));
                 Assert.Equal(0, database.SessionCount);
-                Assert.Equal(1, database.GenerationCount);
+                Assert.Equal(2, database.GenerationCount); // session and user
 
                 // A cache-miss reader has the "Old" row when the player selects "New" through the PublicAPI,
                 // then stalls past the short tombstone before writing what it read to the cache.
@@ -420,9 +472,9 @@ namespace OWSTests.SessionCache
                 Assert.Null(await cache.TryGetUserSessionGeneration(customer, session));
                 Assert.False(await raw.KeyExistsAsync($"{prefix}{customer}:{session}:generation"));
 
-                string before = await cache.StartUserSessionGeneration(customer, session);
+                UserSessionGeneration before = await cache.StartUserSessionGeneration(customer, session, staleRead.UserGuid);
                 Assert.NotNull(before);
-                Assert.Equal(before, await cache.StartUserSessionGeneration(customer, session));
+                Assert.Equal(before, await cache.StartUserSessionGeneration(customer, session, staleRead.UserGuid));
                 Assert.Equal(before, await cache.TryGetUserSessionGeneration(customer, session));
 
                 await cache.RemoveUserSession(customer, session);
@@ -431,10 +483,10 @@ namespace OWSTests.SessionCache
 
                 await cache.SetUserSession(customer, session, staleRead, ttl, before);
                 Assert.Null(await cache.TryGetUserSession(customer, session));
-                await cache.SetUserSession(customer, session, staleRead, ttl, "unknown");
+                await cache.SetUserSession(customer, session, staleRead, ttl, before with { Session = $"{staleRead.UserGuid:N}:unknown" });
                 Assert.Null(await cache.TryGetUserSession(customer, session));
 
-                string after = await cache.StartUserSessionGeneration(customer, session);
+                UserSessionGeneration after = await cache.StartUserSessionGeneration(customer, session, staleRead.UserGuid);
                 Assert.NotEqual(before, after);
                 await cache.SetUserSession(customer, session, staleRead, ttl, after);
                 Assert.NotNull(await cache.TryGetUserSession(customer, session));
@@ -567,7 +619,7 @@ namespace OWSTests.SessionCache
             GetUserSession userSession, TimeSpan timeToLive)
             => await cache.SetUserSession(customer, session, userSession, timeToLive,
                 await cache.TryGetUserSessionGeneration(customer, session)
-                    ?? await cache.StartUserSessionGeneration(customer, session));
+                    ?? await cache.StartUserSessionGeneration(customer, session, userSession.UserGuid));
 
         private static LoginGate CreateLoginGate(IUsersRepository users, bool closed = false)
         {
@@ -692,9 +744,10 @@ namespace OWSTests.SessionCache
                             string sessionGenerationKey = keys[0].ToString();
                             RedisValue[] generationArgs = (RedisValue[])args[2];
                             if (!_generations.TryGetValue(sessionGenerationKey, out (string Value, TimeSpan Expiry) generation)
-                                || generation.Expiry <= _now)
+                                || generation.Expiry <= _now
+                                || !generation.Value.StartsWith(generationArgs[2].ToString(), StringComparison.Ordinal))
                             {
-                                generation = (generationArgs[0].ToString(), _now + TimeSpan.FromMilliseconds((long)generationArgs[1]));
+                                generation = (generationArgs[2].ToString() + generationArgs[0].ToString(), _now + TimeSpan.FromMilliseconds((long)generationArgs[1]));
                                 _generations[sessionGenerationKey] = generation;
                             }
                             return Task.FromResult(RedisResult.Create((RedisValue)generation.Value));
@@ -710,7 +763,8 @@ namespace OWSTests.SessionCache
                             string userTombstoneKey = keys[2].ToString();
                             if (GenerationCurrent(generationKey, scriptArgs[4].ToString())
                                 && !TombstoneLive(tombstoneKey)
-                                && (!hasUser || !TombstoneLive(userTombstoneKey)))
+                                && (!hasUser || (GenerationCurrent(keys[5].ToString(), scriptArgs[6].ToString())
+                                    && !TombstoneLive(userTombstoneKey))))
                             {
                                 _values[sessionKey] = scriptArgs[0].ToString();
                                 long valueTtl = (long)scriptArgs[1];
@@ -725,6 +779,7 @@ namespace OWSTests.SessionCache
                                 _generations[generationKey] = (scriptArgs[4].ToString(), _now + TimeSpan.FromMilliseconds((long)scriptArgs[5]));
                                 if (hasUser)
                                 {
+                                    _generations[keys[5].ToString()] = (scriptArgs[6].ToString(), _now + TimeSpan.FromMilliseconds((long)scriptArgs[5]));
                                     string indexKey = keys[3].ToString();
                                     if (!_indexes.TryGetValue(indexKey, out HashSet<string> members))
                                     {
@@ -765,7 +820,7 @@ namespace OWSTests.SessionCache
                             FailNextInvalidation = false;
                             throw new RedisException("Simulated invalidation failure");
                         }
-                        return Task.FromResult(_values.Remove(key) || _indexes.Remove(key));
+                        return Task.FromResult(_values.Remove(key) || _indexes.Remove(key) || _generations.Remove(key));
                     case "SetMembersAsync":
                         if (!_indexes.TryGetValue(key, out HashSet<string> indexed))
                         {
@@ -839,6 +894,7 @@ namespace OWSTests.SessionCache
                         EndedCount = EarlierSessions.Count;
                         return Task.FromResult<IReadOnlyList<Guid>>(EarlierSessions.ToArray());
                     case "UpdateUserRole":
+                        Session = JsonSerializer.Deserialize<GetUserSession>(JsonSerializer.Serialize(Session));
                         Session.Role = (string)args[2];
                         return Task.FromResult(new SuccessAndErrorMessage { Success = true });
                     default:

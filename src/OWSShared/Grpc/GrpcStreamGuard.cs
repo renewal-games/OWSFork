@@ -145,7 +145,7 @@ namespace OWSShared.Grpc
         /// Reason: no_credentials, the client sent no session (a client bug); invalid_session, the session is unknown,
         /// expired, or another character's. Method is the gRPC method, and Cause says which check refused the call
         /// (see <see cref="RejectCause"/>), or "unclassified" when the caller does not say. Session is
-        /// <see cref="SessionTag"/>, so one client retrying with a dead session can be told apart from many players.
+        /// <see cref="SessionTag(ServerCallContext)"/>, so one client retrying with a dead session can be told apart from many players.
         /// </summary>
         public static void LogRejected(ServerCallContext context, string service, RejectCause? cause = null)
         {
@@ -158,13 +158,16 @@ namespace OWSShared.Grpc
         public const string NoSessionTag = "none";
 
         /// <summary>
-        /// A stable, non-reversible tag for the call's usersessionguid: the first 8 hex characters of the SHA-256 of
-        /// the GUID's "D" form. The same session always gets the same tag, and the session GUID (a bearer credential)
-        /// never reaches the logs. <see cref="NoSessionTag"/> when the header is missing or not a GUID.
+        /// Tags the call's session, returning <see cref="NoSessionTag"/> for a missing or invalid header.
         /// </summary>
-        public static string SessionTag(ServerCallContext context)
+        public static string SessionTag(ServerCallContext context) => SessionTag(ReadGuid(context, UserSessionGuidHeader));
+
+        /// <summary>
+        /// Log the first 8 hex characters of the SHA-256 of the GUID's "D" form so the same session can be
+        /// correlated across services without logging the session GUID (a bearer credential).
+        /// </summary>
+        public static string SessionTag(Guid userSessionGuid)
         {
-            Guid userSessionGuid = ReadGuid(context, UserSessionGuidHeader);
             if (userSessionGuid == Guid.Empty)
             {
                 return NoSessionTag;

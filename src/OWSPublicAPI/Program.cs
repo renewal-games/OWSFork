@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using OWSData.Logging;
 using Serilog;
 
 namespace OWSPublicAPI
@@ -58,7 +59,9 @@ namespace OWSPublicAPI
             Host.CreateDefaultBuilder(args)
                 .UseSerilog((hostContext, serviceProvider, loggerConfiguration) =>
                 {
+                    // Before the configuration, whose WithExceptionDetails would log bound query parameters.
                     loggerConfiguration
+                        .Enrich.WithExceptionDetailsWithoutCommands()
                         .ReadFrom.Configuration(hostContext.Configuration)
                         .ReadFrom.Services(serviceProvider);
                 })

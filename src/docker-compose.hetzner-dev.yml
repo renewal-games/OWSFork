@@ -88,7 +88,8 @@ services:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-15432}:5432"
     mem_limit: "${DATABASE_MEM_LIMIT:-768m}"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      # The temporary server accepts socket connections during init. Migrations need TCP.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -398,7 +399,8 @@ networks:
 
 volumes:
   hetzner-postgres-data:
-    name: "${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-postgres-data"
+    # Set only after restoring and verifying a new major in a separate volume.
+    name: "${POSTGRES_DATA_VOLUME:-${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-postgres-data}"
   hetzner-rabbitmq-data:
     name: "${COMPOSE_PROJECT_NAME:-ows-hetzner-dev}-rabbitmq-data"
   hetzner-valkey-data:
