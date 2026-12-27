@@ -72,7 +72,7 @@ namespace OWSTests.Database
             await AssertUnchanged(source, customerGUID);
         }
 
-        // The standalone api/Characters/UpdateCharacterInventory save is the same DELETE-then-INSERT, so a request with
+        // The standalone api/Characters/UpdateCharacterInventory save replaces the whole bag too, so a request with
         // no Inventory field must be refused there too rather than read as "empty bag".
         [PostgresTheory]
         [InlineData(SchemaSource.Migrated)]

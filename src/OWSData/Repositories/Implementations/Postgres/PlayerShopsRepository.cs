@@ -95,25 +95,8 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
             int charInventoryID = charInventoryIDs[0];
 
-            await conn.ExecuteAsync(PlayerShopQueries.DeleteInventoryItemsByInventoryID,
-                new { CustomerGUID = customerGUID, CharInventoryID = charInventoryID },
-                transaction: tx, commandType: CommandType.Text);
-
-            foreach (UpdateCharacterInventory item in inventory ?? Enumerable.Empty<UpdateCharacterInventory>())
-            {
-                await conn.ExecuteAsync(PlayerShopQueries.InsertInventoryItem,
-                    new
-                    {
-                        CustomerGUID = customerGUID,
-                        CharInventoryID = charInventoryID,
-                        item.ItemIDTag,
-                        item.Quantity,
-                        item.InSlotNumber,
-                        item.CustomData,
-                        InstanceId = item.ParsedInstanceId
-                    },
-                    transaction: tx, commandType: CommandType.Text);
-            }
+            await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID,
+                inventory ?? Enumerable.Empty<UpdateCharacterInventory>());
         }
 
         private static async Task RecordOperation(DbConnection conn, DbTransaction tx, Guid customerGUID,

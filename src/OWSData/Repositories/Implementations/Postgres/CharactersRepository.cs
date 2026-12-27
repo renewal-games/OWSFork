@@ -1178,13 +1178,12 @@ namespace OWSData.Repositories.Implementations.Postgres
         public async Task<UpdateCharacterInventoryResponse> UpdateCharacterInventory(Guid customerGUID, string characterName,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, Guid? ownerToken, long? expectedRevision = null, long? saveSeq = null)
         {
-            // A whole-bag rewrite is DELETE-then-INSERT, so it has to be one transaction. This ran
-            // on an auto-committing connection before: a failure part-way through the insert loop
-            // left the player holding a truncated bag with nothing to roll back to, and it is the
-            // most frequent write in the game.
+            // The checks, the bag write (InventoryItemsWriter) and the save order and revision that go
+            // with it are one transaction: all of them are stored or none. This is the most frequent
+            // write in the game.
             // The character row is locked for the duration so the save serializes with the shop
             // economy transactions (Purchase/ClaimEscrow/VendorTrade) that rewrite the same table.
-            // A missing bag is refused, not treated as empty: the DELETE below would wipe every item
+            // A missing bag is refused, not treated as empty: the write below would delete every item
             // and report success. An empty list is a real empty bag and still saves. Same rule as
             // UpdateCharacterData.
             if (updateCharacterInventory == null)
@@ -1258,13 +1257,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return InventoryFail(inventoryRefusal, character.EconomyRevision);
                 }
 
-                parameters.Add("@CharInventoryID", charInventoryID);
-
-                await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
-                    parameters,
-                    transaction: tx, commandType: CommandType.Text);
-
-                await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
+                await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
                 await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
 
                 // Bump only for callers on the protocol. UpdateCharacterCurrency bumps
@@ -1458,33 +1451,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                 AllowPrevious = true
             }, transaction: tx, commandType: CommandType.Text);
 
-        // Callers refuse a null bag before deleting the old one, so there is no "treat null as empty" here.
-        private static async Task InsertInventoryItems(DbConnection conn, DbTransaction tx, Guid customerGUID, int charInventoryID,
-            IEnumerable<UpdateCharacterInventory> updateCharacterInventory)
-        {
-            foreach (UpdateCharacterInventory inventoryItem in updateCharacterInventory)
-            {
-                await conn.ExecuteAsync(PostgresQueries.InsertCharacterInventoryItem,
-                    new
-                    {
-                        CustomerGUID = customerGUID,
-                        CharInventoryID = charInventoryID,
-                        inventoryItem.ItemIDTag,
-                        inventoryItem.Quantity,
-                        inventoryItem.InSlotNumber,
-                        inventoryItem.CustomData,
-                        InstanceId = inventoryItem.ParsedInstanceId
-                    },
-                    transaction: tx, commandType: CommandType.Text);
-            }
-        }
-
         public async Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null)
         {
-            // A missing section is refused, not skipped: the inventory write deletes the bag before
-            // inserting, so a null CharInventory would read as "empty bag" and wipe it.
+            // A missing section is refused, not skipped: the inventory write deletes every stored
+            // item the bag does not have, so a null CharInventory would read as "empty bag" and wipe it.
             if (updateCharacterQuests == null || updateCharacterInventory == null || updateCharacterStats == null)
             {
                 return CharacterDataFail("bad_request");
@@ -1597,13 +1569,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                         return CharacterDataFail(inventoryRefusal);
                     }
 
-                    parameters.Add("@CharInventoryID", charInventoryID);
-
-                    await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
-                        parameters,
-                        transaction: tx, commandType: CommandType.Text);
-
-                    await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
+                    await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
                     await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
 
                     // Bump only for callers on the protocol, as in UpdateCharacterInventory.
@@ -1723,11 +1689,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return CharacterDataFail(inventoryRefusal);
                 }
 
-                parameters.Add("@CharInventoryID", charInventoryID);
-                await conn.ExecuteAsync(GenericQueries.DeleteCharacterInventoryItems,
-                    parameters,
-                    transaction: tx, commandType: CommandType.Text);
-                await InsertInventoryItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
+                await InventoryItemsWriter.ReplaceItems(conn, tx, customerGUID, charInventoryID, updateCharacterInventory);
                 await StoreSaveSeq(conn, tx, customerGUID, character.CharacterID, ownerToken, saveSeq);
                 long newRevision = await conn.ExecuteScalarAsync<long>(PlayerShopQueries.BumpRevisionByName,
                     parameters,
@@ -1787,7 +1749,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         // The CharInventory row a whole-bag save may replace, or the reason code for refusing the save.
         // The bag is loaded (PostgresQueries.GetCharInventoryByCharName) from the items of every CharInventory
-        // row the character has, but a save deletes and re-inserts one row's items. With two rows, the save
+        // row the character has, but a save replaces one row's items. With two rows, the save
         // would write both rows' items into one and keep the other row's originals, so they would load twice
         // at the next login. Until load and save are scoped per CharInventoryID (a storage inventory, for
         // example), a character with more than one row is refused.
