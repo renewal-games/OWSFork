@@ -50,13 +50,6 @@ namespace OWSData.SQL
                 WHERE CI.CharacterID = @CharacterID
                   AND CI.CustomerGUID = @CustomerGUID";
 
-        public static readonly string DeleteInventoryItemsByInventoryID = @"DELETE FROM CharInventoryItems
-                WHERE CharInventoryID = @CharInventoryID AND CustomerGUID = @CustomerGUID";
-
-        public static readonly string InsertInventoryItem = @"INSERT INTO CharInventoryItems
-                (CustomerGUID, CharInventoryID, ItemIDTag, Quantity, InSlotNumber, CustomData, InstanceId)
-                VALUES (@CustomerGUID, @CharInventoryID, @ItemIDTag, @Quantity, @InSlotNumber, @CustomData, @InstanceId)";
-
         // ---- Operations idempotency ----
 
         public static readonly string GetOperation = @"SELECT OperationId, OpType, State, ResultJson

@@ -242,10 +242,10 @@ Known and accepted:
   caller's optimistic lock is precisely the failure mode this spec exists to remove. Loud failure is
   intended, and a review finding that treats it as a shipping regression is out of scope. Deleting
   `src/OWSData/Repositories/Implementations/MSSQL/` outright is reasonable future cleanup.
-- **`FOR UPDATE` hold time.** The inventory save now holds a per-character row lock across the
-  DELETE plus one round-trip per item. Contention is per-character, not global, so this is a
-  throughput cost rather than a correctness one — batch the inserts into a single multi-row
-  statement if bag saves show up hot.
+- **`FOR UPDATE` hold time.** The inventory save holds a per-character row lock for its whole
+  transaction. Contention is per-character, not global, so this is a throughput cost rather than a
+  correctness one. The bag itself is one statement (`PostgresQueries.ReplaceInventoryItems`) that
+  writes only the slots that changed.
 - **`PostEscrowGold`** is now unread but stays on the wire for client compatibility. Remove it from
   `CreateShopInput` once the client stops sending it.
 
