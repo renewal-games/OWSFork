@@ -305,6 +305,7 @@ CREATE TABLE CharOnMapInstance
     CustomerGUID  UUID NOT NULL,
     CharacterID   INT  NOT NULL,
     MapInstanceID INT  NOT NULL,
+    ReservedAt    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT PK_CharOnMapInstance
         PRIMARY KEY (CustomerGUID, CharacterID, MapInstanceID)
 );

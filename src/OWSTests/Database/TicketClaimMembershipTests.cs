@@ -17,6 +17,7 @@ namespace OWSTests.Database
         private readonly Guid _customer = Guid.NewGuid();
         private readonly string _connectionString;
         private readonly CharactersRepository _characters;
+        private readonly InstanceManagementRepository _instances;
         private readonly CharacterOwnersRepository _owners;
         private readonly JoinTicketsRepository _tickets;
 
@@ -29,6 +30,7 @@ namespace OWSTests.Database
                 OWSDBConnectionString = _connectionString
             });
             _characters = new CharactersRepository(options, Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
+            _instances = new InstanceManagementRepository(options);
             _owners = new CharacterOwnersRepository(options);
             _tickets = new JoinTicketsRepository(options);
         }
@@ -57,18 +59,56 @@ namespace OWSTests.Database
         }
 
         [PostgresFact]
-        public async Task Claim_KeepsExistingMembershipAndOtherReservation()
+        public async Task Cleanup_ProtectsLoadingPlayerFromIdleShutdown_UntilBothReservationAndAccessAreStale()
+        {
+            int characterID = await SeedCharacterAndInstance();
+            await using var connection = new NpgsqlConnection(_connectionString);
+            var player = new { CustomerGUID = _customer, CharacterID = characterID, UserGUID = Guid.NewGuid(), Instance };
+            await connection.ExecuteAsync(@"
+                INSERT INTO Users (UserGUID, CustomerGUID, FirstName, LastName, Email, PasswordHash, Role, LastAccess)
+                VALUES (@UserGUID, @CustomerGUID, 'Test', 'Player', 'test@example.com', '', 'Player', NOW() - INTERVAL '10 minutes');
+                UPDATE Characters SET UserGUID = @UserGUID WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID;
+                UPDATE Maps SET MinutesToShutdownAfterEmpty = 5 WHERE CustomerGUID = @CustomerGUID;
+                UPDATE MapInstances SET LastUpdateFromServer = NOW(), NumberOfReportedPlayers = 0,
+                    LastServerEmptyDate = NOW() - INTERVAL '10 minutes'
+                WHERE CustomerGUID = @CustomerGUID AND MapInstanceID = @Instance", player);
+
+            await _characters.AddCharacterToMapInstanceByCharName(_customer, Name, Instance);
+            await _characters.CleanUpInstances(_customer);
+            Assert.Equal(new[] { Instance }, await Memberships());
+            Assert.False((await _instances.BeginZoneInstanceShutdown(_customer, Instance, onlyIfIdle: true)).Success);
+
+            await connection.ExecuteAsync(@"
+                UPDATE CharOnMapInstance SET ReservedAt = NOW() - INTERVAL '4 minutes' WHERE CustomerGUID = @CustomerGUID;
+                UPDATE Users SET LastAccess = NOW() WHERE UserGUID = @UserGUID", player);
+            await _characters.CleanUpInstances(_customer);
+            Assert.Equal(new[] { Instance }, await Memberships());
+
+            await connection.ExecuteAsync("UPDATE Users SET LastAccess = NOW() - INTERVAL '10 minutes' WHERE UserGUID = @UserGUID", player);
+            await _characters.CleanUpInstances(_customer);
+            Assert.Empty(await Memberships());
+            Assert.True((await _instances.BeginZoneInstanceShutdown(_customer, Instance, onlyIfIdle: true)).Success);
+        }
+
+        [PostgresFact]
+        public async Task Claim_RefreshesOnlyTheClaimedReservation()
         {
             int characterID = await SeedCharacterAndInstance();
             await _characters.AddCharacterToMapInstanceByCharName(_customer, Name, Instance);
             Guid ticket = await IssueTicket(characterID);
             await using var connection = new NpgsqlConnection(_connectionString);
             await connection.ExecuteAsync(@"INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID)
-                VALUES (@CustomerGUID, @CharacterID, 2)", new { CustomerGUID = _customer, CharacterID = characterID });
+                VALUES (@CustomerGUID, @CharacterID, 2);
+                UPDATE CharOnMapInstance SET ReservedAt = NOW() - INTERVAL '10 minutes'
+                WHERE CustomerGUID = @CustomerGUID", new { CustomerGUID = _customer, CharacterID = characterID });
 
             Assert.True((await _tickets.RedeemTicket(_customer, ticket, Instance)).Success);
             Assert.True((await _owners.ClaimWithTicket(_customer, ticket, Instance)).Success);
             Assert.Equal(new[] { Instance, 2 }, await Memberships());
+            Assert.Equal(new[] { Instance }, (await connection.QueryAsync<int>(@"
+                SELECT MapInstanceID FROM CharOnMapInstance
+                WHERE CustomerGUID = @CustomerGUID AND ReservedAt > NOW() - INTERVAL '1 minute'",
+                new { CustomerGUID = _customer })).ToArray());
         }
 
         [PostgresFact]
