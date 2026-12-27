@@ -141,7 +141,7 @@ namespace OWSTests.Grpc
                 builder.Services.AddSingleton<ChatLogWriter>();
                 builder.Services.AddHostedService(services => services.GetRequiredService<ChatLogWriter>());
                 builder.Services.AddSingleton(services =>
-                    new ChatService(users, null, services.GetRequiredService<ChatLogWriter>(), null));
+                    new ChatService(users, ChatBanTests.NoSanctions(), services.GetRequiredService<ChatLogWriter>(), null));
                 builder.Services.Configure<HostOptions>(ChatLogWriter.ConfigureShutdown);
                 await using WebApplication app = builder.Build();
                 app.MapGrpcService<ChatService>();

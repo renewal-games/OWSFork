@@ -283,7 +283,7 @@ namespace OWSTests.Grpc
 
         private sealed class FastRecheckChatService : ChatService
         {
-            public FastRecheckChatService(IUsersRepository users) : base(users, null, new ChatLogWriter(null), null) { }
+            public FastRecheckChatService(IUsersRepository users) : base(users, ChatBanTests.NoSanctions(), new ChatLogWriter(null), null) { }
             protected override TimeSpan SessionRecheckInterval => TimeSpan.FromMilliseconds(25);
         }
 
@@ -323,7 +323,7 @@ namespace OWSTests.Grpc
                 {
                     PlayerName = GrpcSessionAuth.IsRequired ? "Spoofed" : name
                 });
-                connection.Running = new ChatService(_users, null, new ChatLogWriter(null), Membership)
+                connection.Running = new ChatService(_users, ChatBanTests.NoSanctions(), new ChatLogWriter(null), Membership)
                     .Chat(connection, connection, new CallContext(customer ?? Customer, session));
                 await identified.WaitAsync(TimeSpan.FromSeconds(5));
                 return connection;
