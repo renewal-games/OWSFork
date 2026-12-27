@@ -13,6 +13,7 @@ using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSData.SQL;
 using OWSShared.Options;
+using Serilog;
 
 namespace OWSData.Repositories.Implementations.Postgres
 {
@@ -256,11 +257,19 @@ namespace OWSData.Repositories.Implementations.Postgres
                 return await ReplayOperation(conn, customerGUID, input.OperationId, "CreateShop", FailResult("bad_request"))
                     ?? FailResult("abandoned");
             }
+            catch (PostgresException pg) when (pg.SqlState == "23505" && pg.ConstraintName == OpenShopPerAccountIndex)
+            {
+                // Raced another open on the account.
+                await SafeRollback(tx);
+                return FailResult("account_cap");
+            }
             catch (PostgresException pg) when (pg.SqlState == "23505")
             {
-                // Unique violation on the open-per-account index = raced another open.
+                // The caller sent a duplicate: two listings with one ListingIndex, or two bag items in one slot.
                 await SafeRollback(tx);
-                return new PlayerShopResult { Success = false, ReasonCode = "account_cap" };
+                Log.Warning("create_shop_duplicate {Constraint} {CustomerGuid} {CharacterId} {OperationId}",
+                    pg.ConstraintName, customerGUID, input.OwnerCharacterID, input.OperationId);
+                return FailResult("bad_request");
             }
             catch
             {
