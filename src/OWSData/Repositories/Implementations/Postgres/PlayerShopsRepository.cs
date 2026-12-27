@@ -566,7 +566,7 @@ namespace OWSData.Repositories.Implementations.Postgres
         // ------------------------------------------------------------------
         // ResolveUndelivered
         // ------------------------------------------------------------------
-        public async Task<ResolveUndeliveredResult> ResolveUndelivered(Guid customerGUID, Guid operationId)
+        public async Task<ResolveUndeliveredResult> ResolveUndelivered(Guid customerGUID, Guid operationId, Guid? ownerToken = null)
         {
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
@@ -626,6 +626,10 @@ namespace OWSData.Repositories.Implementations.Postgres
                     new { CustomerGUID = customerGUID, CharacterID = buyerCharacterID },
                     transaction: tx, commandType: CommandType.Text);
                 if (buyer == null) { await tx.RollbackAsync(); return new ResolveUndeliveredResult { Success = false, ReasonCode = "bad_request" }; }
+                // See CreateShop. Refused, the purchase stays 'paid' and the new owner can still take or refund it. Unlike the
+                // other actions, a missing token passes: zone servers that do not send one here would lose every refund.
+                if (ownerToken.HasValue && await CharactersRepository.IsStaleOwnerUnderLock(conn, tx, customerGUID, buyerCharacterID, ownerToken))
+                    { await tx.RollbackAsync(); return new ResolveUndeliveredResult { Success = false, ReasonCode = "stale_owner" }; }
 
                 long newRevision = await conn.ExecuteScalarAsync<long>(
                     PlayerShopQueries.SetGoldAndBumpRevision,
