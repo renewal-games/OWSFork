@@ -806,23 +806,63 @@ when the counts should match; it fails if the restore fails or a table is missin
 
 ### Restoring for real
 
-Take a fresh `ows-pg-backup` first, so the restore itself can be undone. Then stop the app services so nothing
-writes, restore into the live database, and start them again:
+Drain game traffic, pause deployments and external writers, and let any manual jobs finish. Leave Postgres
+running. Rehearse the chosen dump first and keep a copy outside `/var/backups/ows/` so backup retention
+can't remove it. Run the whole block as root in Bash. Save the printed lists and the rollback dump path.
 
 ```bash
+(
+set -eu
 cd /opt/owsfork/src
-DC="docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml"
-APPS="owspublicapi owscharacterpersistence owsinstancemanagement owsglobaldata owschat owsparty"
-$DC stop $APPS
-docker exec -i ows-hetzner-dev-database-1 pg_restore -U postgres --clean --if-exists --no-owner \
-  -d openworldserver < /var/backups/ows/openworldserver-<time>.dump
-$DC start $APPS
+read -r -p 'Absolute path of the dump to restore: ' dump
+test -s "$dump"
+dc() { docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml --profile admin "$@"; }
+apps=(owspublicapi owscharacterpersistence owsinstancemanagement owsglobaldata owschat owsparty owsmanagement)
+running=$(dc ps --services --status running "${apps[@]}")
+timers=()
+for timer in ows-pie-purge.timer ows-pg-backup.timer; do
+  state=$(systemctl show -p ActiveState --value "$timer")
+  if [[ $state == active ]]; then timers+=("$timer"); fi
+done
+echo "Running apps: $running"
+echo "Active timers: ${timers[*]}"
+
+systemctl stop ows-pie-purge.timer ows-pg-backup.timer
+dc stop "${apps[@]}"
+# Stopping a timer doesn't stop its job. A running oneshot reports "activating".
+for job in ows-pie-purge.service ows-pg-backup.service; do
+  while true; do
+    state=$(systemctl show -p ActiveState --value "$job")
+    if [[ $state == inactive || $state == failed ]]; then break; fi
+    sleep 2
+  done
+done
+
+ows-pg-backup
+docker exec -i ows-hetzner-dev-database-1 pg_restore -U postgres --single-transaction \
+  --clean --if-exists --no-owner -d openworldserver < "$dump"
+echo "Restore committed"
+if [[ -n $running ]]; then dc start $running; fi
+if (( ${#timers[@]} )); then systemctl start "${timers[@]}"; fi
+)
 ```
+
+`--single-transaction` stops at the first SQL error and rolls back the restore, leaving the old data intact.
+If the backup or restore fails, keep writers and timers stopped. Fix the cause and rerun the block with
+a known-good dump. After a successful retry, resume the apps and timers from the **original** lists by
+hand, since the retry saw them stopped. If a restart fails after `Restore committed`, the new data is
+already live. Check service status before reopening traffic.
 
 A dump on the Storage Box comes back with
 `rsync -e 'ssh -p 23 -i /root/.ssh/ows_backup_ed25519' <remote>/<file> /var/backups/ows/`. A rebuilt host fetches
 them all before its first backup (Scheduled backups, above).
 Point-in-time recovery (WAL-G or pgBackRest) is not set up.
+
+**Test on a disposable host only.** Start the staff console and purge timer, leaving one app and the
+backup timer stopped. Use a dump with a changed test row and a grant to a role missing on the target.
+After the grant fails, check that the original row remains and all apps and timers are stopped. Reset
+the starting service state and repeat with a good dump. Check for the changed row and verify that only
+the originally running apps and timers resumed.
 
 ### Log archive
 
