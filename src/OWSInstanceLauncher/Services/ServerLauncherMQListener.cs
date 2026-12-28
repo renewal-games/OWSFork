@@ -24,8 +24,8 @@ using Serilog;
 namespace OWSInstanceLauncher.Services
 {
     /// <summary>
-    /// Instance Management could not answer the zone instance lookup of a spin-up right now: no response, a timeout, or an
-    /// HTTP 408, 429 or 5xx. Nothing has been started yet, so the command can safely be tried again.
+    /// Instance Management could not answer the zone instance lookup or claim of a spin-up right now: no response, a timeout,
+    /// or an HTTP 408, 429 or 5xx. Nothing has been started yet, so the command can safely be tried again.
     /// </summary>
     internal sealed class SpinUpLookupUnavailableException : Exception
     {
@@ -272,8 +272,8 @@ namespace OWSInstanceLauncher.Services
         //delivered again. A handler that throws is requeued once; if the redelivery throws too it is dropped, so one bad
         //command cannot loop forever. Handlers deal with their own expected failures (port conflict, bad path) and
         //return normally, which acks: retrying those would not help.
-        //The exception is a spin-up whose lookup Instance Management could not answer: it is requeued after a delay however
-        //often that happens, so it outlasts the outage. Later spin-ups wait behind it (prefetch 1), but they need the same lookup.
+        //The exception is a spin-up whose lookup or claim Instance Management could not answer: it is requeued after a delay however
+        //often that happens, so it outlasts the outage. Later spin-ups wait behind it (prefetch 1), but they need the same answers.
         public static async Task ProcessDelivery(IModel channel, BasicDeliverEventArgs ea, string commandName, Func<Task> handle,
             Func<TimeSpan, CancellationToken, Task> delay = null, CancellationToken stopping = default)
         {
@@ -389,6 +389,15 @@ namespace OWSInstanceLauncher.Services
                 return;
             }
 
+            //The command may have waited in the queue while its row aged, and a row that goes stale before the server's first
+            //heartbeat is deleted or shut down under it. Last check before the start, so a command refused above doesn't keep
+            //its row alive. A refused row is left to cleanup or to the shutdown that already owns it.
+            if (!await ClaimZoneInstanceRow(zoneInstanceID))
+            {
+                Log.Warning($"HandleServerSpinUpMessage - Not starting Zone Instance {zoneInstanceID}: its row is gone, stale or no longer waiting for a server.");
+                return;
+            }
+
             string serverArguments = (_owsInstanceLauncherOptions.Value.IsServerEditor ? "\"" + _owsInstanceLauncherOptions.Value.PathToUProject + "\" " : "")
                 + "{0}?listen -server "
                 + (_owsInstanceLauncherOptions.Value.UseServerLog ? "-log " : "")
@@ -466,9 +475,24 @@ namespace OWSInstanceLauncher.Services
             //Readiness (Status = 2) is now reported by the dedicated server itself via UpdateNumberOfPlayers (see AOWSGameMode::StartPlay).
         }
 
-        //A failed lookup throws. SpinUpLookupUnavailableException keeps the command until Instance Management answers again (see
-        //ProcessDelivery): an Instance Management restart must not lose a spin-up. Any other failure is retried only once.
         private async Task<bool> SpinUpMatchesZoneInstanceRow(int worldServerID, int zoneInstanceID, string mapName, int port)
+        {
+            var zoneInstance = await PostSpinUpRequest<GetServerInstanceFromPort>("GetZoneInstanceForSpinUp", "lookup", zoneInstanceID);
+
+            return zoneInstance != null && zoneInstance.MatchesSpinUp(worldServerID, zoneInstanceID, mapName, port);
+        }
+
+        //Renews the row for the server about to be started. False means the row can't have a server started for it any more.
+        private async Task<bool> ClaimZoneInstanceRow(int zoneInstanceID)
+        {
+            var claim = await PostSpinUpRequest<SuccessAndErrorMessage>("ClaimZoneInstanceForSpinUp", "claim", zoneInstanceID);
+
+            return claim != null && claim.Success;
+        }
+
+        //A failed request throws. SpinUpLookupUnavailableException keeps the command until Instance Management answers again (see
+        //ProcessDelivery): an Instance Management restart must not lose a spin-up. Any other failure is retried only once.
+        private async Task<T> PostSpinUpRequest<T>(string endpoint, string requestName, int zoneInstanceID)
         {
             var instanceManagementHttpClient = _httpClientFactory.CreateClient("OWSInstanceManagement");
 
@@ -476,28 +500,26 @@ namespace OWSInstanceLauncher.Services
             HttpResponseMessage responseMessage;
             try
             {
-                responseMessage = await instanceManagementHttpClient.PostAsync("api/Instance/GetZoneInstanceForSpinUp", zoneInstanceRequest);
+                responseMessage = await instanceManagementHttpClient.PostAsync("api/Instance/" + endpoint, zoneInstanceRequest);
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
             {
                 //No response, or HttpClient's own timeout, which it reports as a cancellation.
-                throw new SpinUpLookupUnavailableException($"Instance Management did not answer the lookup of Zone Instance {zoneInstanceID}.", ex);
+                throw new SpinUpLookupUnavailableException($"Instance Management did not answer the {requestName} of Zone Instance {zoneInstanceID}.", ex);
             }
 
             if (responseMessage.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError)
             {
-                throw new SpinUpLookupUnavailableException($"Instance Management answered the lookup of Zone Instance {zoneInstanceID} with HTTP {(int)responseMessage.StatusCode}.");
+                throw new SpinUpLookupUnavailableException($"Instance Management answered the {requestName} of Zone Instance {zoneInstanceID} with HTTP {(int)responseMessage.StatusCode}.");
             }
 
             responseMessage.EnsureSuccessStatusCode();
 
             string responseContentString = await responseMessage.Content.ReadAsStringAsync();
-            var zoneInstance = JsonSerializer.Deserialize<GetServerInstanceFromPort>(responseContentString, new JsonSerializerOptions
+            return JsonSerializer.Deserialize<T>(responseContentString, new JsonSerializerOptions
             {
                 PropertyNameCaseInsensitive = true
             });
-
-            return zoneInstance != null && zoneInstance.MatchesSpinUp(worldServerID, zoneInstanceID, mapName, port);
         }
 
         //Marks a zone instance that never got a running server as shutting down and removes its row.

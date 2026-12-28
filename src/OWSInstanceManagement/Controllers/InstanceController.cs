@@ -218,6 +218,23 @@ namespace OWSInstanceManagement.Controllers
             return await _instanceManagementRepository.GetZoneInstanceForSpinUp(_customerGuid.CustomerGUID, ZoneInstanceId) ?? new GetServerInstanceFromPort();
         }
 
+        //For the launcher, just before it starts a zone instance's server: renews the row so cleanup doesn't delete it while the
+        //server boots. Success is false when the row is gone, stale or no longer waiting for a server, and nothing may be started.
+        [HttpPost]
+        [Route("ClaimZoneInstanceForSpinUp")]
+        [RequireSamsaraServiceKey]
+        [Produces(typeof(SuccessAndErrorMessage))]
+        public async Task<SuccessAndErrorMessage> ClaimZoneInstanceForSpinUp([FromBody] int ZoneInstanceId)
+        {
+            bool claimed = await _instanceManagementRepository.ClaimZoneInstanceForSpinUp(_customerGuid.CustomerGUID, ZoneInstanceId);
+
+            return new SuccessAndErrorMessage
+            {
+                Success = claimed,
+                ErrorMessage = claimed ? "" : $"Zone Instance {ZoneInstanceId} is gone, stale or no longer waiting for a server."
+            };
+        }
+
         [HttpPost]
         [Route("GetServerInstanceFromPort")]
         [Produces(typeof(GetServerInstanceFromPort))]

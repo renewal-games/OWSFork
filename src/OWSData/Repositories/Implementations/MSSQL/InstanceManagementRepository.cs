@@ -73,6 +73,9 @@ namespace OWSData.Repositories.Implementations.MSSQL
             }
         }
 
+        public Task<bool> ClaimZoneInstanceForSpinUp(Guid customerGUID, int zoneInstanceId) =>
+            throw new NotSupportedException("ClaimZoneInstanceForSpinUp is only supported on Postgres.");
+
         public async Task<GetServerInstanceFromPort> GetServerInstanceFromPort(Guid customerGUID, string serverIP, int port)
         {
             GetServerInstanceFromPort output;

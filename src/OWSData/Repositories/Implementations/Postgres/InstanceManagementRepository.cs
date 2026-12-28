@@ -64,6 +64,21 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
+        public async Task<bool> ClaimZoneInstanceForSpinUp(Guid customerGUID, int zoneInstanceId)
+        {
+            using (Connection)
+            {
+                var parameter = new DynamicParameters();
+                parameter.Add("@CustomerGUID", customerGUID);
+                parameter.Add("@MapInstanceID", zoneInstanceId);
+                parameter.Add("@StaleMapInstanceMinutes", PostgresQueries.StaleMapInstanceMinutes);
+
+                return await Connection.ExecuteAsync(PostgresQueries.ClaimMapInstanceForSpinUp,
+                    parameter,
+                    commandType: CommandType.Text) == 1;
+            }
+        }
+
         //Anything but exactly one match comes back as an empty row, as before: the IP can match more than one world server.
         //A failed lookup throws instead of looking like no match.
         public async Task<GetServerInstanceFromPort> GetServerInstanceFromPort(Guid customerGUID, string serverIP, int port)

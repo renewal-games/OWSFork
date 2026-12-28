@@ -23,6 +23,7 @@ namespace OWSTests.Database
     /// </summary>
     public class InstanceShutdownTests : IClassFixture<PostgresTestDatabases>
     {
+        private const int SpawningStatus = 1;
         private const int ReadyStatus = 2;
         private const int ShuttingDownStatus = 3;
 
@@ -372,6 +373,84 @@ namespace OWSTests.Database
             Assert.False(row.MatchesSpinUp(7, zoneInstanceID, "/Game/Maps/L_Other", 7777));
             Assert.False(row.MatchesSpinUp(7, zoneInstanceID, "/Game/Maps/L_SpinUp", 7778));
             Assert.Null(await Repository(source).GetZoneInstanceForSpinUp(Guid.NewGuid(), zoneInstanceID));
+        }
+
+        //#508: a spin-up can be handled when its row is nearly stale. The claim gives the server the full limit to boot, so the
+        //cleanup that would have deleted the row 30 seconds later keeps it.
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task ClaimZoneInstanceForSpinUp_KeepsANearlyStaleRowThroughTheNextCleanup(SchemaSource source)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            int claimed = await SeedMapInstance(source, customerGUID, 7, SpawningStatus);
+            //Never claimed, so the cleanup deletes it.
+            await SeedMapInstance(source, customerGUID, 7, SpawningStatus);
+            await Age(source, customerGUID, seconds: 110);
+
+            Assert.True(await Repository(source).ClaimZoneInstanceForSpinUp(customerGUID, claimed));
+
+            await Age(source, customerGUID, seconds: 30);
+            await Characters(source).CleanUpInstances(customerGUID);
+
+            Assert.Equal(new[] { claimed }, await InstanceIDs(source, customerGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql, SpawningStatus, 121)] //Stale: the next cleanup deletes it.
+        [InlineData(SchemaSource.Migrated, SpawningStatus, 121)]
+        [InlineData(SchemaSource.SetupSql, ReadyStatus, 5)] //Already has a server.
+        [InlineData(SchemaSource.Migrated, ReadyStatus, 5)]
+        [InlineData(SchemaSource.SetupSql, ShuttingDownStatus, 5)]
+        [InlineData(SchemaSource.Migrated, ShuttingDownStatus, 5)]
+        public async Task ClaimZoneInstanceForSpinUp_RefusesARowThatCannotGetAServer_AndDoesNotRenewIt(SchemaSource source, int status, int ageSeconds)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            int zoneInstanceID = await SeedMapInstance(source, customerGUID, 7, status);
+            await Age(source, customerGUID, ageSeconds);
+            DateTime lastUpdate = await LastUpdate(source, customerGUID, zoneInstanceID);
+
+            Assert.False(await Repository(source).ClaimZoneInstanceForSpinUp(customerGUID, zoneInstanceID));
+
+            Assert.Equal(lastUpdate, await LastUpdate(source, customerGUID, zoneInstanceID));
+            Assert.Equal(status, await Status(source, customerGUID, zoneInstanceID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task ClaimZoneInstanceForSpinUp_RefusesAnotherCustomersRowAndAMissingOne(SchemaSource source)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            int zoneInstanceID = await SeedMapInstance(source, customerGUID, 7, SpawningStatus);
+
+            Assert.False(await Repository(source).ClaimZoneInstanceForSpinUp(Guid.NewGuid(), zoneInstanceID));
+            Assert.False(await Repository(source).ClaimZoneInstanceForSpinUp(customerGUID, zoneInstanceID + 100000));
+        }
+
+        //Moves the last update of all the customer's rows back, as if that much time had passed.
+        private async Task Age(SchemaSource source, Guid customerGUID, int seconds)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
+            await connection.ExecuteAsync(
+                "UPDATE MapInstances SET LastUpdateFromServer = LastUpdateFromServer - make_interval(secs => @Seconds) WHERE CustomerGUID = @CustomerGUID",
+                new { CustomerGUID = customerGUID, Seconds = seconds });
+        }
+
+        private async Task<DateTime> LastUpdate(SchemaSource source, Guid customerGUID, int zoneInstanceID)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
+            return await connection.ExecuteScalarAsync<DateTime>(
+                "SELECT LastUpdateFromServer FROM MapInstances WHERE CustomerGUID = @CustomerGUID AND MapInstanceID = @MapInstanceID",
+                new { CustomerGUID = customerGUID, MapInstanceID = zoneInstanceID });
+        }
+
+        private async Task<IEnumerable<int>> InstanceIDs(SchemaSource source, Guid customerGUID)
+        {
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
+            return await connection.QueryAsync<int>(
+                "SELECT MapInstanceID FROM MapInstances WHERE CustomerGUID = @CustomerGUID ORDER BY MapInstanceID",
+                new { CustomerGUID = customerGUID });
         }
 
         private async Task<SuccessAndErrorMessage> Handle(ShutDownServerInstanceRequest request, SchemaSource source, Guid customerGUID, RabbitMQOptions rabbitMQ = null)

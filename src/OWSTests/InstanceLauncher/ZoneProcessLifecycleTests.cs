@@ -17,6 +17,7 @@ using OWSInstanceLauncher.Services;
 using OWSShared;
 using OWSShared.Interfaces;
 using OWSShared.Options;
+using RabbitMQ.Client.Events;
 using Xunit;
 
 namespace OWSTests.InstanceLauncher
@@ -121,6 +122,52 @@ namespace OWSTests.InstanceLauncher
             ZoneServerProcess tracked = Assert.Single(_processes.GetZoneServerProcesses());
             Assert.Equal(first.ProcessId, tracked.ProcessId);
             Assert.Equal(first.Port, tracked.Port);
+            //The ignored duplicate must not renew the row.
+            Assert.Single(_http.Calls, path => path.EndsWith("ClaimZoneInstanceForSpinUp"));
+        }
+
+        //#508: the row aged past the stale limit while the command was retried, so cleanup would delete it under the booting server.
+        [Fact]
+        public async Task SpinUp_KeptThroughAnOutage_StartsNothingAndIsAcked_WhenItsRowWentStale()
+        {
+            ServerLauncherMQListener listener = Listener();
+            int port = FreeUdpPort();
+            var channel = LauncherCommandDeliveryTests.FakeModel.Create();
+            Task Deliver(ulong deliveryTag) => ServerLauncherMQListener.ProcessDelivery(channel.Model,
+                new BasicDeliverEventArgs { DeliveryTag = deliveryTag, Redelivered = deliveryTag > 1 }, "spin-up",
+                () => SpinUp(listener, 1, port), (_, _) => Task.CompletedTask);
+
+            _http.FailPathsEndingWith = "GetZoneInstanceForSpinUp";
+            await Deliver(1);
+            Assert.Equal(new[] { (1UL, true) }, channel.Nacks);
+
+            //The row still exists and matches, but it can't be claimed any more.
+            _http.FailPathsEndingWith = null;
+            _http.RefuseClaims = true;
+            await Deliver(2);
+
+            Assert.Empty(_processes.GetZoneServerProcesses());
+            Assert.Equal(new ulong[] { 2 }, channel.Acks);
+            Assert.Single(channel.Nacks);
+            AssertNoRowWasCleanedUp();
+        }
+
+        [Fact]
+        public async Task SpinUp_WhenTheClaimIsNotAnswered_StartsNothingUntilItIs()
+        {
+            ServerLauncherMQListener listener = Listener();
+            int port = FreeUdpPort();
+            _http.FailPathsEndingWith = "ClaimZoneInstanceForSpinUp";
+
+            await Assert.ThrowsAsync<SpinUpLookupUnavailableException>(() => SpinUp(listener, 1, port));
+
+            Assert.Empty(_processes.GetZoneServerProcesses());
+            AssertNoRowWasCleanedUp();
+
+            _http.FailPathsEndingWith = null;
+            await SpinUp(listener, 1, port);
+
+            Assert.Single(_processes.GetZoneServerProcesses());
         }
 
         [Fact]
@@ -568,6 +615,9 @@ namespace OWSTests.InstanceLauncher
 
             public string FailPathsEndingWith { get; set; }
 
+            //Answers ClaimZoneInstanceForSpinUp as for a row that went stale.
+            public bool RefuseClaims { get; set; }
+
             public List<string> Calls
             {
                 get
@@ -599,6 +649,14 @@ namespace OWSTests.InstanceLauncher
                     return new HttpResponseMessage(HttpStatusCode.OK)
                     {
                         Content = new StringContent(JsonSerializer.Serialize(row ?? new { MapInstanceID = 0 }), Encoding.UTF8, "application/json")
+                    };
+                }
+
+                if (RefuseClaims && path.EndsWith("ClaimZoneInstanceForSpinUp"))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"Success\":false,\"ErrorMessage\":\"stale\"}", Encoding.UTF8, "application/json")
                     };
                 }
 

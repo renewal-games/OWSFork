@@ -337,7 +337,20 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 		VALUES (@CustomerGUID, @WorldServerID, @MapID, @Port, 1, @PlayerGroupID, NOW())
 		RETURNING mapinstanceid";
 
-		public static readonly string GetAllInactiveMapInstances = @"SELECT MapInstanceID
+		//How long a MapInstances row may go without an update before CleanUpInstances deletes it.
+		public const int StaleMapInstanceMinutes = 2;
+
+		//Run just before a launcher starts the server of a new instance: restarts the row's stale timer, so a command that
+		//was handled late still leaves the server the full limit to boot. Changes nothing when the row is already stale,
+		//is shutting down (Status 3) or already has a reporting server (Status 2).
+		public static readonly string ClaimMapInstanceForSpinUp = @"UPDATE MapInstances
+				SET LastUpdateFromServer = NOW()
+				WHERE CustomerGUID = @CustomerGUID
+				  AND MapInstanceID = @MapInstanceID
+				  AND Status = 1
+				  AND LastUpdateFromServer >= NOW() - @StaleMapInstanceMinutes * INTERVAL '1 minute'";
+
+		public static readonly string GetAllInactiveMapInstances =@"SELECT MapInstanceID
                 FROM MapInstances
                 WHERE LastUpdateFromServer < CURRENT_TIMESTAMP - (@MapMinutes || ' minutes')::INTERVAL AND CustomerGUID = @CustomerGUID";
 

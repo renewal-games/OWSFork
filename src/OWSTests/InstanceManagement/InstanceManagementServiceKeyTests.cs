@@ -153,14 +153,27 @@ namespace OWSTests.InstanceManagement
         }
 
         //Takes a bare ID, so unlike the endpoints above it needs a real body to get as far as the key check.
-        [Fact]
-        public async Task GetZoneInstanceForSpinUp_WithoutServiceKey_IsUnauthorized()
+        [Theory]
+        [InlineData("api/Instance/GetZoneInstanceForSpinUp")]
+        [InlineData("api/Instance/ClaimZoneInstanceForSpinUp")]
+        public async Task SpinUpCheck_WithoutServiceKey_IsUnauthorized(string path)
         {
             using HttpClient client = _host.CreateClient();
 
-            using HttpResponseMessage response = await client.PostAsJsonAsync("api/Instance/GetZoneInstanceForSpinUp", 1);
+            using HttpResponseMessage response = await client.PostAsJsonAsync(path, 1);
 
             Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        [PostgresFact]
+        public async Task ClaimZoneInstanceForSpinUp_UnknownInstance_IsRefused()
+        {
+            using HttpClient client = _host.CreateClient(InstanceManagementHost.ServiceKey);
+
+            using HttpResponseMessage response = await client.PostAsJsonAsync("api/Instance/ClaimZoneInstanceForSpinUp", 999999);
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.False((await response.Content.ReadFromJsonAsync<SuccessAndErrorMessage>()).Success);
         }
 
         [PostgresFact]
