@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Dapper;
 using Grpc.Core;
 using GuildServiceApp.Protos;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using OWSCharacterPersistence.Requests.Characters;
@@ -13,6 +14,7 @@ using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Implementations.Postgres;
 using OWSGuild.Service;
+using OWSPublicAPI.Requests.Users;
 using OWSShared.Grpc;
 using OWSShared.Implementations;
 using OWSShared.Options;
@@ -1045,6 +1047,144 @@ namespace OWSTests.Database
             Assert.Empty(outsider.GuildBank.GuildCurrentStoredItems);
         }
 
+        /// <summary>
+        /// A character as creation leaves it: the real CreateCharacterRequest and addsamsaracharacter, which seed a bag and
+        /// set bIsNewCharacter. Its first login builds a new bag and saves it over that one unread, so until the flag is
+        /// cleared a withdrawal would be lost and a deposit of the seeded items would mint them. Both are refused, then work.
+        /// </summary>
+        [PostgresFact]
+        public async Task CreatedCharacter_CannotTransferBeforeItsFirstLogin_AndCanAfterIt()
+        {
+            const string arrows = "Item.Id.Equipment.Ammo.Arrow.Bronze";
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            await AddColumnsCreationWrites(connectionString);
+            var world = await World.Create(connectionString);
+            await world.CreateThroughPublicApi("Fresh", "Wanderer", accountOf: "A");
+            await world.JoinG("Fresh");
+            await world.SelectCharacter("Fresh");
+            await world.Store(Potion, 10);
+            Assert.Equal(50, await world.InBag("Fresh", arrows));
+
+            var withdraw = await Assert.ThrowsAsync<RpcException>(() => world.Send("Fresh", deposit: false, Potion, 3));
+            var deposit = await Assert.ThrowsAsync<RpcException>(() => world.Send("Fresh", deposit: true, arrows, 20));
+
+            Assert.Equal(StatusCode.FailedPrecondition, withdraw.StatusCode);
+            Assert.Equal(StatusCode.FailedPrecondition, deposit.StatusCode);
+            Assert.Contains("Enter the world once", withdraw.Status.Detail);
+            Assert.Contains("Enter the world once", deposit.Status.Detail);
+            Assert.Equal((0, 50), (await world.InBag("Fresh", Potion), await world.InBag("Fresh", arrows)));
+            Assert.Equal((10, 0), (await world.Stored(Potion), await world.Stored(arrows)));
+            Assert.Null(await world.OwnerToken("Fresh"));
+
+            // The first login: the zone server claims the character, clears the flag, saves the bag it built, and logs out.
+            Guid token = await world.Claim("Fresh");
+            Assert.Equal("", await world.CharactersRepository().AddOrUpdateOwnedCustomCharacterData(world.Customer,
+                new AddOrUpdateCustomCharacterData
+                {
+                    CharacterName = "Fresh",
+                    CustomFieldName = "CharacterPersistentData",
+                    FieldValue = "{\"loginSlotIndex\":0,\"bIsNewCharacter\":false}"
+                }, token) ?? "");
+            var built = new List<UpdateCharacterInventory> { new UpdateCharacterInventory { ItemIDTag = arrows, Quantity = 30, InSlotNumber = 0, CustomData = "" } };
+            UpdateCharacterInventoryResponse save = await world.InventorySave("Fresh", built, await world.Revision("Fresh"),
+                new EconomyOptions(), token).Handle();
+            Assert.True(save.Success, save.ErrorMessage);
+            await world.EndSession("Fresh", token);
+
+            await world.Send("Fresh", deposit: false, Potion, 3);
+            await world.Send("Fresh", deposit: true, arrows, 20);
+
+            Assert.Equal((3, 10), (await world.InBag("Fresh", Potion), await world.InBag("Fresh", arrows)));
+            Assert.Equal((7, 20), (await world.Stored(Potion), await world.Stored(arrows)));
+        }
+
+        /// <summary>
+        /// The flag is read as the zone server reads it: the key in any case, and data that is missing the flag or cannot
+        /// be read is a character whose stored bag loads, so it keeps its storage.
+        /// </summary>
+        [PostgresTheory]
+        [InlineData("{\"bIsNewCharacter\":true}", true)]
+        [InlineData("{\"classTag\":\"x\",\"BIsNewCharacter\":true}", true)]
+        [InlineData("{\"bIsNewCharacter\":false}", false)]
+        [InlineData("{\"classTag\":\"x\"}", false)]
+        [InlineData("[true]", false)]
+        [InlineData("not json", false)]
+        public async Task Withdraw_IsRefusedOnlyWhileTheStoredDataMarksANewCharacter(string persistentData, bool refused)
+        {
+            var world = await World.Create(_databases);
+            await world.Store(Potion, 10);
+            await world.Execute(@"INSERT INTO CustomCharacterData (CustomerGUID, CharacterID, CustomFieldName, FieldValue)
+                VALUES (@Customer, @CharacterID, 'CharacterPersistentData', @Data)", new { Data = persistentData }, "A");
+
+            Exception error = await Record.ExceptionAsync(() => world.Send("A", deposit: false, Potion, 3));
+
+            Assert.Equal(refused ? StatusCode.FailedPrecondition : null, (error as RpcException)?.StatusCode);
+            Assert.Equal(refused, error != null);
+            Assert.Equal(refused ? (0, 10) : (3, 7), (await world.InBag("A", Potion), await world.Stored(Potion)));
+        }
+
+        /// <summary>
+        /// B's registration waits on the guild row behind A's deposit, and B is removed from the guild meanwhile. Neither
+        /// the snapshot nor the stream may then show B the storage A's deposit left.
+        /// </summary>
+        [PostgresFact]
+        public async Task RegisterGuild_RacingTheMembersRemoval_DeliversNoStorage()
+        {
+            var world = await World.Create(_databases);
+            await world.PutInBag("A", Potion, 7, slot: 0);
+            using var cancel = new CancellationTokenSource();
+            var stream = new RecordingStream();
+            Task deposit = null;
+            Task<GuildStorageSnapshot> snapshot = null;
+            Task registration = null;
+
+            await world.WhileGuildIsLocked(async waiting =>
+            {
+                deposit = world.Send("A", deposit: true, Potion, 5);
+                await waiting(1);
+                snapshot = world.Repository.GetSnapshotForCharacter(world.Caller("B"));
+                registration = world.Service().RegisterGuild(
+                    new GuildRegister { CustomerGuid = world.Customer.ToString(), UserId = "B", UserName = "B" },
+                    stream, world.Context("B", cancel.Token));
+                await waiting(3);
+                await world.LeaveGuild("B");
+            });
+            await deposit;
+
+            Assert.Null(await snapshot);
+
+            // Another message to B's stream: it is still open, and nothing it was sent carries storage.
+            var ask = new GuildToSend { CustomerGuid = world.Customer.ToString(), GuildAction = GuildAction.MessageTypeAsk };
+            ask.GuildMembers.Add(new GuildMemberInfo { CharName = "A" });
+            ask.GuildMembers.Add(new GuildMemberInfo { CharName = "B" });
+            await world.Service().SendGuildMsg(ask, world.Context("A"));
+            List<GuildToSend> written = await stream.WaitFor(1);
+            Assert.False(registration.IsCompleted);
+            cancel.Cancel();
+            await registration.WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal(GuildAction.MessageTypeAsk, Assert.Single(written).GuildAction);
+            Assert.Equal(5, await world.Stored(Potion));
+        }
+
+        /// <summary>
+        /// addsamsaracharacter uses every column of setup.sql's Characters, Class and CharInventory, and the migrations rebuild
+        /// those tables with fewer. Adds what is missing, so the function that creates characters can run.
+        /// </summary>
+        private async Task AddColumnsCreationWrites(string connectionString)
+        {
+            const string columns = @"SELECT table_name || ' ADD COLUMN IF NOT EXISTS ' || column_name || ' ' || data_type
+                    || CASE WHEN numeric_precision IS NULL THEN '' ELSE ' DEFAULT 0' END
+                FROM information_schema.columns WHERE table_schema = 'public' AND table_name IN ('characters', 'class', 'charinventory')
+                  AND is_identity = 'NO' AND COALESCE(column_default, '') NOT LIKE 'nextval%'";
+            await using var setup = new NpgsqlConnection(_databases.ConnectionString(SchemaSource.SetupSql));
+            await using var migrated = new NpgsqlConnection(connectionString);
+            foreach (string column in await setup.QueryAsync<string>(columns))
+            {
+                await migrated.ExecuteAsync("ALTER TABLE " + column);
+            }
+        }
+
         /// <summary>One customer's accounts, characters, guilds and bags in the shared migrated database.</summary>
         private sealed class World
         {
@@ -1066,9 +1206,11 @@ namespace OWSTests.Database
             public Microsoft.Extensions.Options.IOptions<StorageOptions> Options { get; }
             public GuildStorageRepository Repository { get; }
 
-            public static async Task<World> Create(PostgresTestDatabases databases)
+            public static Task<World> Create(PostgresTestDatabases databases) => Create(databases.ConnectionString(SchemaSource.Migrated));
+
+            public static async Task<World> Create(string connectionString)
             {
-                var world = new World(databases.ConnectionString(SchemaSource.Migrated));
+                var world = new World(connectionString);
                 await using var connection = new NpgsqlConnection(world._connectionString);
                 var args = new { world.Customer, world.G, world.H, Suffix = world.Customer.ToString("N") };
 
@@ -1126,6 +1268,30 @@ namespace OWSTests.Database
                 _characters[name] = (characterID, userGUID, sessionGUID, inventoryID);
             }
 
+            /// <summary>A new character of <paramref name="className"/>, made by PublicAPI's CreateCharacter on that account's session.</summary>
+            public async Task CreateThroughPublicApi(string name, string className, string accountOf)
+            {
+                await using var connection = new NpgsqlConnection(_connectionString);
+                await connection.ExecuteAsync(@"INSERT INTO Class (CustomerGUID, ClassName, StartingMapName, X, Y, Z)
+                    VALUES (@Customer, @ClassName, 'TestMap', 0, 0, 0)", new { Customer, ClassName = className });
+                var request = new CreateCharacterRequest
+                {
+                    UserSessionGUID = _characters[accountOf].SessionGUID,
+                    CharacterName = name,
+                    ClassName = className,
+                    InitialPersistentData = "{\"loginSlotIndex\":0,\"bIsNewCharacter\":false}"
+                };
+                request.SetData(new UsersRepository(Options, NullLogger<UsersRepository>.Instance), new DefaultPublicAPIInputValidation(),
+                    new HeaderCustomerGUID { CustomerGUID = Customer });
+                var created = Assert.IsType<CreateCharacter>(Assert.IsType<OkObjectResult>(await request.Handle()).Value);
+                Assert.True(created.Success, created.ErrorMessage);
+                (int characterID, int inventoryID) = await connection.QuerySingleAsync<(int, int)>(@"
+                    SELECT C.CharacterID, I.CharInventoryID FROM Characters C
+                    INNER JOIN CharInventory I ON I.CustomerGUID = C.CustomerGUID AND I.CharacterID = C.CharacterID
+                    WHERE C.CustomerGUID = @Customer AND C.CharName = @Name", new { Customer, Name = name });
+                _characters[name] = (characterID, _characters[accountOf].UserGUID, _characters[accountOf].SessionGUID, inventoryID);
+            }
+
             /// <summary>The player selects this character on the account's existing session.</summary>
             public async Task SelectCharacter(string character)
             {
@@ -1137,6 +1303,9 @@ namespace OWSTests.Database
             public Task JoinG(string character) => Execute(@"
                 INSERT INTO GuildMember (CustomerGUID, GuildID, CharacterID, GuildRank, GuildJoinedDate)
                 VALUES (@Customer, @GuildID, @CharacterID, 1, NOW())", new { GuildID = GuildIdG }, character);
+
+            public Task LeaveGuild(string character) => Execute(
+                "DELETE FROM GuildMember WHERE CustomerGUID = @Customer AND CharacterID = @CharacterID", null, character);
 
             /// <summary>Removes the character and the rows of it these tests create.</summary>
             public Task DeleteCharacter(string character) => Execute(@"

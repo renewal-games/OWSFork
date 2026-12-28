@@ -114,8 +114,10 @@ transfer for a character with more than one `CharInventory` row is refused with
 `multiple_inventories`, as the whole-bag saves refuse it: the bag loads every row's items, and a
 transfer works on one row, so it could fill a slot another row already uses.
 The owner row stays locked from the lease check to the commit, so a `CheckOwners` renewal cannot
-land in between; it waits and then reports the token as stale. The bag is the zone server's 100
-slots (`BagLayout`), not `CharInventory.InventorySize`, which still holds a legacy 16. A character
+land in between; it waits and then reports the token as stale. A transfer for a character that has not
+finished its first login (`bIsNewCharacter` in its `CharacterPersistentData`) is refused with
+`first_login_pending`: that login builds a new bag and saves it over the stored one. The bag is the zone
+server's 100 slots (`BagLayout`), not `CharInventory.InventorySize`, which still holds a legacy 16. A character
 restore is refused with `guild_storage_transfer` when the character made a transfer after the
 backup (`Characters.GuildStorageTransferSeq`), since putting its bag back would re-mint a deposit or
 erase a withdrawal. A `RegisterGuild` stream stays bound to the session that opened it: before

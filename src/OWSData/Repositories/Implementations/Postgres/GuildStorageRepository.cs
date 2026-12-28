@@ -5,6 +5,7 @@ using System.Data.Common;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Dapper;
 using Microsoft.Extensions.Options;
@@ -45,13 +46,21 @@ namespace OWSData.Repositories.Implementations.Postgres
                 FOR UPDATE OF G FOR SHARE OF GM";
 
         // The caller's own guild for a snapshot. FOR SHARE waits for a transfer holding the guild row, so the storage,
-        // version and members read after it all belong to one committed state.
+        // version and members read after it all belong to one committed state. The membership row is locked too: after a
+        // wait Postgres re-checks only the rows it locks, so a membership removed meanwhile would otherwise still pass and
+        // hand the guild's newer storage to someone who is no longer in it. Held, a removal waits for the snapshot. The
+        // guild comes first, as in LockMembership.
         private const string ShareOwnGuild = @"SELECT G.GuildID, G.GuildGuid, G.StorageVersion
                 FROM Characters C
                 INNER JOIN GuildMember GM ON GM.CustomerGUID = C.CustomerGUID AND GM.CharacterID = C.CharacterID
                 INNER JOIN Guild G ON G.CustomerGUID = GM.CustomerGUID AND G.GuildID = GM.GuildID
                 WHERE C.CustomerGUID = @CustomerGUID AND C.CharacterID = @CharacterID AND C.UserGUID = @UserGUID
-                FOR SHARE OF G";
+                FOR SHARE OF G, GM";
+
+        // What the game saves about a character as one JSON object; creation writes it in the transaction that adds the bag.
+        private const string GetPersistentData = @"SELECT FieldValue
+                FROM CustomCharacterData
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND CustomFieldName = 'CharacterPersistentData'";
 
         // The bag is slots 0 to BagLayout.BagSlots - 1, as the zone server lays it out; rows outside it (equipped items
         // at BagLayout.EquipmentSlotBase and up) are never taken or filled here. CharInventory.InventorySize is not read:
@@ -299,6 +308,16 @@ namespace OWSData.Repositories.Implementations.Postgres
                     return Fail("in_world");
                 }
 
+                // The bag creation wrote is a placeholder: the first login builds a new bag and saves it over this one
+                // without reading it. Items withdrawn before that would be lost, and deposited ones would be free.
+                string persistentData = await conn.ExecuteScalarAsync<string>(GetPersistentData, characterArgs,
+                    transaction: tx, commandType: CommandType.Text);
+                if (IsAwaitingFirstLogin(persistentData))
+                {
+                    await tx.RollbackAsync();
+                    return Fail("first_login_pending");
+                }
+
                 int? guildID = await conn.QuerySingleOrDefaultAsync<int?>(LockMembership,
                     new { CustomerGUID = customerGUID, CharacterID = characterID.Value, GuildGuid = guildGuid },
                     transaction: tx, commandType: CommandType.Text);
@@ -409,6 +428,31 @@ namespace OWSData.Repositories.Implementations.Postgres
             {
                 try { await tx.RollbackAsync(); } catch { /* connection already gone */ }
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// Whether the character has yet to finish its first login. Creation sets bIsNewCharacter (CreateCharacterRequest) and
+        /// the zone server clears it once it has built the character. Read as the zone server reads it: the key in any case,
+        /// and missing or unreadable data is not a new character, so its stored bag is the one that loads.
+        /// </summary>
+        private static bool IsAwaitingFirstLogin(string persistentData)
+        {
+            if (string.IsNullOrWhiteSpace(persistentData))
+            {
+                return false;
+            }
+
+            try
+            {
+                using JsonDocument data = JsonDocument.Parse(persistentData);
+                return data.RootElement.ValueKind == JsonValueKind.Object
+                    && data.RootElement.EnumerateObject().Any(p => p.Value.ValueKind == JsonValueKind.True
+                        && string.Equals(p.Name, "bIsNewCharacter", StringComparison.OrdinalIgnoreCase));
+            }
+            catch (JsonException)
+            {
+                return false;
             }
         }
 

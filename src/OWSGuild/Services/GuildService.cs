@@ -291,6 +291,8 @@ namespace OWSGuild.Service
                         "That guild_storage_transfer_id was already used for a different transfer or character."),
                     "in_world" => new Status(StatusCode.FailedPrecondition,
                         "Guild storage is not available while your character is in the world."),
+                    "first_login_pending" => new Status(StatusCode.FailedPrecondition,
+                        "Enter the world once with this character before using guild storage."),
                     "insufficient_items" => new Status(StatusCode.FailedPrecondition, "Your inventory does not hold those items."),
                     "item_locked" => new Status(StatusCode.FailedPrecondition, "Those items are locked. Unlock them first."),
                     "insufficient_storage" => new Status(StatusCode.FailedPrecondition, "Guild storage does not hold those items."),

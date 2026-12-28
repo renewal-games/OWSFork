@@ -150,6 +150,7 @@ namespace OWSTests.Guild
         [InlineData("inventory_full", StatusCode.FailedPrecondition)]
         [InlineData("bad_request", StatusCode.InvalidArgument)]
         [InlineData("in_world", StatusCode.FailedPrecondition)]
+        [InlineData("first_login_pending", StatusCode.FailedPrecondition)]
         [InlineData("transfer_id_reused", StatusCode.AlreadyExists)]
         [InlineData("bag_displaced", StatusCode.FailedPrecondition)]
         [InlineData("no_inventory", StatusCode.FailedPrecondition)]

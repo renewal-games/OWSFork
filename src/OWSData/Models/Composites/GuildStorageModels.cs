@@ -66,6 +66,7 @@ namespace OWSData.Models.Composites
         /// under that TransferID),
         /// "in_world" (a zone server may hold the character: its owner is live or handing over, it is on a map
         /// instance, or it sent a position in the last minute),
+        /// "first_login_pending" (the character was created but has not finished its first login, which replaces its bag),
         /// "not_member" (the character is not in the named guild),
         /// "no_inventory" (the character has no bag row),
         /// "multiple_inventories" (the character has more than one CharInventory row, which the bag saves refuse too),
