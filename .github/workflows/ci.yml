@@ -62,6 +62,9 @@ jobs:
           test "$PGDATA" = /var/lib/postgresql/data
         '
 
+    - name: Check off-box backup retention
+      run: bash ../scripts/hetzner/test-offbox-expiry.sh
+
     - name: Check local Compose service key forwarding
       env:
         OWS_SAMSARA_SERVICE_KEY: test

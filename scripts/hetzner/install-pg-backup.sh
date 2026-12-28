@@ -32,6 +32,8 @@ EOF
 fi
 chmod 600 "$settings"
 
+# First, and with its .sh: the backup and the log archive call it from their own folder.
+install -m 755 "$here/ows-remote-expire.sh" /usr/local/sbin/ows-remote-expire.sh
 install -m 755 "$here/ows-pg-backup.sh" /usr/local/sbin/ows-pg-backup
 install -m 755 "$here/ows-pg-restore-check.sh" /usr/local/sbin/ows-pg-restore-check
 install -m 755 "$here/ows-log-archive.sh" /usr/local/sbin/ows-log-archive
