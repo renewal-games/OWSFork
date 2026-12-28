@@ -787,7 +787,8 @@ rsync -r -e 'ssh -p 23 -i /root/.ssh/ows_backup_ed25519' $BOX:ows-logs/ /var/bac
 ```
 
 `-r` and not `-a`: the dumps get today as their file time, so this host keeps them another 14 days. Then set
-`OWS_BACKUP_REMOTE`, run the installer again, and restore the newest good dump by name (Restoring for real, below).
+`OWS_BACKUP_REMOTE` and run the installer again. [Recreate missing roles](#restoring-for-real), including
+`alloy_monitor`, before restoring the newest good dump by name.
 
 By hand, before and after a test session or a destructive host change:
 
@@ -806,9 +807,18 @@ when the counts should match; it fails if the restore fails or a table is missin
 
 ### Restoring for real
 
+Rehearse the chosen dump first and keep a copy outside `/var/backups/ows/` so backup retention can't remove
+it. The dump includes grants but omits cluster roles. The rehearsal skips grants (`--no-privileges`), so it
+can pass even when a missing role would roll back the live restore.
+
+Before stopping services, recreate any missing roles and memberships on the target. For a rebuilt host
+missing `alloy_monitor`, connect with `docker exec -it ows-hetzner-dev-database-1 psql -U postgres -d postgres`.
+Run `CREATE ROLE alloy_monitor LOGIN; GRANT pg_monitor TO alloy_monitor;` and use `\password alloy_monitor`
+to set the password from Alloy's `POSTGRES_MONITOR_DSN`. Exit with `\q`. The block checks for this role
+before shutdown. Omit that check only if the source never used the role and the dump has no grants to it.
+
 Drain game traffic, pause deployments and external writers, and let any manual jobs finish. Leave Postgres
-running. Rehearse the chosen dump first and keep a copy outside `/var/backups/ows/` so backup retention
-can't remove it. Run the whole block as root in Bash. Save the printed lists and the rollback dump path.
+running. Run the whole block as root in Bash. Save the printed lists and the rollback dump path.
 
 ```bash
 (
@@ -816,6 +826,8 @@ set -eu
 cd /opt/owsfork/src
 read -r -p 'Absolute path of the dump to restore: ' dump
 test -s "$dump"
+docker exec ows-hetzner-dev-database-1 psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres \
+  -c "SELECT 'alloy_monitor'::regrole"
 dc() { docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml --profile admin "$@"; }
 apps=(owspublicapi owscharacterpersistence owsinstancemanagement owsglobaldata owschat owsparty owsmanagement)
 running=$(dc ps --services --status running "${apps[@]}")
@@ -859,10 +871,11 @@ them all before its first backup (Scheduled backups, above).
 Point-in-time recovery (WAL-G or pgBackRest) is not set up.
 
 **Test on a disposable host only.** Start the staff console and purge timer, leaving one app and the
-backup timer stopped. Use a dump with a changed test row and a grant to a role missing on the target.
-After the grant fails, check that the original row remains and all apps and timers are stopped. Reset
-the starting service state and repeat with a good dump. Check for the changed row and verify that only
-the originally running apps and timers resumed.
+backup timer stopped. Use a dump with a changed test row and a grant to `alloy_monitor`. On a fresh
+target missing that role, check that the block exits before stopping anything. Create the role as above.
+Try a dump with an additional grant to another missing role. After the grant fails, check that the original
+row remains and all apps and timers are stopped. Reset the starting service state and repeat with the
+first dump. Verify the changed row, the restored grant and that only the original apps and timers resumed.
 
 ### Log archive
 
