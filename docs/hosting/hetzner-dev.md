@@ -753,8 +753,14 @@ Postgres and RabbitMQ data are stored in named Docker volumes:
 ### Scheduled backups
 
 `ows-pg-backup.timer` runs `/usr/local/sbin/ows-pg-backup` hourly: a `pg_dump -Fc` of `openworldserver` into
-`/var/backups/ows/openworldserver-<UTC time>.dump`, checked with `pg_restore --list`, kept 14 days, and mirrored
-with `rsync --delete` to a Hetzner Storage Box. A failed run posts to the Discord webhook in the settings.
+`/var/backups/ows/openworldserver-<UTC time>.dump`, checked with `pg_restore --list`, kept 14 days, and copied
+with `rsync` to a Hetzner Storage Box. A failed run posts to the Discord webhook in the settings.
+
+The upload never deletes on the box, so an empty or rebuilt host can't remove older dumps. `ows-remote-expire.sh`
+then deletes a dump there only when the time in its name is more than `OWS_BACKUP_KEEP_DAYS` (14) days old, it is not
+one of the `OWS_BACKUP_REMOTE_KEEP_MIN` newest dumps on the box (default 24 per day kept: 336), and this host no longer
+has it. After an outage longer than 14 days, the old dumps go one by one as new hourly dumps arrive, over the next 14
+days.
 
 Install or update (from `/opt/owsfork`, as root):
 
@@ -768,7 +774,20 @@ Reachability off): `cat /root/.ssh/ows_backup_ed25519.pub | ssh -p 23 u123456@u1
 install-ssh-key`. Set `OWS_BACKUP_REMOTE` to `u123456@u123456.your-storagebox.de:ows-backups` and
 `OWS_BACKUP_DISCORD_WEBHOOK_URL`, then run the installer again. It enables the timer and takes the first
 backup (rsync creates the remote folder). `OWS_BACKUP_REMOTE=none` keeps dumps on this host only. Turn on the Storage Box's automatic
-snapshots too: `rsync --delete` mirrors this host, so a deletion here reaches the box on the next run.
+snapshots too: this host's key can delete on the box, and dumps of a wrong database replace the good ones over time.
+
+On a rebuilt or replacement host, fetch the old dumps and logs before anything else. After the first installer run and
+`install-ssh-key`, and before setting `OWS_BACKUP_REMOTE` and running the installer again:
+
+```bash
+install -d -m 700 /var/backups/ows /var/backups/ows-logs
+BOX=u123456@u123456.your-storagebox.de
+rsync -r -e 'ssh -p 23 -i /root/.ssh/ows_backup_ed25519' $BOX:ows-backups/ /var/backups/ows/
+rsync -r -e 'ssh -p 23 -i /root/.ssh/ows_backup_ed25519' $BOX:ows-logs/ /var/backups/ows-logs/
+```
+
+`-r` and not `-a`: the dumps get today as their file time, so this host keeps them another 14 days. Then set
+`OWS_BACKUP_REMOTE`, run the installer again, and restore the newest good dump by name (Restoring for real, below).
 
 By hand, before and after a test session or a destructive host change:
 
@@ -801,7 +820,8 @@ $DC start $APPS
 ```
 
 A dump on the Storage Box comes back with
-`rsync -e 'ssh -p 23 -i /root/.ssh/ows_backup_ed25519' <remote>/<file> /var/backups/ows/`.
+`rsync -e 'ssh -p 23 -i /root/.ssh/ows_backup_ed25519' <remote>/<file> /var/backups/ows/`. A rebuilt host fetches
+them all before its first backup (Scheduled backups, above).
 Point-in-time recovery (WAL-G or pgBackRest) is not set up.
 
 ### Log archive
@@ -809,9 +829,11 @@ Point-in-time recovery (WAL-G or pgBackRest) is not set up.
 Raw zone server logs, with their `SSEVENT` event lines, are kept 90 days (Loki keeps about 14). Each zone host
 uploads one zip per UTC day to `/var/backups/ows-logs/<host>/zone-logs-<host>-<yyyymmdd>.zip`; a log belongs to the
 day of its last write, so a day is uploaded once it is over. `ows-log-archive.timer` (daily, 18:00 UTC) runs
-`/usr/local/sbin/ows-log-archive`: it deletes zips whose day is more than 90 days old and mirrors the folder with
-`rsync --delete` to the backups' Storage Box, folder `ows-logs` (`OWS_LOG_ARCHIVE_REMOTE` overrides it). A failed run
-posts to the backup webhook. `install-pg-backup.sh` installs it with the backup.
+`/usr/local/sbin/ows-log-archive`: it deletes zips whose day is more than 90 days old and copies the folder with
+`rsync` to the backups' Storage Box, folder `ows-logs` (`OWS_LOG_ARCHIVE_REMOTE` overrides it). The copy expires like
+the dumps: zips more than 90 days old that this host no longer has, except the newest 90 over all zone hosts
+(`OWS_LOG_ARCHIVE_REMOTE_KEEP_MIN`). A failed run posts to the backup webhook. `install-pg-backup.sh` installs it with
+the backup.
 
 - Windows zone host (Julian's PC): `scripts\hetzner\Archive-ZoneLogs.ps1` zips every `*.log` in `C:\OWS\Logs` (zone
   servers, their `-backup-` copies, the launcher's daily log) by day, skips days already on the box, and uploads with
