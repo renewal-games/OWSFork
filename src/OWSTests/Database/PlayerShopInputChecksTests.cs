@@ -13,6 +13,9 @@ using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Implementations.Postgres;
 using OWSShared.Options;
 using OWSTests.CharacterPersistence;
+using Serilog;
+using Serilog.Core;
+using Serilog.Events;
 using Xunit;
 
 namespace OWSTests.Database
@@ -207,6 +210,66 @@ namespace OWSTests.Database
             Assert.Equal(0, await ShopCount(conn, s, s.OtherID));
         }
 
+        // Issue #529: only the one-open-shop index means account_cap. Other duplicates are a bad request, and the log
+        // names the constraint.
+        [PostgresTheory]
+        [InlineData("ListingIndex", "ux_playershopitems_shop_slot")]
+        [InlineData("InSlotNumber", "pk_charinventoryitems")]
+        public async Task CreateShop_WithADuplicateSlot_IsABadRequestAndNothingMoves(string duplicated, string constraint)
+        {
+            await using var conn = new NpgsqlConnection(ConnectionString);
+            Scenario s = await OpenShop(conn);
+            CharacterState otherBefore = await Character(conn, s, s.OtherID);
+            CreateShopInput input = ShopOf(s.OtherID, Guid.NewGuid());
+            if (duplicated == "ListingIndex")
+                input.Listings.AddRange(ShopOf(s.OtherID, Guid.NewGuid()).Listings);
+            else
+                input.PostEscrowInventory = Bag("Bow").Concat(Bag("Sword")).ToList();
+
+            PlayerShopResult result;
+            LogEvent[] logged;
+            using (var log = new CapturedLog())
+            {
+                result = await s.Shops.CreateShop(s.CustomerGUID, input);
+                logged = log.Events();
+            }
+
+            Assert.False(result.Success);
+            Assert.Equal("bad_request", result.ReasonCode);
+            Assert.Equal(otherBefore, await Character(conn, s, s.OtherID));
+            Assert.Equal(0, await ShopCount(conn, s, s.OtherID));
+            LogEvent warning = Assert.Single(logged, e => e.MessageTemplate.Text.StartsWith("create_shop_duplicate "));
+            Assert.Equal(constraint, Assert.IsType<ScalarValue>(warning.Properties["Constraint"]).Value);
+        }
+
+        [PostgresFact]
+        public async Task CreateShop_RacingAnotherOpenOnTheAccount_IsAnsweredAccountCap()
+        {
+            await using var conn = new NpgsqlConnection(ConnectionString);
+            Scenario s = await OpenShop(conn);
+            CharacterState otherBefore = await Character(conn, s, s.OtherID);
+
+            // The account's other shop is inserted but not committed: CreateShop's own count cannot see it, so the
+            // index has to refuse the second one.
+            await using var rival = new NpgsqlConnection(ConnectionString);
+            await rival.OpenAsync();
+            await using NpgsqlTransaction rivalTx = await rival.BeginTransactionAsync();
+            await rival.ExecuteAsync(@"INSERT INTO PlayerShops
+                (CustomerGUID, OwnerCharacterID, OwnerUserGUID, OwnerCharName, ShopName, ZoneName)
+                SELECT CustomerGUID, @BuyerID, UserGUID, 'Rival', 'Rival Shop', 'OtherMap' FROM Characters
+                WHERE CustomerGUID = @CustomerGUID AND CharacterID = @OtherID",
+                new { s.CustomerGUID, s.BuyerID, s.OtherID }, rivalTx);
+            Task<PlayerShopResult> create = s.Shops.CreateShop(s.CustomerGUID, ShopOf(s.OtherID, Guid.NewGuid()));
+            await WaitUntilBlockedBy(conn, rival.ProcessID, create);
+            await rivalTx.CommitAsync();
+
+            PlayerShopResult result = await create;
+            Assert.False(result.Success);
+            Assert.Equal("account_cap", result.ReasonCode);
+            Assert.Equal(otherBefore, await Character(conn, s, s.OtherID));
+            Assert.Equal(0, await ShopCount(conn, s, s.OtherID));
+        }
+
         [PostgresFact]
         public async Task CloseShop_WithAnEmptyOperationId_IsRefused()
         {
@@ -365,6 +428,43 @@ namespace OWSTests.Database
             Assert.Equal(ownerBefore, await Character(conn, s, s.OwnerID));
             Assert.Equal(buyerBefore, await Character(conn, s, s.BuyerID));
             Assert.Equal(otherBefore, await Character(conn, s, s.OtherID));
+        }
+
+        // Without this the race test could pass on CreateShop's own open-shop count and never reach the index.
+        private static async Task WaitUntilBlockedBy(NpgsqlConnection conn, int blockerPid, Task blocked)
+        {
+            for (int attempt = 0; attempt < 200; attempt++)
+            {
+                Assert.False(blocked.IsCompleted, "CreateShop finished while the other open was still uncommitted.");
+                if (await conn.ExecuteScalarAsync<bool>(@"SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                        WHERE datname = current_database() AND @BlockerPid = ANY(pg_blocking_pids(pid)))",
+                        new { BlockerPid = blockerPid }))
+                    return;
+                await Task.Delay(50);
+            }
+            throw new TimeoutException("CreateShop never waited on the other open.");
+        }
+
+        // Swaps the static logger. Every other test that replaces it is in this collection or in a non-parallel one.
+        // Tests of other collections can log meanwhile, so look for the event, not for an otherwise empty log.
+        private sealed class CapturedLog : ILogEventSink, IDisposable
+        {
+            private readonly ILogger _previous = Log.Logger;
+            private readonly List<LogEvent> _events = new();
+
+            public CapturedLog() => Log.Logger = new LoggerConfiguration().WriteTo.Sink(this).CreateLogger();
+
+            public void Emit(LogEvent logEvent)
+            {
+                lock (_events) _events.Add(logEvent);
+            }
+
+            public LogEvent[] Events()
+            {
+                lock (_events) return _events.ToArray();
+            }
+
+            public void Dispose() => Log.Logger = _previous;
         }
 
         private sealed record CharacterState(int Gold, long Revision, string Items);
