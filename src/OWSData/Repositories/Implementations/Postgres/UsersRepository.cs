@@ -225,6 +225,11 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 parameters.Add("CharacterID", outputCharacterId);
+                await conn.ExecuteAsync(
+                    @"INSERT INTO CharInventory (CustomerGUID, CharacterID, InventoryName, InventorySize, InventoryWidth, InventoryHeight)
+                      VALUES (@CustomerGUID, @CharacterID, 'Bag', 16, 4, 4)",
+                    parameters,
+                    transaction: transaction);
                 await conn.ExecuteAsync(GenericQueries.AddDefaultCustomCharacterData,
                     parameters,
                     transaction: transaction,
