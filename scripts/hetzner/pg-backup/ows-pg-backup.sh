@@ -4,7 +4,9 @@
 # Run by ows-pg-backup.timer (hourly); run it by hand before and after a test session.
 # Settings: /etc/default/ows-pg-backup (see install-pg-backup.sh).
 set -euo pipefail
-if [ -f /etc/default/ows-pg-backup ]; then . /etc/default/ows-pg-backup; fi
+# OWS_BACKUP_SETTINGS names another settings file: test-offbox-expiry.sh must not pick up a real host's remote.
+settings="${OWS_BACKUP_SETTINGS:-/etc/default/ows-pg-backup}"
+if [ -f "$settings" ]; then . "$settings"; fi
 
 CONTAINER="${OWS_DB_CONTAINER:-ows-hetzner-dev-database-1}"
 DB="${OWS_DB_NAME:-openworldserver}"

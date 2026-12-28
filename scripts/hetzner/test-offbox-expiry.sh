@@ -1,22 +1,41 @@
 #!/usr/bin/env bash
 # Checks what ows-pg-backup and ows-log-archive leave on the off-box copy. Needs bash and rsync: a local folder stands
-# in for the Storage Box and docker is a stub. CI runs it.
+# in for the Storage Box and docker is a stub. CI runs it. Safe on a configured backup host: the scripts read an empty
+# settings file instead of the installed one, and the stubs refuse any dump folder or remote outside the test's own.
 set -euo pipefail
 export LC_ALL=C # ls and sort must agree on order
 here="$(cd "$(dirname "$0")" && pwd)/pg-backup"
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 
+export TEST_ROOT="$root" REAL_RSYNC="$(command -v rsync)"
+export OWS_BACKUP_SETTINGS="$root/settings"
+: > "$OWS_BACKUP_SETTINGS"
+unset OWS_BACKUP_DISCORD_WEBHOOK_URL
+
 mkdir "$root/bin"
+# OWS_BACKUP_DIR is exported, so the stub sees the folder the script uses, even one its settings changed.
 cat > "$root/bin/docker" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$OWS_BACKUP_DIR" != "$TEST_ROOT"/* ]]; then echo "refused: dump into $OWS_BACKUP_DIR" >&2; exit 1; fi
 case "$*" in
   *pg_dump*) echo dump ;;
   *pg_restore*) cat > /dev/null ;;
   *) echo "unexpected docker call: $*" >&2; exit 1 ;;
 esac
 EOF
-chmod +x "$root/bin/docker"
+# The remote is the last argument of every rsync call the scripts make.
+cat > "$root/bin/rsync" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${!#}" != "$TEST_ROOT"/* ]]; then echo "refused: rsync to ${!#}" >&2; exit 1; fi
+exec "$REAL_RSYNC" "$@"
+EOF
+cat > "$root/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+echo "refused: curl" >&2
+exit 1
+EOF
+chmod +x "$root/bin/docker" "$root/bin/rsync" "$root/bin/curl"
 export PATH="$root/bin:$PATH"
 
 # Each check starts with an empty host and an empty remote.

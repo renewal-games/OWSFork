@@ -5,7 +5,9 @@
 # (scripts/hetzner/Archive-ZoneLogs.ps1 on Windows). Run by ows-log-archive.timer (daily).
 # Settings: /etc/default/ows-pg-backup; the remote defaults to the backups' Storage Box, folder ows-logs.
 set -euo pipefail
-if [ -f /etc/default/ows-pg-backup ]; then . /etc/default/ows-pg-backup; fi
+# OWS_BACKUP_SETTINGS names another settings file: test-offbox-expiry.sh must not pick up a real host's remote.
+settings="${OWS_BACKUP_SETTINGS:-/etc/default/ows-pg-backup}"
+if [ -f "$settings" ]; then . "$settings"; fi
 
 DIR="${OWS_LOG_ARCHIVE_DIR:-/var/backups/ows-logs}"
 KEEP_DAYS="${OWS_LOG_ARCHIVE_KEEP_DAYS:-90}"
