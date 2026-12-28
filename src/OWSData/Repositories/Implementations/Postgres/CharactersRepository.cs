@@ -436,7 +436,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 parameters.Add("@CharacterMinutes", 1); // TODO Add Configuration Parameter
                 // LastAccess can predate the join. Allow time for zone startup, map loading and the first save.
                 parameters.Add("@ReservationMinutes", 3);
-                parameters.Add("@MapMinutes", 2); // TODO Add Configuration Parameter
+                parameters.Add("@MapMinutes", PostgresQueries.StaleMapInstanceMinutes); // TODO Add Configuration Parameter
 
                 await transaction.ExecuteAsync(PostgresQueries.RemoveCharactersFromAllInactiveInstances,
                     parameters,

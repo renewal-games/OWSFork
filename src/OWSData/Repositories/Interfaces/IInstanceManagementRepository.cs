@@ -14,6 +14,10 @@ namespace OWSData.Repositories.Interfaces
         //Returns null when this customer has no such row, and throws when the lookup fails, so a caller can tell the two apart.
         Task<GetServerInstanceFromPort> GetZoneInstanceForSpinUp(Guid customerGUID, int zoneInstanceId);
 
+        //Restarts the stale timer of a row whose server is about to be started. Returns false, changing nothing, unless the row
+        //is still waiting for its server (status 1) and not stale yet. Throws when the update fails, so a caller can tell the two apart.
+        Task<bool> ClaimZoneInstanceForSpinUp(Guid customerGUID, int zoneInstanceId);
+
         Task<GetServerInstanceFromPort> GetServerInstanceFromPort(Guid customerGUID, string serverIP, int port);
         Task<IEnumerable<GetZoneInstancesForWorldServer>> GetZoneInstancesForWorldServer(Guid customerGUID, int worldServerID);
 
