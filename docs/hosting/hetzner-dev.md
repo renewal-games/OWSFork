@@ -753,8 +753,9 @@ Postgres and RabbitMQ data are stored in named Docker volumes:
 ### Scheduled backups
 
 `ows-pg-backup.timer` runs `/usr/local/sbin/ows-pg-backup` hourly: a `pg_dump -Fc` of `openworldserver` into
-`/var/backups/ows/openworldserver-<UTC time>.dump`, checked with `pg_restore --list`, kept 14 days, and copied
-with `rsync` to a Hetzner Storage Box. A failed run posts to the Discord webhook in the settings.
+`/var/backups/ows/openworldserver-<UTC time>.dump`, read back in full with `pg_restore --file=/dev/null` (a cut-off
+dump fails), kept 14 days, and copied with `rsync` to a Hetzner Storage Box. A failed run posts to the Discord
+webhook in the settings.
 
 The upload never deletes on the box, so an empty or rebuilt host can't remove older dumps. `ows-remote-expire.sh`
 then deletes a dump there only when the time in its name is more than `OWS_BACKUP_KEEP_DAYS` (14) days old, it is not
@@ -801,7 +802,7 @@ systemctl list-timers ows-pg-backup.timer   # next run
 
 `ows-pg-restore-check [dump]` restores a dump (default: the newest) into a throwaway container of the same
 image with no network, and prints every table's row count next to the live count. Run it right after a backup,
-when the counts should match; it fails if the restore fails or a table is missing:
+when the counts should match; it fails if the restore or a count fails, or a table is missing:
 `ows-pg-backup && ows-pg-restore-check`.
 
 ### Restoring for real

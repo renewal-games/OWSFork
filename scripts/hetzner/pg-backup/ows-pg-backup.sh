@@ -40,9 +40,10 @@ mkdir -p "$DIR"
 chmod 700 "$DIR"
 out="$DIR/openworldserver-$(date -u +%Y%m%dT%H%M%SZ).dump"
 
-# A dump only gets its final name once pg_restore can read its table of contents (a truncated archive fails).
+# A dump only gets its final name once pg_restore has read all of it. --list isn't enough: it reads only the table of
+# contents at the front, so it accepts a dump cut off in its data. Whether it restores is ows-pg-restore-check's job.
 docker exec "$CONTAINER" pg_dump -U postgres -Fc "$DB" > "$out.partial"
-docker exec -i "$CONTAINER" pg_restore --list < "$out.partial" > /dev/null
+docker exec -i "$CONTAINER" pg_restore --file=/dev/null < "$out.partial"
 mv "$out.partial" "$out"
 
 find "$DIR" -name 'openworldserver-*.dump' -mtime +"$KEEP_DAYS" -delete
