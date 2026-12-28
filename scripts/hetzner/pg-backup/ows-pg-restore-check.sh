@@ -3,10 +3,12 @@
 # every table's row count with the live database. Run it right after a backup for matching counts.
 # Usage: ows-pg-restore-check.sh [dump]   (default: the newest dump in OWS_BACKUP_DIR)
 # Usage: ows-pg-restore-check.sh --compare-container NAME   (fail on any difference)
-# Default mode exits 1 if the restore fails or a live table is missing from the restore.
+# Default mode fails if the restore or a row count fails, or a live table is missing from the restore.
 set -euo pipefail
 export LC_ALL=C # sort and join must agree on order
-if [ -f /etc/default/ows-pg-backup ]; then . /etc/default/ows-pg-backup; fi
+# OWS_BACKUP_SETTINGS names another settings file: test-backup-checks.sh must not read a real host's settings.
+settings="${OWS_BACKUP_SETTINGS:-/etc/default/ows-pg-backup}"
+if [ -f "$settings" ]; then . "$settings"; fi
 
 CONTAINER="${OWS_DB_CONTAINER:-ows-hetzner-dev-database-1}"
 DB="${OWS_DB_NAME:-openworldserver}"
@@ -45,8 +47,9 @@ dump="${1:-$(ls -1t "$DIR"/openworldserver-*.dump 2>/dev/null | head -1)}"
 
 image="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER")"
 scratch="ows-restore-check-$$"
+tmp="$(mktemp -d)"
+trap 'docker rm -f "$scratch" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 docker run -d --rm --name "$scratch" --network none -e POSTGRES_PASSWORD=restorecheck "$image" >/dev/null
-trap 'docker rm -f "$scratch" >/dev/null 2>&1 || true' EXIT
 
 # The image runs setup.sql on a temporary server first; wait for the real one.
 for _ in $(seq 1 120); do
@@ -61,9 +64,13 @@ docker exec "$scratch" pg_isready -U postgres -q
 docker exec "$scratch" createdb -U postgres restorecheck
 docker exec -i "$scratch" pg_restore -U postgres --no-owner --no-privileges --exit-on-error -d restorecheck < "$dump"
 
+# Counts go to files first: set -e and pipefail don't see a failure inside <(...).
+counts "$CONTAINER" "$DB" > "$tmp/live"
+counts "$scratch" restorecheck > "$tmp/restored"
+
 echo "dump: $dump"
 printf '%-50s %10s %10s\n' table live restored
-join -a 1 -a 2 -e MISSING -o 0,1.2,2.2 <(counts "$CONTAINER" "$DB") <(counts "$scratch" restorecheck) \
+join -a 1 -a 2 -e MISSING -o 0,1.2,2.2 "$tmp/live" "$tmp/restored" \
   | awk '{ flag = ($2 != $3) ? "  <- differs" : ""; printf "%-50s %10s %10s%s\n", $1, $2, $3, flag; if ($3 == "MISSING") missing = 1 }
          END { exit missing }'
 echo "restore check ok"
