@@ -36,6 +36,52 @@ namespace OWSTests.Database
         [PostgresTheory]
         [InlineData(SchemaSource.SetupSql)]
         [InlineData(SchemaSource.Migrated)]
+        public async Task Join_SkipsAStaleStartingInstanceButKeepsItsPortReserved(SchemaSource source)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            int mapID = await SeedMap(source, customerGUID, ZoneName);
+            int worldServerID = await SeedWorldServer(source, customerGUID, "NOW()");
+            int staleID = await SeedMapInstance(source, customerGUID, mapID, worldServerID, 7778, StartingStatus, ageMinutes: 3);
+            await SeedCharacter(source, customerGUID, "Joiner");
+
+            // Keep the row visible to the join even if its background cleanup tries to delete it first.
+            await using NpgsqlConnection connection = Connection(source);
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await connection.QuerySingleAsync<int>(
+                "SELECT MapInstanceID FROM MapInstances WHERE CustomerGUID = @CustomerGUID AND MapInstanceID = @MapInstanceID FOR SHARE",
+                new { CustomerGUID = customerGUID, MapInstanceID = staleID }, transaction);
+
+            JoinMapByCharName result = await Characters(source).JoinMapByCharName(customerGUID, "Joiner", ZoneName, playerGroupType: 0);
+
+            Assert.True(result.Success, result.ErrorMessage);
+            Assert.True(result.NeedToStartupMap);
+            Assert.NotEqual(staleID, result.MapInstanceID);
+            Assert.Equal(7779, result.Port);
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task Join_ReusesARecentStartingInstance(SchemaSource source)
+        {
+            Guid customerGUID = Guid.NewGuid();
+            int mapID = await SeedMap(source, customerGUID, ZoneName);
+            int worldServerID = await SeedWorldServer(source, customerGUID, "NOW()");
+            int instanceID = await SeedMapInstance(source, customerGUID, mapID, worldServerID, 7778, StartingStatus, ageMinutes: 1);
+            await SeedCharacter(source, customerGUID, "Joiner");
+
+            JoinMapByCharName result = await Characters(source).JoinMapByCharName(customerGUID, "Joiner", ZoneName, playerGroupType: 0);
+
+            Assert.True(result.Success, result.ErrorMessage);
+            Assert.False(result.NeedToStartupMap);
+            Assert.Equal(instanceID, result.MapInstanceID);
+            Assert.Equal(7778, result.Port);
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.SetupSql)]
+        [InlineData(SchemaSource.Migrated)]
         public async Task SpinUp_SkipsALauncherWhoseHeartbeatStopped(SchemaSource source)
         {
             Guid customerGUID = Guid.NewGuid();
@@ -320,14 +366,14 @@ namespace OWSTests.Database
                 new { CustomerGUID = customerGUID, ServerRegion = ServerRegions.Default });
         }
 
-        private async Task<int> SeedMapInstance(SchemaSource source, Guid customerGUID, int mapID, int worldServerID, int port, int status)
+        private async Task<int> SeedMapInstance(SchemaSource source, Guid customerGUID, int mapID, int worldServerID, int port, int status, int ageMinutes = 0)
         {
             await using NpgsqlConnection connection = Connection(source);
             return await connection.ExecuteScalarAsync<int>(
                 @"INSERT INTO MapInstances (CustomerGUID, WorldServerID, MapID, Port, Status, LastUpdateFromServer)
-                  VALUES (@CustomerGUID, @WorldServerID, @MapID, @Port, @Status, NOW())
+                  VALUES (@CustomerGUID, @WorldServerID, @MapID, @Port, @Status, NOW() - @AgeMinutes * INTERVAL '1 minute')
                   RETURNING MapInstanceID",
-                new { CustomerGUID = customerGUID, WorldServerID = worldServerID, MapID = mapID, Port = port, Status = status });
+                new { CustomerGUID = customerGUID, WorldServerID = worldServerID, MapID = mapID, Port = port, Status = status, AgeMinutes = ageMinutes });
         }
 
         private async Task<int> SeedCharacter(SchemaSource source, Guid customerGUID, string charName)
