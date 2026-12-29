@@ -21,8 +21,8 @@ using Xunit;
 namespace OWSTests.Database
 {
     /// <summary>
-    /// PurgeStressBots finds a bot's user_logout audit rows through the session in their Detail: the tag the login and
-    /// logout handlers write, or the session GUID that older rows hold. The rows of real players stay. The purge exists only
+    /// PurgeStressBots finds a bot's user_logout audit rows through the session in their Detail: the hash the login
+    /// and logout handlers write, or the session GUID that older rows hold. The rows of real players stay. The purge exists only
     /// in the migrated schema.
     /// </summary>
     public class StressBotPurgeAuditTests : IClassFixture<PostgresTestDatabases>
@@ -49,7 +49,7 @@ namespace OWSTests.Database
             Assert.Equal(new[] { (RealEmail, "user_login"), ("Real", "user_logout") }, await AuditRows());
         }
 
-        // A bot that logged in before the session tag and logged out after it, and one from before it altogether.
+        // A bot that logged in before the session hash and logged out after it, and one from before it altogether.
         [PostgresFact]
         public async Task Purge_MatchesOlderRowsBySessionGuid()
         {
@@ -67,21 +67,37 @@ namespace OWSTests.Database
             Assert.Empty(await AuditRows());
         }
 
-        [PostgresFact]
-        public async Task Purge_KeepsOtherPlayersLogoutsThatShareATag()
+        // The tag is 32 bits, so another player's session can have a bot's. The actor does not tell them apart: any expired
+        // session logs out as "unknown", and a player can have a bot's first name.
+        [PostgresTheory]
+        [InlineData("unknown")]
+        [InlineData("Stress")]
+        [InlineData("Headless")]
+        [InlineData("Real")]
+        public async Task Purge_KeepsAnotherPlayersLogoutThatSharesABotsTag(string actor)
         {
             await Register(BotEmail, "Stress");
             Guid bot = await Login(BotEmail);
-            // A refused bot login and anyone's logout without a session both carry the tag "none".
-            await Audit().Add(_customer.CustomerGUID, "publicapi", BotEmail, "user_login", "password",
-                new { result = "refused", session = GrpcSessionAuth.NoSessionTag });
-            await Logout(Guid.Empty);
-            // The tag is 32 bits, so a real player's session can have a bot's.
-            await Audit().Add(_customer.CustomerGUID, "publicapi", "Real", "user_logout", null, new { session = GrpcSessionAuth.SessionTag(bot) });
+            await Audit().Add(_customer.CustomerGUID, "publicapi", actor, "user_logout", null,
+                new { session = GrpcSessionAuth.SessionTag(bot), sessionHash = GrpcSessionAuth.SessionHash(Guid.NewGuid()) });
 
             await Purge();
 
-            Assert.Equal(new[] { ("unknown", "user_logout"), ("Real", "user_logout") }, await AuditRows());
+            Assert.Equal(new[] { (actor, "user_logout") }, await AuditRows());
+        }
+
+        // A refused bot login and anyone's logout without a session both carry the tag "none" and no hash.
+        [PostgresFact]
+        public async Task Purge_KeepsLogoutsWithoutASession()
+        {
+            await Register(BotEmail, "Stress");
+            await Audit().Add(_customer.CustomerGUID, "publicapi", BotEmail, "user_login", "password",
+                new { result = "refused", session = GrpcSessionAuth.NoSessionTag, sessionHash = GrpcSessionAuth.SessionHash(Guid.Empty) });
+            await Logout(Guid.Empty);
+
+            await Purge();
+
+            Assert.Equal(new[] { ("unknown", "user_logout") }, await AuditRows());
         }
 
         private string Db => _databases.ConnectionString(SchemaSource.Migrated);

@@ -89,7 +89,7 @@ namespace OWSPublicAPI.Requests.Users
             string session = GrpcSessionAuth.SessionTag(output.UserSessionGuid.GetValueOrDefault());
             Log.Information("user_login {Method} {Result} session {Session}", "password", result, session);
             await auditRepository.Add(customerGUID, "publicapi", email, "user_login", "password",
-                new { method = "password", result, session });
+                new { method = "password", result, session, sessionHash = GrpcSessionAuth.SessionHash(output.UserSessionGuid.GetValueOrDefault()) });
             return new OkObjectResult(output);
         }
     }

@@ -1,6 +1,7 @@
 -- Replaces AddStressBotPurge_2026-11-04's PurgeStressBots so that it still finds the bots' user_logout audit rows. Login
--- and logout rows now carry a tag of the session GUID ('session') instead of the GUID ('userSessionGuid'), which is a
--- bearer credential. Rows written before that keep the GUID, so both are matched. Nothing else changes.
+-- and logout rows now carry the SHA-256 of the session GUID ('sessionHash') instead of the GUID ('userSessionGuid'),
+-- which is a bearer credential. Rows written before that keep the GUID, so both are matched. The rows' 'session', the
+-- first 8 characters of the hash, is for people to read: 32 bits are too few to delete by. Nothing else changes.
 --
 -- PurgeStressBots removes the zone stress test's bot accounts and every row they own or wrote, in one transaction.
 -- The stress test seeds them before a run and purges them after it (ragna-remake
@@ -9,7 +10,7 @@
 -- Bot accounts: email @stressbots.invalid with first name Stress, and the legacy headless bots
 -- (ss_bot<N>@samsara.local, first name Headless, last name Bot<N>). Characters are selected by owner account only.
 -- Name-keyed rows match (CustomerGUID, lower name), as character names are unique per customer ignoring case.
--- Audit rows match a bot only where the actor or target is a character name, or by the bot's session GUID or its tag.
+-- Audit rows match a bot only where the actor or target is a character name, or by the bot's session GUID or its hash.
 -- Rows real players wrote stay: a whisper to a bot, a report about a bot. A party that keeps a real member keeps its
 -- row, and leadership passes to its lowest remaining CharacterID as RemoveCharacter does. There is no orphan or
 -- empty-party sweep; those touch other owners' rows. A real buyer's purchase in a bot's shop goes with the shop,
@@ -30,7 +31,7 @@ DECLARE
     _Bad   TEXT;
 BEGIN
     PERFORM set_config('client_min_messages', 'warning', true);
-    DROP TABLE IF EXISTS StressUsers, StressChars, StressSessions, StressSessionTags, StressShops, StressShopOps, StressParties;
+    DROP TABLE IF EXISTS StressUsers, StressChars, StressSessions, StressSessionHashes, StressShops, StressShopOps, StressParties;
 
     CREATE TEMP TABLE StressUsers ON COMMIT DROP AS
     SELECT U.CustomerGUID, U.UserGUID, LOWER(TRIM(U.Email)) AS Email, U.FirstName, U.Role
@@ -57,7 +58,7 @@ BEGIN
     END IF;
 
     -- The bots' sessions: the live ones, plus every one their password logins recorded in the audit log. A refused
-    -- login records the empty GUID or the tag 'none', which other accounts' logouts share.
+    -- login records the empty GUID, which other accounts' logouts share, or no hash.
     CREATE TEMP TABLE StressSessions ON COMMIT DROP AS
     SELECT S.CustomerGUID, S.UserSessionGUID::TEXT AS SessionGUID
     FROM UserSessions S
@@ -69,17 +70,17 @@ BEGIN
       AND (A.CustomerGUID, LOWER(TRIM(A.Actor))) IN (SELECT CustomerGUID, Email FROM StressUsers)
       AND SamsaraTryJsonb(A.Detail) ->> 'userSessionGuid' NOT IN ('', '00000000-0000-0000-0000-000000000000');
 
-    -- The same sessions as tags: GrpcSessionAuth.SessionTag, the first 8 hex characters of the SHA-256 of the GUID. A
-    -- session's login row can still hold the GUID while its logout row holds the tag.
-    CREATE TEMP TABLE StressSessionTags ON COMMIT DROP AS
-    SELECT S.CustomerGUID, LEFT(ENCODE(SHA256(CONVERT_TO(S.SessionGUID, 'UTF8')), 'hex'), 8) AS SessionTag
+    -- The same sessions as hashes: GrpcSessionAuth.SessionHash, the SHA-256 of the GUID in lowercase hex. A session's
+    -- login row can still hold the GUID while its logout row holds the hash.
+    CREATE TEMP TABLE StressSessionHashes ON COMMIT DROP AS
+    SELECT S.CustomerGUID, ENCODE(SHA256(CONVERT_TO(S.SessionGUID, 'UTF8')), 'hex') AS SessionHash
     FROM StressSessions S
     UNION
-    SELECT A.CustomerGUID, SamsaraTryJsonb(A.Detail) ->> 'session'
+    SELECT A.CustomerGUID, SamsaraTryJsonb(A.Detail) ->> 'sessionHash'
     FROM AuditLog A
     WHERE A.Action = 'user_login'
       AND (A.CustomerGUID, LOWER(TRIM(A.Actor))) IN (SELECT CustomerGUID, Email FROM StressUsers)
-      AND SamsaraTryJsonb(A.Detail) ->> 'session' NOT IN ('', 'none');
+      AND SamsaraTryJsonb(A.Detail) ->> 'sessionHash' <> '';
 
     CREATE TEMP TABLE StressShops ON COMMIT DROP AS
     SELECT S.PlayerShopID
@@ -177,9 +178,8 @@ BEGIN
                    AND (CustomerGUID, LOWER(ReporterName)) IN (SELECT CustomerGUID, CharName FROM StressChars))$q$],
         ['AccountSanctions', 'AccountSanctions', $q$DELETE FROM AccountSanctions WHERE UserGUID IN (SELECT UserGUID FROM StressUsers)$q$],
         -- user_login: Actor is the typed email. zone_join, trade_completed: Actor (and trade Target) are characters.
-        -- user_logout: the session GUID or tag in Detail ties it to the bot; Actor ("unknown" after an expired session)
-        -- and Target may not. A tag is only 32 bits, so a tagged row must also have an actor a bot's logout can have:
-        -- a row naming a real player stays even if its tag happens to equal a bot's.
+        -- user_logout: the session GUID or its hash in Detail ties it to the bot; Actor ("unknown" after an expired
+        -- session, for players too) and Target may not.
         ['AuditLog', 'AuditLog', $q$DELETE FROM AuditLog A
             WHERE (A.Action = 'user_login'
                    AND (A.CustomerGUID, LOWER(TRIM(A.Actor))) IN (SELECT CustomerGUID, Email FROM StressUsers))
@@ -191,9 +191,8 @@ BEGIN
                    AND (A.CustomerGUID, LOWER(SamsaraTryJsonb(A.Detail) ->> 'userSessionGuid'))
                        IN (SELECT CustomerGUID, SessionGUID FROM StressSessions))
                OR (A.Action = 'user_logout'
-                   AND A.Actor IN ('Stress', 'Headless', 'unknown')
-                   AND (A.CustomerGUID, SamsaraTryJsonb(A.Detail) ->> 'session')
-                       IN (SELECT CustomerGUID, SessionTag FROM StressSessionTags))$q$],
+                   AND (A.CustomerGUID, SamsaraTryJsonb(A.Detail) ->> 'sessionHash')
+                       IN (SELECT CustomerGUID, SessionHash FROM StressSessionHashes))$q$],
         ['Characters', 'Characters', $q$DELETE FROM Characters WHERE (CustomerGUID, CharacterID) IN (SELECT CustomerGUID, CharacterID FROM StressChars)$q$],
         ['LoginQueue', 'LoginQueue', $q$DELETE FROM LoginQueue WHERE UserGUID IN (SELECT UserGUID FROM StressUsers)$q$],
         ['LoginFailures', 'LoginFailures', $q$DELETE FROM LoginFailures

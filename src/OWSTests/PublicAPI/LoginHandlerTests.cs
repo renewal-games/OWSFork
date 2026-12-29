@@ -11,6 +11,7 @@ using OWSData.Repositories.Interfaces;
 using OWSPublicAPI.DTOs;
 using OWSPublicAPI.Requests.Users;
 using OWSPublicAPI.Services;
+using OWSShared.Grpc;
 using OWSShared.Interfaces;
 using OWSTests.Grpc;
 using Serilog.Events;
@@ -149,7 +150,7 @@ namespace OWSTests.PublicAPI
 
         // Every moderator can read the audit log, and the session GUID alone lets a caller act as the player.
         [Fact]
-        public async Task SuccessfulLoginsAndLogout_AuditOnlyTheSessionTag()
+        public async Task SuccessfulLoginsAndLogout_AuditTheSessionTagAndHash_NotTheGuid()
         {
             var env = new Env(banned: false);
 
@@ -161,7 +162,8 @@ namespace OWSTests.PublicAPI
             Assert.All(env.AuditDetails(), detail =>
             {
                 Assert.DoesNotContain(SessionGUID.ToString(), detail, StringComparison.OrdinalIgnoreCase);
-                Assert.Equal("e34f7b59", SessionField(detail));
+                Assert.Equal("e34f7b59", Field(detail, "session"));
+                Assert.Equal(GrpcSessionAuth.SessionHash(SessionGUID), Field(detail, "sessionHash"));
             });
         }
 
@@ -173,11 +175,12 @@ namespace OWSTests.PublicAPI
             Assert.False((await env.Password()).Authenticated);
             Assert.False((await env.Steam()).Authenticated);
 
-            Assert.Equal(new[] { "none", "none" }, env.AuditDetails().Select(SessionField));
+            Assert.Equal(new[] { "none", "none" }, env.AuditDetails().Select(d => Field(d, "session")));
+            Assert.All(env.AuditDetails(), d => Assert.Null(Field(d, "sessionHash")));
         }
 
-        private static string SessionField(string detail) =>
-            JsonDocument.Parse(detail).RootElement.GetProperty("session").GetString();
+        private static string Field(string detail, string name) =>
+            JsonDocument.Parse(detail).RootElement.GetProperty(name).GetString();
 
         private static void AssertSessionTag(LogEvent logEvent, string expected)
         {

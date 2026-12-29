@@ -101,12 +101,12 @@ namespace OWSPublicAPI.Requests.Users
 
         private async Task RecordUserLogin(string result, string steamId, string personaName, Guid? userSessionGuid)
         {
-            // The tag, not the session GUID: it is a bearer credential, and every moderator can read the audit log.
+            // The tag and hash, not the session GUID: it is a bearer credential, and every moderator can read the audit log.
             string session = GrpcSessionAuth.SessionTag(userSessionGuid.GetValueOrDefault());
             Log.Information("user_login {Method} {Result} steam {SteamId} {PersonaName} session {Session}",
                 "steam", result, steamId, personaName, session);
             await auditRepository.Add(customerGUID, "publicapi", personaName ?? steamId, "user_login", "steam:" + steamId,
-                new { method = "steam", result, session });
+                new { method = "steam", result, session, sessionHash = GrpcSessionAuth.SessionHash(userSessionGuid.GetValueOrDefault()) });
         }
 
         private async Task<IActionResult> Unauthenticated(string result, string steamId, string errorMessage)

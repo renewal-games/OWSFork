@@ -166,15 +166,22 @@ namespace OWSShared.Grpc
         /// Log the first 8 hex characters of the SHA-256 of the GUID's "D" form so the same session can be
         /// correlated across services without logging the session GUID (a bearer credential).
         /// </summary>
-        public static string SessionTag(Guid userSessionGuid)
+        public static string SessionTag(Guid userSessionGuid) => SessionHash(userSessionGuid)?.Substring(0, 8) ?? NoSessionTag;
+
+        /// <summary>
+        /// The whole SHA-256 that <see cref="SessionTag(Guid)"/> starts, in lowercase hex; null for the empty GUID. For
+        /// matching a session's records with each other, where two sessions sharing a 32-bit tag would do harm. No call
+        /// accepts it as a session, and the GUID is random, so it cannot be worked out from the hash.
+        /// </summary>
+        public static string SessionHash(Guid userSessionGuid)
         {
             if (userSessionGuid == Guid.Empty)
             {
-                return NoSessionTag;
+                return null;
             }
 
             byte[] digest = SHA256.HashData(Encoding.ASCII.GetBytes(userSessionGuid.ToString("D")));
-            return Convert.ToHexString(digest, 0, 4).ToLowerInvariant();
+            return Convert.ToHexString(digest).ToLowerInvariant();
         }
 
         /// <summary>Which session check refused a call. Logged as the Cause of grpc_session_rejected.</summary>
