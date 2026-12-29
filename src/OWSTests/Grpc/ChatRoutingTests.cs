@@ -19,6 +19,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OWSChat.Service;
+using OWSData.Models.Composites;
 using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSShared.Grpc;
@@ -174,6 +175,67 @@ namespace OWSTests.Grpc
             Assert.Empty(bystander.Written);
         }
 
+        [Fact]
+        public async Task Whisper_ToANameNotOnline_TellsTheSenderInsteadOfEchoing()
+        {
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            var bystander = await chat.Connect("C");
+            var otherTenant = await chat.Connect("B", Guid.NewGuid()); // same name, another customer: not the recipient
+
+            await sender.Send(ChatType.MessageTypeWhisper, "private", " B ");
+            await chat.Finish();
+
+            var notice = Assert.Single(sender.Written);
+            Assert.Equal("[Server]", notice.PlayerName);
+            Assert.Equal(ChatType.MessageTypeWhisper, notice.MessageType);
+            Assert.Equal("B", notice.RecipientName);
+            Assert.Contains("not delivered: B is not online", notice.Chat.Text);
+            Assert.Empty(bystander.Written);
+            Assert.Empty(otherTenant.Written);
+            var logged = Assert.Single(await chat.ReadLog());
+            Assert.True(logged.Dropped);
+            Assert.Equal("B", logged.TargetName);
+            Assert.Equal("private", logged.Message);
+        }
+
+        [Fact]
+        public async Task Whisper_IgnoresCase_AndNamesTheConnectedRecipient()
+        {
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            var recipient = await chat.Connect("B");
+
+            await sender.Send(ChatType.MessageTypeWhisper, "private", "b");
+            await chat.Finish();
+
+            foreach (var written in new[] { sender.Written, recipient.Written })
+            {
+                var message = Assert.Single(written);
+                Assert.Equal("A", message.PlayerName);
+                Assert.Equal("B", message.RecipientName);
+                Assert.Equal("private", message.Chat.Text);
+            }
+            var logged = Assert.Single(await chat.ReadLog());
+            Assert.False(logged.Dropped);
+            Assert.Equal("B", logged.TargetName);
+        }
+
+        [Fact]
+        public async Task Whisper_NoticeForAHugeTypedName_FitsTheSendLimit()
+        {
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            string name = new string('x', ChatService.MaxReceiveMessageSize - 100); // about the most one frame can carry
+
+            await sender.Send(ChatType.MessageTypeWhisper, "private", name);
+            await chat.Finish();
+
+            var notice = Assert.Single(sender.Written);
+            Assert.Equal("[Server]", notice.PlayerName);
+            Assert.True(notice.CalculateSize() < ChatService.MaxReceiveMessageSize + 1024);
+        }
+
         [Theory]
         [InlineData(ChatType.MessageTypeGeneral)]
         [InlineData(ChatType.MessageTypeTrade)]
@@ -311,7 +373,19 @@ namespace OWSTests.Grpc
             public Guid Customer { get; } = Guid.NewGuid();
             public MembershipRepository Membership { get; } = new();
             private readonly List<Connection> _connections = new();
+            private readonly ChatLogRepository _logged = new();
+            private readonly ChatLogWriter _log;
             private readonly IUsersRepository _users = DispatchProxy.Create<IUsersRepository, SessionRepository>();
+
+            public ChatHarness() => _log = new ChatLogWriter(_logged);
+
+            /// <summary>Writes out the queued chat log and returns it. Call once, after Finish.</summary>
+            public async Task<List<ChatLogEntry>> ReadLog()
+            {
+                await _log.StartAsync(CancellationToken.None);
+                await _log.StopAsync(CancellationToken.None);
+                return _logged.Entries;
+            }
 
             public async Task<Connection> Connect(string name, Guid? customer = null)
             {
@@ -323,7 +397,7 @@ namespace OWSTests.Grpc
                 {
                     PlayerName = GrpcSessionAuth.IsRequired ? "Spoofed" : name
                 });
-                connection.Running = new ChatService(_users, ChatBanTests.NoSanctions(), new ChatLogWriter(null), Membership)
+                connection.Running = new ChatService(_users, ChatBanTests.NoSanctions(), _log, Membership)
                     .Chat(connection, connection, new CallContext(customer ?? Customer, session));
                 await identified.WaitAsync(TimeSpan.FromSeconds(5));
                 return connection;
@@ -337,6 +411,18 @@ namespace OWSTests.Grpc
             }
 
             public async ValueTask DisposeAsync() => await Finish();
+        }
+
+        private sealed class ChatLogRepository : IChatLogRepository
+        {
+            public List<ChatLogEntry> Entries { get; } = new();
+            public Task AddBatch(IReadOnlyCollection<ChatLogEntry> entries)
+            {
+                Entries.AddRange(entries);
+                return Task.CompletedTask;
+            }
+            public Task<IEnumerable<ChatLogEntry>> Search(Guid customerGUID, string sender, string text, long beforeID, int limit) =>
+                throw new NotSupportedException();
         }
 
         private sealed class MembershipRepository : IChatMembershipRepository
