@@ -119,10 +119,15 @@ namespace OWSTests.InstanceLauncher
         }
 
         [Fact]
-        public async Task ConnectionDrop_LeavesBothConsumersToRabbitMQRecovery()
+        public async Task ConnectionDrop_PausesHeartbeats_AndLeavesBothConsumersToRabbitMQRecovery()
         {
             var broker = new FakeBroker();
-            var listener = Listener(broker);
+            var launcherData = new OWSInstanceLauncherDataRepository();
+            var instanceManagement = new InstanceManagementHttpClientFactory();
+            var listener = Listener(broker, launcherData, instanceManagement);
+            var healthMonitor = new ServerLauncherHealthMonitoring(
+                Microsoft.Extensions.Options.Options.Create(new OWSInstanceLauncherOptions()), instanceManagement,
+                new ZoneServerProcessesRepository(), launcherData);
             listener.DoWork();
 
             broker.IsOpen = false;
@@ -132,12 +137,25 @@ namespace OWSTests.InstanceLauncher
                 await Consumer(model).HandleModelShutdown(model.Model, reason);
             }
             listener.DoWork();
+            healthMonitor.DoWork();
+            Assert.Equal(0, launcherData.GetWorldServerID());
+            // The zone instance list request is what stamps the launcher's heartbeat.
+            Assert.Equal(new[] { "RegisterLauncher", "StartInstanceLauncher" }, instanceManagement.Calls);
+
             broker.IsOpen = true;
             listener.DoWork();
+            healthMonitor.DoWork();
+            Assert.Equal(WorldServerId, launcherData.GetWorldServerID());
+            Assert.Equal(new[] { "GetZoneInstancesForWorldServer", "CleanUpInstances" }, instanceManagement.Calls.Skip(2));
 
             Assert.Equal(0, broker.Aborts);
             Assert.Equal(1, broker.ConnectAttempts);
             Assert.Equal(2, broker.Models.SelectMany(model => model.Consumers).Count());
+
+            // A tick that arrives after shutdown must not resume heartbeats on the still-open connection.
+            listener.Dispose();
+            listener.DoWork();
+            Assert.Equal(0, launcherData.GetWorldServerID());
         }
 
         private static IAsyncBasicConsumer Consumer(FakeModel model) =>
