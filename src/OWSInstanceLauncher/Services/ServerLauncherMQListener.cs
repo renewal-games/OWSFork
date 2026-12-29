@@ -151,15 +151,20 @@ namespace OWSInstanceLauncher.Services
             serverShutDownChannel.BasicQos(0, 1, false);
         }
 
-        //TimedHostedService retries failed startup attempts and lost consumers every 10 seconds.
+        //TimedHostedService retries failed startup attempts and lost consumers, and checks the connection, every 10 seconds.
         public void DoWork()
         {
             lock (_startupLock)
             {
                 lock (_readinessLock)
                 {
-                    if (_disposed || _consumerConnection != null)
+                    if (_disposed)
                     {
+                        return;
+                    }
+                    if (_consumerConnection != null)
+                    {
+                        SyncHeartbeatsWithConnection();
                         return;
                     }
                 }
@@ -204,6 +209,28 @@ namespace OWSInstanceLauncher.Services
                     _owsInstanceLauncherDataRepository.SetWorldServerID(_worldServerId);
                 }
                 Log.Information("Registered OWS Instance Launcher with RabbitMQ ServerSpinUp Queue Success!");
+            }
+        }
+
+        //Automatic recovery owns a dropped connection, but until it succeeds this launcher receives no commands. Clearing the
+        //shared ID stops the health monitor's heartbeats, so a long outage takes the launcher out of zone allocation.
+        //Call with _readinessLock held and _consumerConnection set.
+        private void SyncHeartbeatsWithConnection()
+        {
+            int readyWorldServerId = _consumerConnection.IsOpen ? _worldServerId : 0;
+            if (_owsInstanceLauncherDataRepository.GetWorldServerID() == readyWorldServerId)
+            {
+                return;
+            }
+
+            _owsInstanceLauncherDataRepository.SetWorldServerID(readyWorldServerId);
+            if (readyWorldServerId == 0)
+            {
+                Log.Warning("The RabbitMQ connection is down. Pausing launcher heartbeats until it recovers.");
+            }
+            else
+            {
+                Log.Information("The RabbitMQ connection recovered. Resuming launcher heartbeats.");
             }
         }
 
@@ -815,7 +842,7 @@ namespace OWSInstanceLauncher.Services
             {
                 lock (_readinessLock)
                 {
-                    //Ignore callbacks from retired consumers and leave connection drops to automatic recovery.
+                    //Ignore callbacks from retired consumers and leave connection drops to automatic recovery; DoWork pauses heartbeats meanwhile.
                     if (_consumerConnection != owner || !owner.IsOpen)
                     {
                         return Task.CompletedTask;
