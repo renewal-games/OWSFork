@@ -429,11 +429,11 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
 				--Region routing: an instance already running on another region's host must not be reused,
 				--or this path would silently bypass the region filter that spin-up applies.
 				AND WS.ServerRegion = @ServerRegion
-				AND MI.Status IN (1, 2)
-				--Ready servers heartbeat every ~10s (UpdateNumberOfPlayers, which is also what sets Status=2), so a
-				--quiet ready row is a frozen server; without this filter players are routed to it until the 2-minute
-				--CleanUpInstances sweep deletes the row. Spawning rows (Status 1) have no heartbeat yet and pass through.
-				AND (MI.Status <> 2 OR MI.LastUpdateFromServer >= NOW() - INTERVAL '30 seconds')
+				--Starting instances have no heartbeat yet. Match ClaimMapInstanceForSpinUp so joins skip
+				--rows the launcher would refuse even before cleanup removes them.
+				--Ready servers heartbeat every ~10s, so skip them after 30 seconds of silence.
+				AND ((MI.Status = 1 AND MI.LastUpdateFromServer >= NOW() - @StaleMapInstanceMinutes * INTERVAL '1 minute')
+					OR (MI.Status = 2 AND MI.LastUpdateFromServer >= NOW() - INTERVAL '30 seconds'))
 				--Group 0 means public instances only. It is not a wildcard: that would route a player into another
 				--party's or guild's private instance. A public instance has PlayerGroupID 0 (AddMapInstance) or NULL.
 				AND COALESCE(MI.PlayerGroupID, 0) = @PlayerGroupID

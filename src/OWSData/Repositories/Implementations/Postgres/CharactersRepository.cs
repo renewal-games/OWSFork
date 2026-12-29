@@ -636,6 +636,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 parameters.Add("@PlayerGroupID", outputPlayerGroup.PlayerGroupId);
                 parameters.Add("@MapID", outputMap.MapId);
                 parameters.Add("@ServerRegion", serverRegion);
+                parameters.Add("@StaleMapInstanceMinutes", PostgresQueries.StaleMapInstanceMinutes);
 
                 using IDbTransaction transaction = conn.BeginTransaction();
 
