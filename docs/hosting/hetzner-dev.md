@@ -544,14 +544,18 @@ whose shape depends on `Action`), and `ClientIP`, which only the admin console f
 
 | Source | Action | Actor | Target | Detail |
 | --- | --- | --- | --- | --- |
-| `publicapi` | `user_login` | Steam persona name (else Steam id), or the email for a password login | `steam:<id>` or `password` | `method`, `result` (as the `user_login` log line), `userSessionGuid` |
-| `publicapi` | `user_logout` | the account's first name | the selected character | `userSessionGuid` |
+| `publicapi` | `user_login` | Steam persona name (else Steam id), or the email for a password login | `steam:<id>` or `password` | `method`, `result` and `session` (as the `user_login` log line) |
+| `publicapi` | `user_logout` | the account's first name | the selected character | `session` |
 | `publicapi` | `zone_join` | character | zone | `mapInstanceId`, `port` |
 | `management` | `console_login` | `Name (steam:<id>)`, or `steam:<id>` when refused | `ok` or `refused` | `role`, or `reason` (`no_account`, `not_staff`) |
 | `management` | `admin_change` | `Name (steam:<id>)` of the signed-in staff member | `METHOD /api/path` | the call's arguments without any password field, and `outcome` |
 | `instancemanagement` | `zone_exit` | `launcher` | map name | `zoneInstanceId`, `port`, `exitCode`. Unexpected exits only (a crash, not a shutdown the launcher asked for) |
 | `zone` | `staff_action` | staff character | action id | `role`, `source`, `scope`, `result`, `detail`, `raw` (the typed command), `userSession`. Staff callers only; a player's attempt stays in the zone log |
 | `zone` | `trade_completed` | the trade's first player | the second player | `actorGave` / `targetGave` (item tag, quantity, refine, instanceId) and `actorJuri` / `targetJuri` |
+
+`session` is the session's tag (the first 8 hex characters of the SHA-256 of its GUID, or `none` for a refused login), the
+same one the logs use; the GUID itself would let a reader act as that player. Older rows have the GUID, as
+`userSessionGuid`.
 
 Zone servers write through `OWSCharacterPersistence` `POST api/Audit/Add` with the service key. A write that fails
 is logged as `audit_write_failed` (zone log, or the service's log) and is not retried. For a `publicapi` row the
