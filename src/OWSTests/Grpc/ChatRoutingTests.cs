@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -219,6 +220,63 @@ namespace OWSTests.Grpc
             var logged = Assert.Single(await chat.ReadLog());
             Assert.False(logged.Dropped);
             Assert.Equal("B", logged.TargetName);
+        }
+
+        [Fact]
+        public async Task Whisper_WhenTheRecipientsStreamClosesDuringRouting_IsNotReportedAsSent()
+        {
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            var recipient = await chat.Connect("B");
+            // What a send sees when it found B's stream just before the stream ended.
+            CloseOutbox(recipient);
+
+            await sender.Send(ChatType.MessageTypeWhisper, "private", "B");
+            await chat.Finish();
+
+            Assert.Empty(recipient.Written);
+            var notice = Assert.Single(sender.Written);
+            Assert.Equal("[Server]", notice.PlayerName);
+            Assert.Equal("B", notice.RecipientName);
+            Assert.True(Assert.Single(await chat.ReadLog()).Dropped);
+        }
+
+        [Fact]
+        public async Task Whisper_SameTextToAnOfflineThenAnOnlineName_NamesEachRecipient()
+        {
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+            var recipient = await chat.Connect("C");
+
+            await sender.Send(ChatType.MessageTypeWhisper, "hello", "B");
+            await sender.Send(ChatType.MessageTypeWhisper, "hello", "C");
+            await chat.Finish();
+
+            Assert.Equal(new[] { ("[Server]", "B"), ("A", "C") }, sender.Written.Select(m => (m.PlayerName, m.RecipientName)));
+            Assert.Equal("C", Assert.Single(recipient.Written).RecipientName);
+        }
+
+        [Fact]
+        public async Task Whisper_ToOneself_ArrivesOnce()
+        {
+            await using var chat = new ChatHarness();
+            var sender = await chat.Connect("A");
+
+            await sender.Send(ChatType.MessageTypeWhisper, "note", "a");
+            await chat.Finish();
+
+            var message = Assert.Single(sender.Written);
+            Assert.Equal("A", message.PlayerName);
+            Assert.Equal("A", message.RecipientName);
+        }
+
+        /// <summary>Completes a connected stream's outbox while ChatService still lists the stream.</summary>
+        private static void CloseOutbox(Connection connection)
+        {
+            var clients = (IDictionary)typeof(ChatService).GetField("_clients", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            object client = clients[connection];
+            var outbox = (Channel<ServerMessage>)client.GetType().GetField("Outbox").GetValue(client);
+            Assert.True(outbox.Writer.TryComplete());
         }
 
         [Fact]
