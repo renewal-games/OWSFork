@@ -100,11 +100,19 @@ SELECT worldserverid, customerguid, serverregion FROM worldservers LIMIT 0;
 SELECT mapinstanceid FROM charonmapinstance LIMIT 0;
 SQL
 candidate run --rm --no-deps migrations
+candidate run --rm --no-deps migrations
 ```
 
+The first migrations run names and applies each script the dump lacks, then prints
+`Applied N script(s).` Expect only scripts added to the end of
+`Databases/Postgres/migration-manifest.txt` since the last deployment. For a stack last
+deployed on 2026-12-23 those include `MapReservationAge_2026-12-27.sql` and
+`AddSamsaraCharacterSessionExpiry_2026-12-25.sql`. If the dump lacks none, the first
+run already prints `Database is up to date.`
+
 Require equal counts, a bcrypt salt, a statistics row, true membership,
-successful reads and DbUp reporting `Database is up to date.` Stop on any
-failure or unexpected pending migration. Never baseline to silence a failure.
+successful reads and the second run reporting `Database is up to date.` Stop on any
+failure or on an applied script you did not expect. Never baseline to silence a failure.
 Resolve schema differences separately and rehearse again. Record the elapsed
 time and target volume. Stop the rehearsal with `candidate down`, keep its
 volume separate and resume the old services and timers if leaving maintenance.
@@ -131,13 +139,15 @@ volume separate and resume the old services and timers if leaving maintenance.
 
 3. Verify the mounted volume, version, table counts and Alloy connection.
    Run `dc run --rm --no-deps --build migrations` with baseline off, then restart
-   services behind the maintenance gate. Register and log in, save and reload
+   services behind the maintenance gate with `dc up -d --no-deps --build <service>`,
+   Instance Management before any updated launcher. Register and log in, save and reload
    a character, spin up and join a zone and verify the stress report's
    `pg_stat_statements` query returns rows. Run `ows-pg-backup && ows-pg-restore-check`
    on 17 before reopening traffic and resuming timers.
 4. If checks fail before accepting writes, stop the new services and database,
    restore the previous Compose file and environment with the original volume,
    set `image: ows-postgres:before-17` on `database` in the rollback file and run
-   `dc up -d --no-build --no-deps --wait database`. Verify the volume and login
-   before resuming services. Once real writes resume on 17, switching back
+   `dc up -d --no-build --no-deps --wait database`. Services rebuilt in step 3 need
+   the new schema on this volume too, so run the migrations command from step 3 again. Verify the
+   volume and login before resuming services. Once real writes resume on 17, switching back
    would lose them. Freeze traffic and reconcile those writes before rollback.

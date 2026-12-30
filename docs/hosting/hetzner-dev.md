@@ -300,24 +300,47 @@ dc exec messaging rabbitmqctl version
    `ows2-messaging-v4`). Check that it is unused before starting the new broker.
 5. Run `dc up -d --no-deps messaging`. Check `dc logs messaging` for startup
    errors and verify `dc exec messaging rabbitmq-diagnostics -q server_version`
-   reports 4.4.2. Start Instance Management with
-   `dc up -d --no-deps owsinstancemanagement`, then the launchers. Verify
+   reports 4.4.2. Then apply the new checkout's migrations, which `--no-deps` skips on
+   `up`. They run against whichever database is live, Postgres 14 included if that
+   cutover has not happened yet:
+
+   ```bash
+   OWS_MIGRATIONS_BASELINE=false dc run --rm --no-deps --build migrations
+   ```
+
+   Require exit code zero with `Applied N script(s).` or `Database is up to date.` before
+   starting any service. Every script up to `AddSamsaraCharacterSessionExpiry_2026-12-25.sql`
+   runs on 14; check any later one first. The local development Compose file has no
+   `migrations` service, so run the `OWSDatabaseMigrations` project against that database.
+
+   Now rebuild the app services. Without `--build`, Compose starts the images built from
+   the old checkout. Update Instance Management before the launchers: a newer launcher
+   calls endpoints an older one lacks, then drops the spin-up and the zone never starts.
+
+   ```bash
+   dc up -d --no-deps --build owsinstancemanagement
+   dc up -d --no-deps --build owscharacterpersistence owsglobaldata owschat owsparty
+   ```
+
+   Update the launchers to the same revision and start them. Verify
    `dc exec messaging rabbitmqctl list_queues name consumers` shows exactly one
    consumer per World Server on both `ows.serverspinup.<id>.launcher` and
    `ows.servershutdown.<id>.launcher`. Run
    `dc exec messaging rabbitmq-diagnostics check_if_any_deprecated_features_are_used`
    and require exit code zero.
-6. Start Public API with `dc up -d --no-deps owspublicapi` and traffic still
+6. Start Public API with `dc up -d --no-deps --build owspublicapi` and traffic still
    restricted. Use `GetServerToConnectTo` to start a new zone, verify status 2
    within 90 seconds and confirm its idle shutdown completes before reopening joins.
-   If you use the admin console, start it with `dc --profile admin up -d --no-deps owsmanagement`.
+   If you use the admin console, start it with
+   `dc --profile admin up -d --no-deps --build owsmanagement`.
 
 For rollback, drain 4.4 with steps 1 to 4 in the same order: Instance Management stops
 only after the launchers have. Instead of updating the checkout, restore only the previous
 `messaging` image and RabbitMQ volume name in the Compose files. Restoring the whole
 older file could point the database back at its Postgres 14 volume. Then follow steps 5
 and 6, expecting version 3.9.0 on its original volume. Skip the deprecated features
-check, which 3.9 does not have.
+check, which 3.9 does not have. The app services and launchers stay on the new revision,
+so leave the applied migrations in place.
 
 ## Updating The Server
 
