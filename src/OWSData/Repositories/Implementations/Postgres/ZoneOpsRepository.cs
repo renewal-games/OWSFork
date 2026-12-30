@@ -9,6 +9,7 @@ using Npgsql;
 using OWSData.Models.Composites;
 using OWSData.Repositories.Interfaces;
 using OWSShared.Options;
+using Serilog;
 
 namespace OWSData.Repositories.Implementations.Postgres
 {
@@ -140,12 +141,21 @@ namespace OWSData.Repositories.Implementations.Postgres
         {
             if (events == null || events.Count == 0) return 0;
 
+            // JSONB refuses some text that is valid JSON, such as an escaped NUL or half a surrogate pair. SamsaraTryJsonb reads
+            // those as NULL, so only that event is left out. Any other failure still throws, and the zone sends the batch again.
             await using DbConnection connection = CreateConnection();
-            return await connection.ExecuteAsync(@"INSERT INTO GameEvents (CustomerGUID, EventGUID, EventTime, MapInstanceID, MapName, CharacterName, Event, Fields)
-                SELECT @CustomerGUID, E.EventGUID, E.EventTime, @MapInstanceID, E.MapName, E.CharacterName, E.Event, E.Fields::JSONB
-                FROM UNNEST(@EventGUIDs, @EventTimes, @MapNames, @CharacterNames, @Events, @Fields)
-                    AS E(EventGUID, EventTime, MapName, CharacterName, Event, Fields)
-                ON CONFLICT (EventGUID) DO NOTHING",
+            (int stored, Guid[] refused) = await connection.QuerySingleAsync<(int, Guid[])>(@"WITH Incoming AS MATERIALIZED (
+                    SELECT E.EventGUID, E.EventTime, E.MapName, E.CharacterName, E.Event, SamsaraTryJsonb(E.Fields) AS Fields
+                    FROM UNNEST(@EventGUIDs, @EventTimes, @MapNames, @CharacterNames, @Events, @Fields)
+                        AS E(EventGUID, EventTime, MapName, CharacterName, Event, Fields)),
+                Stored AS (
+                    INSERT INTO GameEvents (CustomerGUID, EventGUID, EventTime, MapInstanceID, MapName, CharacterName, Event, Fields)
+                    SELECT @CustomerGUID, I.EventGUID, I.EventTime, @MapInstanceID, I.MapName, I.CharacterName, I.Event, I.Fields
+                    FROM Incoming I
+                    WHERE I.Fields IS NOT NULL
+                    ON CONFLICT (EventGUID) DO NOTHING
+                    RETURNING 1)
+                SELECT (SELECT COUNT(*) FROM Stored)::INT, ARRAY(SELECT I.EventGUID FROM Incoming I WHERE I.Fields IS NULL)",
                 new
                 {
                     CustomerGUID = customerGUID,
@@ -157,6 +167,13 @@ namespace OWSData.Repositories.Implementations.Postgres
                     Events = events.Select(e => e.Event).ToArray(),
                     Fields = events.Select(e => e.Fields).ToArray()
                 });
+
+            if (refused.Length > 0)
+            {
+                // The zone drops its copy once the sync succeeds. Its own log still has each event under this id.
+                Log.Warning("zone_events_refused {ZoneInstanceId} {EventGuids}", mapInstanceID, string.Join(",", refused));
+            }
+            return stored;
         }
 
         public async Task<IEnumerable<GameEventRow>> GetEvents(Guid customerGUID, string characterName, string eventName, long beforeID, int limit)

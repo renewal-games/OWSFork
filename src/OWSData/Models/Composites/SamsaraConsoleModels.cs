@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using OWSShared;
 
 namespace OWSData.Models.Composites
 {
@@ -101,29 +102,54 @@ namespace OWSData.Models.Composites
         public string MapName { get; set; }
         public string Fields { get; set; }
 
-        /// <summary>Reads one SSEVENT object; null when it lacks a usable id, event or ts.</summary>
+        /// <summary>
+        /// Reads one SSEVENT object; null when it lacks a usable id, event or ts, or holds text that cannot be decoded.
+        /// Never throws, so one bad event cannot fail the zone's whole sync.
+        /// </summary>
         public static GameEventIn FromJson(JsonElement element)
         {
+            try
+            {
+                return Read(element);
+            }
+            catch (InvalidOperationException)
+            {
+                // JsonElement decodes text only when it is read, and throws this for half a surrogate pair.
+                return null;
+            }
+        }
+
+        private static GameEventIn Read(JsonElement element)
+        {
             if (element.ValueKind != JsonValueKind.Object) return null;
-            if (!element.TryGetProperty("id", out JsonElement id) || !Guid.TryParse(id.GetString(), out Guid eventGuid)) return null;
-            if (!element.TryGetProperty("event", out JsonElement name) || string.IsNullOrWhiteSpace(name.GetString())) return null;
-            if (!element.TryGetProperty("ts", out JsonElement ts) || !DateTime.TryParse(ts.GetString(), null,
+            if (!Guid.TryParse(Text(element, "id"), out Guid eventGuid)) return null;
+            string name = Clean(Text(element, "event"), 32);
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            if (!DateTime.TryParse(Text(element, "ts"), null,
                     System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out DateTime eventTime)) return null;
 
             return new GameEventIn
             {
                 EventGUID = eventGuid,
                 EventTime = DateTime.SpecifyKind(eventTime, DateTimeKind.Utc),
-                Event = Truncate(name.GetString(), 32),
-                CharacterName = Truncate(element.TryGetProperty("character", out JsonElement character) && character.ValueKind == JsonValueKind.String ? character.GetString() : null, 50),
-                MapName = Truncate(element.TryGetProperty("map", out JsonElement map) && map.ValueKind == JsonValueKind.String ? map.GetString() : null, 50),
+                Event = name,
+                CharacterName = Clean(Text(element, "character"), 50),
+                MapName = Clean(Text(element, "map"), 50),
                 Fields = element.GetRawText()
             };
         }
 
-        private static string Truncate(string value, int maxLength)
+        /// <summary>The property's text; null when it is missing or not a string.</summary>
+        private static string Text(JsonElement element, string property)
         {
-            return string.IsNullOrEmpty(value) ? null : value.Length <= maxLength ? value : value.Substring(0, maxLength);
+            return element.TryGetProperty(property, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        }
+
+        // PostgreSQL rejects the entire batch if any text value contains U+0000.
+        private static string Clean(string value, int maxLength)
+        {
+            value = value?.Replace("\0", string.Empty);
+            return string.IsNullOrEmpty(value) ? null : TextTruncation.Truncate(value, maxLength);
         }
     }
 
