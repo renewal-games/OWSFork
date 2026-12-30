@@ -88,8 +88,12 @@ namespace OWSCharacterPersistence.Controllers
             List<GameEventIn> events = (request.Events ?? new List<JsonElement>())
                 .Take(MaxEventsPerCall)
                 .Select(GameEventIn.FromJson)
-                .Where(e => e != null)
                 .ToList();
+            int unreadable = events.RemoveAll(e => e == null);
+            if (unreadable > 0)
+            {
+                Log.Warning("zone_events_unreadable {ZoneInstanceId} {Count}", request.ZoneInstanceId, unreadable);
+            }
             if (events.Count > 0)
             {
                 await _zoneOps.AddEvents(_customerGuid.CustomerGUID, request.ZoneInstanceId, events);

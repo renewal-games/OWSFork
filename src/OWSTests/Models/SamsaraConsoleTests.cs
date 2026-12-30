@@ -92,6 +92,34 @@ namespace OWSTests.Models
             Assert.Null(GameEventIn.FromJson(document.RootElement));
         }
 
+        [Theory]
+        [InlineData(@"{""id"":42,""event"":""level_up"",""ts"":""2026-10-22T10:00:00Z""}")]
+        [InlineData(@"{""id"":""7f2b6c3e-5a1d-4c8e-9f00-112233445566"",""event"":42,""ts"":""2026-10-22T10:00:00Z""}")]
+        [InlineData(@"{""id"":""7f2b6c3e-5a1d-4c8e-9f00-112233445566"",""event"":""level_up"",""ts"":42}")]
+        [InlineData(@"{""id"":""7f2b6c3e-5a1d-4c8e-9f00-112233445566"",""event"":""level_\ud83d"",""ts"":""2026-10-22T10:00:00Z""}")]
+        [InlineData(@"{""id"":""7f2b6c3e-5a1d-4c8e-9f00-112233445566"",""event"":""level_up"",""ts"":""2026-10-22T10:00:00Z"",""character"":""\ud83d""}")]
+        [InlineData(@"{""id"":""7f2b6c3e-5a1d-4c8e-9f00-112233445566"",""event"":""\u0000"",""ts"":""2026-10-22T10:00:00Z""}")]
+        [InlineData(@"{""id"":""7f2b6c3e-5a1d-4c8e-9f00-112233445566"",""event"":""level_up"",""ts"":""2026-10-22T10:00:00Z"",""\ud83d"":1}")]
+        public void GameEvent_SkipsObjectsItCannotRead(string json)
+        {
+            using JsonDocument document = JsonDocument.Parse(json);
+            Assert.Null(GameEventIn.FromJson(document.RootElement));
+        }
+
+        // With 50 visible letters the last one is lost if shortening precedes NUL removal. The map's emoji straddles the limit.
+        [Fact]
+        public void GameEvent_CleansTheTextItStoresInColumns()
+        {
+            string letters = new string('x', 49);
+            using JsonDocument document = JsonDocument.Parse(@"{""id"":""7f2b6c3e-5a1d-4c8e-9f00-112233445566"",""event"":""level\u0000_up"",
+                ""ts"":""2026-10-22T10:00:00Z"",""character"":""" + letters + @"\u0000y"",""map"":""" + letters + @"\ud83d\ude00""}");
+            GameEventIn parsed = GameEventIn.FromJson(document.RootElement);
+
+            Assert.Equal("level_up", parsed.Event);
+            Assert.Equal(letters + "y", parsed.CharacterName);
+            Assert.Equal(letters, parsed.MapName);
+        }
+
         [Fact]
         public void SanctionMessage_NamesExpiryAndReason()
         {
