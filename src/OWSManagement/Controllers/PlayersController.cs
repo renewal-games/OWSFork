@@ -22,8 +22,7 @@ namespace OWSManagement.Controllers
     [ApiController]
     public class PlayersController : Controller
     {
-        // A command for an online character expires fast: if they log off first, it is moot. Gifts, unstuck and
-        // warnings wait for the next login.
+        // Ordinary kicks expire quickly. A ban kick can wait through a zone outage because delivery rechecks the ban.
         private static readonly TimeSpan OnlineOnlyLifetime = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan NextLoginLifetime = TimeSpan.FromDays(30);
         private const int MaxJuriGift = 1000000000;
@@ -199,8 +198,11 @@ namespace OWSManagement.Controllers
                 switch (kind)
                 {
                     case SanctionKinds.Ban:
+                        TimeSpan remaining = expiresAt.HasValue ? expiresAt.Value - DateTime.UtcNow : NextLoginLifetime;
+                        if (remaining <= TimeSpan.Zero) break;
                         await _zoneOps.AddCommand(CustomerGUID, null, character, ZoneCommandNames.Kick,
-                            Args(new { reason = input.Reason.Trim(), message = issued.PlayerMessage() }), actor, OnlineOnlyLifetime);
+                            Args(new { sanctionId, reason = input.Reason.Trim(), message = issued.PlayerMessage() }), actor,
+                            remaining < NextLoginLifetime ? remaining : NextLoginLifetime);
                         queued++;
                         break;
                     case SanctionKinds.Mute:

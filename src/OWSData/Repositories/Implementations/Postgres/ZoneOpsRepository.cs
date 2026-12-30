@@ -35,6 +35,15 @@ namespace OWSData.Repositories.Implementations.Postgres
                                INNER JOIN Characters C ON C.CustomerGUID = CMI.CustomerGUID AND C.CharacterID = CMI.CharacterID
                                WHERE CMI.CustomerGUID = ZC.CustomerGUID AND CMI.MapInstanceID = @MapInstanceID
                                  AND LOWER(C.CharName) = LOWER(ZC.CharacterName))))
+                      -- A delayed kick must still belong to the same active ban, even if the name was reused.
+                      AND (ZC.Command <> 'kick' OR NOT (SamsaraTryJsonb(ZC.Args) ? 'sanctionId')
+                           OR EXISTS (
+                               SELECT 1 FROM AccountSanctions S
+                               INNER JOIN Characters C ON C.CustomerGUID = S.CustomerGUID AND C.UserGUID = S.UserGUID
+                               WHERE S.CustomerGUID = ZC.CustomerGUID AND LOWER(C.CharName) = LOWER(ZC.CharacterName)
+                                 AND S.SanctionID::TEXT = SamsaraTryJsonb(ZC.Args) ->> 'sanctionId'
+                                 AND S.Kind = 'ban' AND S.RevokedAt IS NULL
+                                 AND (S.ExpiresAt IS NULL OR S.ExpiresAt > NOW())))
                     ORDER BY ZC.CommandID
                     LIMIT 50
                     FOR UPDATE OF ZC SKIP LOCKED)
