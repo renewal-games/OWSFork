@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -21,6 +22,25 @@ namespace OWSTests.Management
         private readonly Guid _moderator = Guid.NewGuid();
         private readonly Guid _player = Guid.NewGuid();
         private readonly List<string> _writes = new();
+        private (string Args, TimeSpan Lifetime) _command;
+
+        [Theory]
+        [InlineData(0, 43200)]
+        [InlineData(60, 60)]
+        [InlineData(60000, 43200)]
+        public async Task BanQueuesKickForItsSanctionForUpToThirtyDays(int minutes, int expectedMinutes)
+        {
+            var controller = CreateController(_player, UserRoles.Player, staffRole: UserRoles.Admin);
+            var ban = new PlayersController.SanctionInput { Kind = SanctionKinds.Ban, Minutes = minutes, Reason = "Spam" };
+
+            Assert.IsType<OkObjectResult>(await controller.AddSanction(_player, ban));
+
+            Assert.Equal(new[] { "Add", "kick Ada" }, _writes);
+            using var args = JsonDocument.Parse(_command.Args);
+            Assert.Equal(42L, args.RootElement.GetProperty("sanctionId").GetInt64());
+            TimeSpan expected = TimeSpan.FromMinutes(expectedMinutes);
+            Assert.InRange(_command.Lifetime, expected - TimeSpan.FromSeconds(5), expected);
+        }
 
         [Theory]
         [InlineData(true, UserRoles.Moderator)]
@@ -68,7 +88,8 @@ namespace OWSTests.Management
         private static PlayersController.SanctionInput Warning() =>
             new() { Kind = SanctionKinds.Warn, CharacterName = "Ada", Reason = "Spam" };
 
-        private PlayersController CreateController(Guid target, string role, bool offline = false, Guid? owner = null)
+        private PlayersController CreateController(Guid target, string role, bool offline = false, Guid? owner = null,
+            string staffRole = UserRoles.Moderator)
         {
             T Repository<T>()
             {
@@ -93,9 +114,10 @@ namespace OWSTests.Management
                             return Task.FromResult(true);
                         case nameof(ISanctionsRepository.Add):
                             _writes.Add(method);
-                            return Task.FromResult(1L);
+                            return Task.FromResult(42L);
                         case nameof(IZoneOpsRepository.AddCommand):
                             _writes.Add($"{args[3]} {args[2]}");
+                            _command = ((string)args[4], (TimeSpan)args[6]);
                             return Task.FromResult(1L);
                         default:
                             throw new NotSupportedException(method);
@@ -105,7 +127,7 @@ namespace OWSTests.Management
             }
 
             var queries = Repository<IConsoleQueriesRepository>();
-            var moderator = new ConsoleStaffUser { UserGUID = _moderator, Role = UserRoles.Moderator };
+            var moderator = new ConsoleStaffUser { UserGUID = _moderator, Role = staffRole };
             return new PlayersController(queries, Repository<ISanctionsRepository>(), Repository<IZoneOpsRepository>(),
                 null, null, null, null, null, new OptionsWrapper<ManagementOptions>(new()), new ConsoleCustomer(_customer.ToString(), queries))
             {
