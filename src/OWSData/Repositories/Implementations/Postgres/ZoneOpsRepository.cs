@@ -40,7 +40,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                                SELECT 1 FROM AccountSanctions S
                                INNER JOIN Characters C ON C.CustomerGUID = S.CustomerGUID AND C.UserGUID = S.UserGUID
                                WHERE S.CustomerGUID = ZC.CustomerGUID AND LOWER(C.CharName) = LOWER(ZC.CharacterName)
-                                 AND S.SanctionID = JSON_VALUE(SamsaraTryJsonb(ZC.Args), '$.sanctionId' RETURNING BIGINT)
+                                 AND S.SanctionID::TEXT = SamsaraTryJsonb(ZC.Args) ->> 'sanctionId'
                                  AND S.Kind = 'ban' AND S.RevokedAt IS NULL
                                  AND (S.ExpiresAt IS NULL OR S.ExpiresAt > NOW())))
                     ORDER BY ZC.CommandID

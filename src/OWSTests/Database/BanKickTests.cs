@@ -105,6 +105,18 @@ namespace OWSTests.Database
         }
 
         [PostgresFact]
+        public async Task MalformedSanctionId_SkipsOnlyThatKick()
+        {
+            await SeedOnlineCharacter();
+            await _zoneOps.AddCommand(_customer, null, "Ada", ZoneCommandNames.Kick,
+                """{"sanctionId":"invalid"}""", "admin", TimeSpan.FromMinutes(2));
+            await Ban();
+
+            ZoneCommand kick = Assert.Single(await _zoneOps.TakePendingCommands(_customer, 1));
+            Assert.Contains("Spam", kick.Args);
+        }
+
+        [PostgresFact]
         public async Task ReplacementBan_DeliversOnlyNewKick()
         {
             await SeedOnlineCharacter();
