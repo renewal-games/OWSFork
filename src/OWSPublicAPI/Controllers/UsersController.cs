@@ -175,6 +175,21 @@ namespace OWSPublicAPI.Controllers
         }
 
         /// <summary>
+        /// Gets the User Session from a UserSessionGUID sent in the body.
+        /// </summary>
+        /// <remarks>
+        /// Same result as the GET. URLs reach request and client logs, so zone servers send the UserSessionGUID here.
+        /// </remarks>
+        [HttpPost]
+        [Route("GetUserSession")]
+        [Produces(typeof(GetUserSession))]
+        public async Task<IActionResult> GetUserSessionFromBody([FromBody] GetUserSessionRequest request)
+        {
+            request.SetData(_usersRepository, _customerGuid);
+            return await request.Handle();
+        }
+
+        /// <summary>
         /// Login and create a User Session that you can reference via a UserSessionGUID.
         /// </summary>
         /// <remarks>
