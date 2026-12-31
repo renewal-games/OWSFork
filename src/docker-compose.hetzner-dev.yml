@@ -276,6 +276,8 @@ services:
     build:
       context: .
       dockerfile: OWSManagement/Dockerfile
+      args:
+        OWS_GIT_COMMIT: "${OWS_GIT_COMMIT:-}"
     # Opt-in: only starts with `--profile admin`, so a plain `up -d` leaves it alone. The
     # other services already reserve 3328m of a 4 GB host; the console is an occasional-use
     # tool and does not need to hold memory between sessions.
@@ -292,7 +294,6 @@ services:
       OWSManagementOptions__SentryUrl: "${OWS_SENTRY_URL:-}"
       # Character restore: the staging database scripts/install-staging.sh sets up.
       OWSManagementOptions__StagingConnectionString: "Host=ows-staging-db;Port=5432;Database=staging;Username=postgres;Password=${OWS_STAGING_DB_PASSWORD:-};Timeout=5;Pooling=false"
-      OWS_GIT_COMMIT: "${OWS_GIT_COMMIT:-}"
     volumes:
       # Session cookie keys survive a rebuild, so staff stay signed in.
       - hetzner-management-keys:/app/temp/DataProtection-Keys
