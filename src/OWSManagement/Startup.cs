@@ -11,6 +11,7 @@ using Microsoft.OpenApi.Models;
 using OWSData.Health;
 using OWSData.Repositories.Interfaces;
 using OWSManagement.Auth;
+using OWSShared.Extensions;
 using OWSShared.Interfaces;
 using SimpleInjector;
 using System;
@@ -40,6 +41,7 @@ namespace OWSManagement
         {
             // The keys sign the console's session cookies; keep them on a volume so a container restart keeps everyone signed in.
             services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo("./temp/DataProtection-Keys"));
+            services.AddPostgresStorage(Configuration);
             services.AddHealthChecks().AddOWSPostgres(Configuration);
 
             services.AddMemoryCache();
@@ -105,9 +107,8 @@ namespace OWSManagement
                 OWSShared.SamsaraServiceKeyCheck.AddHeader(c.DefaultRequestHeaders);
             });
 
-            services.Configure<OWSShared.Options.StorageOptions>(Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName));
             // The console changes roles, which the PublicAPI's cached sessions carry; see InitializeContainer.
-            OWSShared.Extensions.ServiceCollectionExtensions.AddUserSessionCacheOptions(services, Configuration);
+            services.AddUserSessionCacheOptions(Configuration);
 
             InitializeContainer(services, owsManagementOptions);
         }
@@ -158,36 +159,19 @@ namespace OWSManagement
 
         private void InitializeContainer(IServiceCollection services, OWSShared.Options.ManagementOptions managementOptions)
         {
-            var OWSStorageConfig = Configuration.GetSection("OWSStorageConfig");
-            if (OWSStorageConfig.Exists())
-            {
-                string dbBackend = OWSStorageConfig.GetValue<string>("OWSDBBackend");
-
-                switch (dbBackend)
-                {
-                    case "postgres":
-                        container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Transient);
-                        container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
-                        container.Register<IInstanceManagementRepository, OWSData.Repositories.Implementations.Postgres.InstanceManagementRepository>(Lifestyle.Transient);
-                        break;
-                    default: // Default to MSSQL
-                        container.Register<ICharactersRepository, OWSData.Repositories.Implementations.MSSQL.CharactersRepository>(Lifestyle.Transient);
-                        container.Register<IUsersRepository, OWSData.Repositories.Implementations.MSSQL.UsersRepository>(Lifestyle.Transient);
-                        container.Register<IInstanceManagementRepository, OWSData.Repositories.Implementations.MSSQL.InstanceManagementRepository>(Lifestyle.Transient);
-                        break;
-                }
-                // The console's own tables, AuditLog and player shops are Postgres-only.
-                container.Register<IAuditRepository, OWSData.Repositories.Implementations.Postgres.AuditRepository>(Lifestyle.Transient);
-                container.Register<IConsoleQueriesRepository, OWSData.Repositories.Implementations.Postgres.ConsoleQueriesRepository>(Lifestyle.Transient);
-                container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Transient);
-                container.Register<IZoneOpsRepository, OWSData.Repositories.Implementations.Postgres.ZoneOpsRepository>(Lifestyle.Transient);
-                container.Register<IChatLogRepository, OWSData.Repositories.Implementations.Postgres.ChatLogRepository>(Lifestyle.Transient);
-                container.Register<IConsoleSettingsRepository, OWSData.Repositories.Implementations.Postgres.ConsoleSettingsRepository>(Lifestyle.Transient);
-                container.Register<IPlayerShopsRepository, OWSData.Repositories.Implementations.Postgres.PlayerShopsRepository>(Lifestyle.Transient);
-                container.Register<IPlayerReportsRepository, OWSData.Repositories.Implementations.Postgres.PlayerReportsRepository>(Lifestyle.Transient);
-                container.Register<ILoginQueueRepository, OWSData.Repositories.Implementations.Postgres.LoginQueueRepository>(Lifestyle.Transient);
-                container.Register<IConsoleInsightRepository, OWSData.Repositories.Implementations.Postgres.ConsoleInsightRepository>(Lifestyle.Transient);
-            }
+            container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Transient);
+            container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
+            container.Register<IInstanceManagementRepository, OWSData.Repositories.Implementations.Postgres.InstanceManagementRepository>(Lifestyle.Transient);
+            container.Register<IAuditRepository, OWSData.Repositories.Implementations.Postgres.AuditRepository>(Lifestyle.Transient);
+            container.Register<IConsoleQueriesRepository, OWSData.Repositories.Implementations.Postgres.ConsoleQueriesRepository>(Lifestyle.Transient);
+            container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Transient);
+            container.Register<IZoneOpsRepository, OWSData.Repositories.Implementations.Postgres.ZoneOpsRepository>(Lifestyle.Transient);
+            container.Register<IChatLogRepository, OWSData.Repositories.Implementations.Postgres.ChatLogRepository>(Lifestyle.Transient);
+            container.Register<IConsoleSettingsRepository, OWSData.Repositories.Implementations.Postgres.ConsoleSettingsRepository>(Lifestyle.Transient);
+            container.Register<IPlayerShopsRepository, OWSData.Repositories.Implementations.Postgres.PlayerShopsRepository>(Lifestyle.Transient);
+            container.Register<IPlayerReportsRepository, OWSData.Repositories.Implementations.Postgres.PlayerReportsRepository>(Lifestyle.Transient);
+            container.Register<ILoginQueueRepository, OWSData.Repositories.Implementations.Postgres.LoginQueueRepository>(Lifestyle.Transient);
+            container.Register<IConsoleInsightRepository, OWSData.Repositories.Implementations.Postgres.ConsoleInsightRepository>(Lifestyle.Transient);
 
             // Same session-cache decorator as the PublicAPI, so a role change made here evicts the user's
             // sessions from the shared Valkey cache (LoginGate authorizes on the cached Role). A no-op

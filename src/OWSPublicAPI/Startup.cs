@@ -8,7 +8,6 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.ViewComponents;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -25,6 +24,7 @@ using OWSData.Health;
 using OWSData.Repositories.Interfaces;
 using OWSData.Repositories.Implementations;
 using OWSPublicAPI.Requests;
+using OWSShared.Extensions;
 using OWSShared.Interfaces;
 using OWSShared.Implementations;
 using OWSShared.Middleware;
@@ -63,6 +63,7 @@ namespace OWSPublicAPI
         public void ConfigureServices(IServiceCollection services)
         {
             services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo("./temp/DataProtection-Keys"));
+            services.AddPostgresStorage(Configuration);
             services.AddHealthChecks().AddOWSPostgres(Configuration);
 
             services.AddMemoryCache();
@@ -128,8 +129,7 @@ namespace OWSPublicAPI
 
             services.Configure<OWSShared.Options.PublicAPIOptions>(Configuration.GetSection(OWSShared.Options.PublicAPIOptions.SectionName));
             services.Configure<OWSShared.Options.APIPathOptions>(Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName));
-            services.Configure<OWSShared.Options.StorageOptions>(Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName));
-            OWSShared.Extensions.ServiceCollectionExtensions.AddUserSessionCacheOptions(services, Configuration);
+            services.AddUserSessionCacheOptions(Configuration);
             services.Configure<Options.SteamOptions>(Configuration.GetSection(Options.SteamOptions.SectionName));
             services.Configure<Options.GameServersOptions>(Configuration.GetSection(Options.GameServersOptions.SectionName));
 
@@ -189,35 +189,19 @@ namespace OWSPublicAPI
 
         private void InitializeContainer(IServiceCollection services)
         {
-            var OWSStorageConfig = Configuration.GetSection("OWSStorageConfig");
-            if (OWSStorageConfig.Exists())
-            {
-                string dbBackend = OWSStorageConfig.GetValue<string>("OWSDBBackend");
-
-                switch (dbBackend)
-                {
-                    case "postgres":
-                        container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Transient);
-                        container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
-                        break;
-                    default: // Default to MSSQL
-                        container.Register<ICharactersRepository, OWSData.Repositories.Implementations.MSSQL.CharactersRepository>(Lifestyle.Transient);
-                        container.Register<IUsersRepository, OWSData.Repositories.Implementations.MSSQL.UsersRepository>(Lifestyle.Transient);
-                        break;
-                }
-                // AuditLog and join tickets are Postgres-only, like player shops.
-                container.Register<IAuditRepository, OWSData.Repositories.Implementations.Postgres.AuditRepository>(Lifestyle.Transient);
-                container.Register<IJoinTicketsRepository, OWSData.Repositories.Implementations.Postgres.JoinTicketsRepository>(Lifestyle.Transient);
-                container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Transient);
-                container.Register<IConsoleSettingsRepository, OWSData.Repositories.Implementations.Postgres.ConsoleSettingsRepository>(Lifestyle.Transient);
-                container.Register<Services.LoginGate>(Lifestyle.Transient);
-                container.Register<ILoginQueueRepository, OWSData.Repositories.Implementations.Postgres.LoginQueueRepository>(Lifestyle.Transient);
-            }
+            container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Transient);
+            container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
+            container.Register<IAuditRepository, OWSData.Repositories.Implementations.Postgres.AuditRepository>(Lifestyle.Transient);
+            container.Register<IJoinTicketsRepository, OWSData.Repositories.Implementations.Postgres.JoinTicketsRepository>(Lifestyle.Transient);
+            container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Transient);
+            container.Register<IConsoleSettingsRepository, OWSData.Repositories.Implementations.Postgres.ConsoleSettingsRepository>(Lifestyle.Transient);
+            container.Register<Services.LoginGate>(Lifestyle.Transient);
+            container.Register<ILoginQueueRepository, OWSData.Repositories.Implementations.Postgres.LoginQueueRepository>(Lifestyle.Transient);
 
             container.RegisterSingleton<IUserSessionRepository, OWSData.Repositories.Implementations.ValKey.UserSessionRepository>();
 
             // Read-through session cache. No-op pass-through unless UserSessionCacheOptions.Enabled;
-            // the decorated (Postgres/MSSQL) IUsersRepository above is the source of truth.
+            // the decorated IUsersRepository above is the source of truth.
             container.RegisterDecorator<IUsersRepository, OWSData.Repositories.Implementations.CachingUsersRepository>(Lifestyle.Transient);
 
             container.Register<Services.ISteamAuthService, Services.SteamAuthService>(Lifestyle.Singleton);

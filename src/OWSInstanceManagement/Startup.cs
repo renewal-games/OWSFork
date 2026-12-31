@@ -13,6 +13,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.OpenApi.Models;
 using OWSData.Health;
 using OWSData.Repositories.Interfaces;
+using OWSShared.Extensions;
 using OWSShared.Implementations;
 using OWSShared.Interfaces;
 using OWSShared.Middleware;
@@ -42,6 +43,7 @@ namespace OWSInstanceManagement
         public void ConfigureServices(IServiceCollection services)
         {
             services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo("./temp/DataProtection-Keys"));
+            services.AddPostgresStorage(Configuration);
             services.AddHealthChecks().AddOWSPostgres(Configuration).AddOWSRabbitMQ(Configuration);
 
             services.AddHttpContextAccessor();
@@ -82,7 +84,6 @@ namespace OWSInstanceManagement
                 c.IncludeXmlComments(filePath);
             });
 
-            services.Configure<OWSShared.Options.StorageOptions>(Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName));
             services.Configure<OWSShared.Options.APIPathOptions>(Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName));
             services.Configure<OWSShared.Options.RabbitMQOptions>(Configuration.GetSection(OWSShared.Options.RabbitMQOptions.SectionName));
 
@@ -141,29 +142,12 @@ namespace OWSInstanceManagement
         private void InitializeContainer(IServiceCollection services)
         {
 
-            var OWSStorageConfig = Configuration.GetSection("OWSStorageConfig");
-            if (OWSStorageConfig.Exists())
-            {
-                string dbBackend = OWSStorageConfig.GetValue<string>("OWSDBBackend");
-
-                switch (dbBackend)
-                {
-                    case "postgres":
-                        container.Register<IConsoleQueriesRepository, OWSData.Repositories.Implementations.Postgres.ConsoleQueriesRepository>(Lifestyle.Scoped);
-                        services.AddHostedService(_ => new Services.InstanceCleanupWorker(container));
-                        container.Register<IInstanceManagementRepository, OWSData.Repositories.Implementations.Postgres.InstanceManagementRepository>(Lifestyle.Scoped);
-                        container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Scoped);
-                        container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Scoped);
-                        break;
-                    default: // Default to MSSQL
-                        container.Register<IInstanceManagementRepository, OWSData.Repositories.Implementations.MSSQL.InstanceManagementRepository>(Lifestyle.Scoped);
-                        container.Register<ICharactersRepository, OWSData.Repositories.Implementations.MSSQL.CharactersRepository>(Lifestyle.Scoped);
-                        container.Register<IUsersRepository, OWSData.Repositories.Implementations.MSSQL.UsersRepository>(Lifestyle.Scoped);
-                        break;
-                }
-                // AuditLog is Postgres-only.
-                container.Register<IAuditRepository, OWSData.Repositories.Implementations.Postgres.AuditRepository>(Lifestyle.Scoped);
-            }
+            container.Register<IConsoleQueriesRepository, OWSData.Repositories.Implementations.Postgres.ConsoleQueriesRepository>(Lifestyle.Scoped);
+            services.AddHostedService(_ => new Services.InstanceCleanupWorker(container));
+            container.Register<IInstanceManagementRepository, OWSData.Repositories.Implementations.Postgres.InstanceManagementRepository>(Lifestyle.Scoped);
+            container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Scoped);
+            container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Scoped);
+            container.Register<IAuditRepository, OWSData.Repositories.Implementations.Postgres.AuditRepository>(Lifestyle.Scoped);
             container.Register<IHeaderCustomerGUID, HeaderCustomerGUID>(Lifestyle.Scoped);
 
             var provider = services.BuildServiceProvider();

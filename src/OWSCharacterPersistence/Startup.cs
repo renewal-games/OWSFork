@@ -14,6 +14,7 @@ using Microsoft.OpenApi.Models;
 using OWSData.Health;
 using OWSData.Repositories.Interfaces;
 using OWSShared;
+using OWSShared.Extensions;
 using OWSShared.Implementations;
 using OWSShared.Interfaces;
 using OWSShared.Middleware;
@@ -43,6 +44,7 @@ namespace OWSCharacterPersistence
         public void ConfigureServices(IServiceCollection services)
         {
             services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo("./temp/DataProtection-Keys"));
+            services.AddPostgresStorage(Configuration);
             services.AddHealthChecks().AddOWSPostgres(Configuration);
 
             services.AddHttpContextAccessor();
@@ -89,7 +91,6 @@ namespace OWSCharacterPersistence
                 c.IncludeXmlComments(filePath);
             });
 
-            services.Configure<OWSShared.Options.StorageOptions>(Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName));
             services.Configure<OWSShared.Options.APIPathOptions>(Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName));
             services.Configure<OWSShared.Options.RabbitMQOptions>(Configuration.GetSection(OWSShared.Options.RabbitMQOptions.SectionName));
             services.Configure<OWSShared.Options.EconomyOptions>(Configuration.GetSection(OWSShared.Options.EconomyOptions.SectionName));
@@ -155,35 +156,16 @@ namespace OWSCharacterPersistence
 
         private void InitializeContainer(IServiceCollection services)
         {
-            var OWSStorageConfig = Configuration.GetSection("OWSStorageConfig");
-            if (OWSStorageConfig.Exists())
-            {
-                string dbBackend = OWSStorageConfig.GetValue<string>("OWSDBBackend");
-
-                switch (dbBackend)
-                {
-                    case "postgres":
-                        container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Scoped);
-                        container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Scoped);
-                        container.Register<IPlayerShopsRepository, OWSData.Repositories.Implementations.Postgres.PlayerShopsRepository>(Lifestyle.Scoped);
-                        break;
-                    default: // Default to MSSQL
-                        container.Register<ICharactersRepository, OWSData.Repositories.Implementations.MSSQL.CharactersRepository>(Lifestyle.Scoped);
-                        container.Register<IUsersRepository, OWSData.Repositories.Implementations.MSSQL.UsersRepository>(Lifestyle.Scoped);
-                        // Player shops are Postgres-only; register the Postgres impl regardless so the
-                        // controller resolves. (Deployments run Postgres.)
-                        container.Register<IPlayerShopsRepository, OWSData.Repositories.Implementations.Postgres.PlayerShopsRepository>(Lifestyle.Scoped);
-                        break;
-                }
-                // AuditLog, join tickets and character owners are Postgres-only, like player shops.
-                container.Register<IAuditRepository, OWSData.Repositories.Implementations.Postgres.AuditRepository>(Lifestyle.Scoped);
-                container.Register<IJoinTicketsRepository, OWSData.Repositories.Implementations.Postgres.JoinTicketsRepository>(Lifestyle.Scoped);
-                container.Register<ICharacterOwnersRepository, OWSData.Repositories.Implementations.Postgres.CharacterOwnersRepository>(Lifestyle.Scoped);
-                container.Register<IZoneOpsRepository, OWSData.Repositories.Implementations.Postgres.ZoneOpsRepository>(Lifestyle.Scoped);
-                container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Scoped);
-                container.Register<IConsoleSettingsRepository, OWSData.Repositories.Implementations.Postgres.ConsoleSettingsRepository>(Lifestyle.Scoped);
-                container.Register<IPlayerReportsRepository, OWSData.Repositories.Implementations.Postgres.PlayerReportsRepository>(Lifestyle.Scoped);
-            }
+            container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Scoped);
+            container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Scoped);
+            container.Register<IPlayerShopsRepository, OWSData.Repositories.Implementations.Postgres.PlayerShopsRepository>(Lifestyle.Scoped);
+            container.Register<IAuditRepository, OWSData.Repositories.Implementations.Postgres.AuditRepository>(Lifestyle.Scoped);
+            container.Register<IJoinTicketsRepository, OWSData.Repositories.Implementations.Postgres.JoinTicketsRepository>(Lifestyle.Scoped);
+            container.Register<ICharacterOwnersRepository, OWSData.Repositories.Implementations.Postgres.CharacterOwnersRepository>(Lifestyle.Scoped);
+            container.Register<IZoneOpsRepository, OWSData.Repositories.Implementations.Postgres.ZoneOpsRepository>(Lifestyle.Scoped);
+            container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Scoped);
+            container.Register<IConsoleSettingsRepository, OWSData.Repositories.Implementations.Postgres.ConsoleSettingsRepository>(Lifestyle.Scoped);
+            container.Register<IPlayerReportsRepository, OWSData.Repositories.Implementations.Postgres.PlayerReportsRepository>(Lifestyle.Scoped);
             container.Register<IHeaderCustomerGUID, HeaderCustomerGUID>(Lifestyle.Scoped);
 
             var provider = services.BuildServiceProvider();

@@ -9,10 +9,8 @@ using OWSShared.Interfaces;
 using OWSShared.Grpc;
 using Google.Protobuf.WellKnownTypes;
 using GuildServiceApp.Protos;
-using MySqlX.XDevAPI;
 using PartyServiceApp.Protos;
 using OWSGuild.Requests.Guild;
-using Microsoft.IdentityModel.Tokens;
 using Google.Protobuf.Collections;
 
 namespace OWSGuild.Service
@@ -57,7 +55,7 @@ namespace OWSGuild.Service
             getInitalGuildSettings.SetData(_charactersRepository, _customerGuid, userName);
 
             GuildToSend guildInformation = await getInitalGuildSettings.Handle();
-            if(!guildInformation.GuildInfo.GuildGuid.IsNullOrEmpty() && ItemStorage.ContainsKey(guildInformation.GuildInfo.GuildGuid))
+            if (!string.IsNullOrEmpty(guildInformation.GuildInfo.GuildGuid) && ItemStorage.ContainsKey(guildInformation.GuildInfo.GuildGuid))
             {
                 guildInformation.GuildBank.GuildCurrentStoredItems.Add(ItemStorage.GetValueOrDefault(guildInformation.GuildInfo.GuildGuid));
             }

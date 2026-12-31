@@ -13,6 +13,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.OpenApi.Models;
 using OWSData.Health;
 using OWSData.Repositories.Interfaces;
+using OWSShared.Extensions;
 using OWSShared.Implementations;
 using OWSShared.Interfaces;
 using OWSShared.Middleware;
@@ -42,6 +43,7 @@ namespace OWSGlobalData
         public void ConfigureServices(IServiceCollection services)
         {
             services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo("./temp/DataProtection-Keys"));
+            services.AddPostgresStorage(Configuration);
             services.AddHealthChecks().AddOWSPostgres(Configuration);
 
             services.AddHttpContextAccessor();
@@ -77,7 +79,6 @@ namespace OWSGlobalData
                 c.IncludeXmlComments(filePath);
             });
 
-            services.Configure<OWSShared.Options.StorageOptions>(Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName));
             services.Configure<OWSShared.Options.APIPathOptions>(Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName));
             services.Configure<OWSShared.Options.RabbitMQOptions>(Configuration.GetSection(OWSShared.Options.RabbitMQOptions.SectionName));
 
@@ -128,21 +129,7 @@ namespace OWSGlobalData
 
         private void InitializeContainer(IServiceCollection services)
         {
-            var OWSStorageConfig = Configuration.GetSection("OWSStorageConfig");
-            if (OWSStorageConfig.Exists())
-            {
-                string dbBackend = OWSStorageConfig.GetValue<string>("OWSDBBackend");
-
-                switch (dbBackend)
-                {
-                    case "postgres":
-                        container.Register<IGlobalDataRepository, OWSData.Repositories.Implementations.Postgres.GlobalDataRepository>(Lifestyle.Scoped);
-                        break;
-                    default: // Default to MSSQL
-                        container.Register<IGlobalDataRepository, OWSData.Repositories.Implementations.MSSQL.GlobalDataRepository>(Lifestyle.Scoped);
-                        break;
-                }
-            }
+            container.Register<IGlobalDataRepository, OWSData.Repositories.Implementations.Postgres.GlobalDataRepository>(Lifestyle.Scoped);
             container.Register<IHeaderCustomerGUID, HeaderCustomerGUID>(Lifestyle.Scoped);
 
             var provider = services.BuildServiceProvider();

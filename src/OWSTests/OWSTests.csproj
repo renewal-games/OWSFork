@@ -17,6 +17,8 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
+    <!-- ActionHouse also defines OWSCharacterPersistence.Controllers.SystemController. -->
+    <ProjectReference Include="..\OWSActionHouse\OWSActionHouse.csproj" Aliases="ActionHouse" />
     <ProjectReference Include="..\OWSCharacterPersistence\OWSCharacterPersistence.csproj" />
     <ProjectReference Include="..\OWSChat\OWSChat.csproj" />
     <ProjectReference Include="..\OWSData\OWSData.csproj" />
