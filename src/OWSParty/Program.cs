@@ -8,6 +8,7 @@ using Microsoft.OpenApi.Models;
 using SimpleInjector;
 using SimpleInjector.Lifestyles;
 using SimpleInjector.Integration.AspNetCore.Mvc;
+using OWSShared.Extensions;
 using OWSShared.Implementations;
 using System.Configuration;
 using OWSData.Health;
@@ -59,6 +60,7 @@ builder.Services.AddMvcCore(config =>
 builder.Services.AddGrpc();
 builder.Services.AddSingleton(typeof(IGrpcServiceActivator<>),
             typeof(GrpcSimpleInjectorActivator<>));
+builder.Services.AddPostgresStorage(builder.Configuration);
 builder.Services.AddHealthChecks().AddOWSPostgres(builder.Configuration);
 
 builder.Services.AddSimpleInjector(container, options =>
@@ -96,28 +98,12 @@ builder.Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName).B
 
 builder.Services.Configure<OWSShared.Options.PublicAPIOptions>(builder.Configuration.GetSection(OWSShared.Options.PublicAPIOptions.SectionName));
 builder.Services.Configure<OWSShared.Options.APIPathOptions>(builder.Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName));
-builder.Services.Configure<OWSShared.Options.StorageOptions>(builder.Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName));
 
 // Register And Validate External Login Provider Options
 // services.ConfigureAndValidate<EpicOnlineServicesOptions>(ExternalLoginProviderOptions.EpicOnlineServices, Configuration.GetSection($"{ExternalLoginProviderOptions.SectionName}:{ExternalLoginProviderOptions.EpicOnlineServices}"));
 
-var OWSStorageConfig = builder.Configuration.GetSection("OWSStorageConfig");
-if (OWSStorageConfig.Exists())
-{
-    string dbBackend = OWSStorageConfig.GetValue<string>("OWSDBBackend");
-
-    switch (dbBackend)
-    {
-        case "postgres":
-            container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Transient);
-            container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
-            break;
-        default: // Default to MSSQL
-            container.Register<ICharactersRepository, OWSData.Repositories.Implementations.MSSQL.CharactersRepository>(Lifestyle.Transient);
-            container.Register<IUsersRepository, OWSData.Repositories.Implementations.MSSQL.UsersRepository>(Lifestyle.Transient);
-            break;
-    }
-}
+container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Transient);
+container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
 
 container.Register<IPublicAPIInputValidation, DefaultPublicAPIInputValidation>(Lifestyle.Singleton);
 container.Register<ICustomCharacterDataSelector, DefaultCustomCharacterDataSelector>(Lifestyle.Singleton);

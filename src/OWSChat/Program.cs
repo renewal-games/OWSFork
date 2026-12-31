@@ -16,6 +16,7 @@ using OWSChat;
 using OWSChat.Service;
 using OWSData.Health;
 using OWSData.Repositories.Interfaces;
+using OWSShared.Extensions;
 using OWSShared.Implementations;
 using OWSShared.Interfaces;
 using OWSShared.Middleware;
@@ -34,7 +35,7 @@ builder.Services.AddHttpContextAccessor();
 builder.Services.AddControllers();
 builder.Services.AddGrpc().AddServiceOptions<ChatService>(ChatService.ConfigureGrpc);
 builder.Services.AddSingleton(typeof(IGrpcServiceActivator<>), typeof(GrpcSimpleInjectorActivator<>));
-builder.Services.Configure<OWSShared.Options.StorageOptions>(builder.Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName));
+builder.Services.AddPostgresStorage(builder.Configuration);
 builder.Services.AddHealthChecks().AddOWSPostgres(builder.Configuration);
 builder.Services.AddSwaggerGen(c =>
 {
@@ -54,11 +55,7 @@ builder.Services.Configure<HostOptions>(ChatLogWriter.ConfigureShutdown);
 
 container.Register<ChatService>();
 container.Register<IHeaderCustomerGUID, HeaderCustomerGUID>(Lifestyle.Scoped);
-if (builder.Configuration.GetValue<string>("OWSStorageConfig:OWSDBBackend") == "postgres")
-    container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
-else
-    container.Register<IUsersRepository, OWSData.Repositories.Implementations.MSSQL.UsersRepository>(Lifestyle.Transient);
-// Sanctions and the chat log are Postgres-only.
+container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
 container.Register<ISanctionsRepository, OWSData.Repositories.Implementations.Postgres.SanctionsRepository>(Lifestyle.Transient);
 container.Register<IChatMembershipRepository, OWSData.Repositories.Implementations.Postgres.ChatMembershipRepository>(Lifestyle.Transient);
 container.Register<IChatLogRepository, OWSData.Repositories.Implementations.Postgres.ChatLogRepository>(Lifestyle.Singleton);

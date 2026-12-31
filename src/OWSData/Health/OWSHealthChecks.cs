@@ -21,7 +21,7 @@ namespace OWSData.Health
         public static IHealthChecksBuilder AddOWSPostgres(this IHealthChecksBuilder builder, IConfiguration configuration)
         {
             string connectionString = configuration["OWSStorageConfig:OWSDBConnectionString"];
-            if (string.IsNullOrEmpty(connectionString) || configuration["OWSStorageConfig:OWSDBBackend"] != "postgres")
+            if (string.IsNullOrEmpty(connectionString))
                 return builder;
 
             var csb = new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false, Timeout = 5, CommandTimeout = 5 };

@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.OpenApi.Models;
 using SimpleInjector;
+using OWSShared.Extensions;
 using OWSShared.Implementations;
 using OWSData.Repositories.Interfaces;
 using OWSShared.Interfaces;
@@ -66,26 +67,11 @@ builder.Services.AddSwaggerGen(c =>
 var apiPathOptions = new OWSShared.Options.APIPathOptions();
 builder.Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName).Bind(apiPathOptions);
 
-builder.Services.Configure<OWSShared.Options.StorageOptions>(builder.Configuration.GetSection(OWSShared.Options.StorageOptions.SectionName));
+builder.Services.AddPostgresStorage(builder.Configuration);
 builder.Services.Configure<OWSShared.Options.APIPathOptions>(builder.Configuration.GetSection(OWSShared.Options.APIPathOptions.SectionName));
 builder.Services.Configure<OWSShared.Options.RabbitMQOptions>(builder.Configuration.GetSection(OWSShared.Options.RabbitMQOptions.SectionName));
 
-var OWSStorageConfig = builder.Configuration.GetSection("OWSStorageConfig");
-if (OWSStorageConfig.Exists())
-{
-    string dbBackend = OWSStorageConfig.GetValue<string>("OWSDBBackend");
-
-    switch (dbBackend)
-    {
-        case "postgres":
-            container.Register<IActionHouseRepository, OWSData.Repositories.Implementations.Postgres.ActionHouseRepository>(Lifestyle.Transient);
-            break;
-        default: // Default to MSSQL
-            container.Register<IActionHouseRepository, OWSData.Repositories.Implementations.MSSQL.ActionHouseRepository>(Lifestyle.Transient);
-            //container.Register<IUsersRepository, OWSData.Repositories.Implementations.MSSQL.UsersRepository>(Lifestyle.Transient);
-            break;
-    }
-}
+container.Register<IActionHouseRepository, OWSData.Repositories.Implementations.Postgres.ActionHouseRepository>(Lifestyle.Transient);
 
 container.Register<IHeaderCustomerGUID, HeaderCustomerGUID>(Lifestyle.Scoped);
 

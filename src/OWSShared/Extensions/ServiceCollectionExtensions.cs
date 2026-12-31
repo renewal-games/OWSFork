@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OWSShared.Implementations;
 using OWSShared.Interfaces;
+using System;
 using System.Linq;
 using Serilog;
 
@@ -38,6 +39,24 @@ namespace OWSShared.Extensions
                     Log.Error($"Found {count} configuration error(s) in {configType}: {aggrErrors}");
                 }
             });
+
+        public static IServiceCollection AddPostgresStorage(this IServiceCollection services, IConfiguration configuration)
+        {
+            const string key = Options.StorageOptions.SectionName + ":" + nameof(Options.StorageOptions.OWSDBBackend);
+            string backend = configuration[key];
+            if (backend != "postgres")
+            {
+                string problem = backend switch
+                {
+                    null => "is missing",
+                    "" => "is empty",
+                    _ => $"has unsupported value '{backend}'"
+                };
+                throw new InvalidOperationException($"{key} {problem}. Expected 'postgres'.");
+            }
+
+            return services.Configure<Options.StorageOptions>(configuration.GetSection(Options.StorageOptions.SectionName));
+        }
 
         /// <summary>
         /// Binds <see cref="Options.UserSessionCacheOptions"/> and refuses to start the host when they are
