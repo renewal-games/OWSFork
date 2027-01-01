@@ -32,7 +32,7 @@ namespace OWSData.Health
             ("characters", "progresssaveseqowner"),
             ("charquests", "claimsaveseq"),         // AddQuestClaimSaveSeq_2026-12-20.sql, used by UpdateCharacterData and CommitRewardClaim with a SaveSeq
             ("charquests", "claimsaveseqowner"),
-            ("charactersaveorders", (string)null),  // AddCharacterSaveOrders_2027-01-01.sql, used by every standalone stats, quests, abilities and custom data save with a SaveSeq
+            ("charactersaveorders", (string)null),  // AddCharacterSaveOrders_2027-01-01.sql, used by every standalone stats, quests, abilities, currency and custom data save with a SaveSeq
             ("quest", (string)null),
             ("jointickets", (string)null),
             ("jointickets", "claimedat"),

@@ -10,6 +10,7 @@ namespace OWSData.Models.Composites
         // "" on success. "stale_revision" when the caller supplied an ExpectedRevision that no longer
         // matches: the wallet it computed lost a race with a shop transaction, so writing it would undo
         // that transaction. Reconcile against NewEconomyRevision/AuthoritativeGold instead of retrying.
+        // "superseded", with Success, when a newer numbered save already stored the wallet: nothing was written.
         public string ReasonCode { get; set; } = "";
 
         // Committed Characters.Gold. On a stale_revision refusal this is what the wallet actually is,

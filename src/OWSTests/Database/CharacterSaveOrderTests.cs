@@ -15,7 +15,7 @@ using Xunit;
 namespace OWSTests.Database
 {
     /// <summary>
-    /// The stats, quests, abilities and custom data saves are handled in the order they reach the Characters row lock,
+    /// The stats, quests, abilities, currency and custom data saves are handled in the order they reach the Characters row lock,
     /// not the order the zone server sent them. A save that carries a SaveSeq is written only when that SaveSeq is above
     /// the one its owner last stored for the same part (CharacterSaveOrders), so a save that timed out on the zone server
     /// and arrives after its newer replacement changes nothing and is answered as a success. The bag has the same rule in
@@ -34,7 +34,7 @@ namespace OWSTests.Database
             _databases = databases;
         }
 
-        public static IEnumerable<object[]> Parts => new[] { "stats", "quests", "abilities", "customdata" }.Select(part => new object[] { part });
+        public static IEnumerable<object[]> Parts => new[] { "stats", "quests", "abilities", "currency", "customdata" }.Select(part => new object[] { part });
 
         [PostgresTheory]
         [MemberData(nameof(Parts))]
@@ -129,7 +129,7 @@ namespace OWSTests.Database
             {
                 Assert.Equal("10", await Stored(part, customerGUID));
             }
-            Assert.Equal(new long[] { 1, 2, 3, 4, 9 }, await StoredOrders(customerGUID));
+            Assert.Equal(new long[] { 1, 2, 3, 4, 5, 9 }, await StoredOrders(customerGUID));
         }
 
         [PostgresTheory]
@@ -150,6 +150,19 @@ namespace OWSTests.Database
             AssertSaved(await Save(part, customerGUID, 20, saveSeq: 5, claim.OwnerToken));
             AssertSaved(await Save(part, customerGUID, 12, saveSeq: 1002, oldToken));
             Assert.Equal("20", await Stored(part, customerGUID));
+        }
+
+        [PostgresFact]
+        public async Task SupersededCurrencySave_ReturnsTheStoredWalletAndLeavesTheRevision()
+        {
+            Guid customerGUID = await SeedCharacter();
+            UpdateCharacterCurrencyResponse newer = await Characters().UpdateCharacterCurrency(customerGUID, CharName, 20, null, saveSeq: 2);
+            UpdateCharacterCurrencyResponse older = await Characters().UpdateCharacterCurrency(customerGUID, CharName, 10, null, saveSeq: 1);
+
+            Assert.True(older.Success);
+            Assert.Equal("superseded", older.ReasonCode);
+            Assert.Equal(20, older.AuthoritativeGold);
+            Assert.Equal(newer.NewEconomyRevision, older.NewEconomyRevision);
         }
 
         [PostgresFact]
@@ -209,6 +222,10 @@ namespace OWSTests.Database
                     };
                     abilities.SetData(Characters(), header);
                     return await abilities.Handle();
+                case "currency":
+                    var currency = new UpdateCharacterCurrencyRequest { CharacterName = CharName, OwnerToken = token, SaveSeq = saveSeq, Gold = value };
+                    currency.SetData(Characters(), header, new EconomyOptions());
+                    return await currency.Handle();
                 case "customdata":
                     var customData = new AddOrUpdateCustomDataRequest
                     {
@@ -233,6 +250,7 @@ namespace OWSTests.Database
                 "stats" => "SELECT Value::TEXT FROM CharStats WHERE CustomerGUID = @CustomerGUID AND StatIdentifier = 'BaseLevel'",
                 "quests" => "SELECT QuestJournalTagContainer FROM CharQuests WHERE CustomerGUID = @CustomerGUID AND QuestIDTag = 'Quest1'",
                 "abilities" => "SELECT CurrentAbilityLevel::TEXT FROM CharAbilities WHERE CustomerGUID = @CustomerGUID AND AbilityIDTag = 'Ability1'",
+                "currency" => "SELECT Gold::TEXT FROM Characters WHERE CustomerGUID = @CustomerGUID",
                 "customdata" => "SELECT FieldValue FROM CustomCharacterData WHERE CustomerGUID = @CustomerGUID AND CustomFieldName = 'Field1'",
                 _ => throw new ArgumentOutOfRangeException(nameof(part))
             };

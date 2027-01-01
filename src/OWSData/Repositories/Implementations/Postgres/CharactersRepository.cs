@@ -913,15 +913,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                 {
                     refusal = "stale_zone";
                 }
-                else if (saveSeq.HasValue)
+                else if (await IsPartSaveSuperseded(conn, tx, customerGUID, characterID.Value, ownerToken, savedPart, saveSeq))
                 {
-                    SaveOrderRow order = await conn.QuerySingleOrDefaultAsync<SaveOrderRow>(PostgresQueries.GetPartSaveOrder,
-                        new { CustomerGUID = customerGUID, CharacterID = characterID.Value, SavedPart = savedPart },
-                        transaction: tx, commandType: CommandType.Text);
-                    if (Superseding(order, ownerToken, saveSeq, order?.PartSaveSeq ?? 0, order?.PartSaveSeqOwner, resendSupersedes: true).HasValue)
-                    {
-                        refusal = "superseded";
-                    }
+                    refusal = "superseded";
                 }
 
                 if (refusal != null)
@@ -931,12 +925,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 await write(conn, tx, characterID.Value);
-                if (saveSeq.HasValue)
-                {
-                    await conn.ExecuteAsync(PostgresQueries.SetPartSaveOrder,
-                        new { CustomerGUID = customerGUID, CharacterID = characterID.Value, SavedPart = savedPart, SaveSeq = saveSeq.Value, OwnerToken = ownerToken },
-                        transaction: tx, commandType: CommandType.Text);
-                }
+                await StorePartSaveOrder(conn, tx, customerGUID, characterID.Value, ownerToken, savedPart, saveSeq);
                 await tx.CommitAsync();
                 return null;
             }
@@ -944,6 +933,32 @@ namespace OWSData.Repositories.Implementations.Postgres
             {
                 try { await tx.RollbackAsync(); } catch { /* connection already gone */ }
                 throw;
+            }
+        }
+
+        // Both need the Characters row locked and the stale-owner check passed, and do nothing without a SaveSeq.
+        private static async Task<bool> IsPartSaveSuperseded(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, string savedPart, long? saveSeq)
+        {
+            if (!saveSeq.HasValue)
+            {
+                return false;
+            }
+
+            SaveOrderRow order = await conn.QuerySingleOrDefaultAsync<SaveOrderRow>(PostgresQueries.GetPartSaveOrder,
+                new { CustomerGUID = customerGUID, CharacterID = characterID, SavedPart = savedPart },
+                transaction: tx, commandType: CommandType.Text);
+            return Superseding(order, ownerToken, saveSeq, order?.PartSaveSeq ?? 0, order?.PartSaveSeqOwner, resendSupersedes: true).HasValue;
+        }
+
+        private static async Task StorePartSaveOrder(DbConnection conn, DbTransaction tx, Guid customerGUID, int characterID,
+            Guid? ownerToken, string savedPart, long? saveSeq)
+        {
+            if (saveSeq.HasValue)
+            {
+                await conn.ExecuteAsync(PostgresQueries.SetPartSaveOrder,
+                    new { CustomerGUID = customerGUID, CharacterID = characterID, SavedPart = savedPart, SaveSeq = saveSeq.Value, OwnerToken = ownerToken },
+                    transaction: tx, commandType: CommandType.Text);
             }
         }
 
@@ -1815,7 +1830,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 NewEconomyRevision = revision
             };
 
-        public async Task<UpdateCharacterCurrencyResponse> UpdateCharacterCurrency(Guid customerGUID, string characterName, int gold, Guid? ownerToken, long? expectedRevision = null)
+        public async Task<UpdateCharacterCurrencyResponse> UpdateCharacterCurrency(Guid customerGUID, string characterName, int gold, Guid? ownerToken, long? expectedRevision = null, long? saveSeq = null)
         {
             // Participate in the economy-revision protocol instead of a blind overwrite: lock the
             // character row (serializing with shop Purchase/ClaimEscrow, which also FOR UPDATE the
@@ -1861,6 +1876,19 @@ namespace OWSData.Repositories.Implementations.Postgres
                     };
                 }
 
+                if (await IsPartSaveSuperseded(conn, transaction, customerGUID, character.CharacterID, ownerToken, "currency", saveSeq))
+                {
+                    transaction.Rollback();
+                    return new UpdateCharacterCurrencyResponse
+                    {
+                        Success = true,
+                        ErrorMessage = "",
+                        ReasonCode = "superseded",
+                        NewEconomyRevision = character.EconomyRevision,
+                        AuthoritativeGold = character.Gold
+                    };
+                }
+
                 // Opt-in optimistic guard, same reasoning as UpdateCharacterInventory. This write is
                 // absolute, so without the guard a wallet computed before a purchase can be written
                 // back over it: a buyer whose Purchase response was lost keeps its pre-purchase gold
@@ -1879,6 +1907,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 long newRevision = await transaction.ExecuteScalarAsync<long>(PlayerShopQueries.SetGoldAndBumpRevisionByName, parameters);
+                await StorePartSaveOrder(conn, transaction, customerGUID, character.CharacterID, ownerToken, "currency", saveSeq);
                 transaction.Commit();
                 return new UpdateCharacterCurrencyResponse
                 {

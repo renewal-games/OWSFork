@@ -175,7 +175,7 @@ namespace OWSDatabaseMigrations
         // List only scripts that are safe to run on a database that has the rest of the schema.
         private static readonly IReadOnlyDictionary<string, string> BaselineChecks = new Dictionary<string, string>
         {
-            // Every standalone stats, quests, abilities and custom data save that sends a SaveSeq uses this table;
+            // Every standalone stats, quests, abilities, currency and custom data save that sends a SaveSeq uses this table;
             // without it each one fails.
             ["SamsaraUpdates/AddCharacterSaveOrders_2027-01-01.sql"] =
                 "SELECT to_regclass('public.charactersaveorders') IS NOT NULL",
