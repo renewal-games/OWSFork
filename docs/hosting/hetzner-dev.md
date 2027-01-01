@@ -671,7 +671,9 @@ WHERE WorldServerID = <world_server> AND ServerStatus = 1
 
 Every app service answers `GET /health` with `Healthy` (200) or `Unhealthy` (503). The check logs in to
 Postgres fresh with the service's own connection string, so a stale password fails even while pooled
-connections still work; InstanceManagement also opens a RabbitMQ connection. Results are cached for 10 s,
+connections still work; InstanceManagement also opens a RabbitMQ connection. An empty connection string is
+`Unhealthy` too, and so is CharacterPersistence outside Development without `OWS_SAMSARA_SERVICE_KEY`, since it
+rejects every protected call. The service's log names the missing setting. Results are cached for 10 s,
 so the public `/health` cannot flood the database. `docker ps` shows each container `(healthy)` or
 `(unhealthy)`. Chat serves `/health` on loopback port `44351`, because cleartext 50051 is HTTP/2 only.
 
