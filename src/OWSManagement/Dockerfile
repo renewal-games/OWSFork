@@ -29,4 +29,6 @@ FROM base AS final
 WORKDIR /app
 COPY --from=publish /app/publish .
 COPY --from=build-node /wwwroot/dist ./wwwroot/dist
+ARG OWS_GIT_COMMIT=
+ENV OWS_GIT_COMMIT=$OWS_GIT_COMMIT
 ENTRYPOINT ["dotnet", "OWSManagement.dll"]
