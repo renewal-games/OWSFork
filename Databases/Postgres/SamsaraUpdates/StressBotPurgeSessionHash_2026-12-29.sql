@@ -1,7 +1,46 @@
--- Replaces AddStressBotPurge_2026-11-04's PurgeStressBots so that it still finds the bots' user_logout audit rows. Login
--- and logout rows now carry the SHA-256 of the session GUID ('sessionHash') instead of the GUID ('userSessionGuid'),
--- which is a bearer credential. Rows written before that keep the GUID, so both are matched. The rows' 'session', the
--- first 8 characters of the hash, is for people to read: 32 bits are too few to delete by. Nothing else changes.
+-- Login and logout audit rows now carry the SHA-256 of the session GUID ('sessionHash') instead of the GUID
+-- ('userSessionGuid'), which is a bearer credential that every moderator could read. This script rewrites the rows
+-- already stored and makes PurgeStressBots find the bots' user_logout rows by the hash.
+--
+-- HashAuditSessionGuids replaces the GUID in the public API's login and logout rows with what the handlers now write:
+-- 'sessionHash' and 'session', its first 8 characters ('none' and null for a refused login). Other fields stay. Returns
+-- the number of rows changed. An older public API that is still running after this script adds rows with the GUID, so
+-- run it once more when the new one has replaced it: SELECT HashAuditSessionGuids();
+--
+-- Idempotent: safe to run more than once.
+CREATE OR REPLACE FUNCTION HashAuditSessionGuids()
+    RETURNS BIGINT
+    LANGUAGE plpgsql
+AS
+$$
+DECLARE
+    _Count BIGINT;
+BEGIN
+    -- The hash is GrpcSessionAuth.SessionHash: of the GUID in lowercase with hyphens, in lowercase hex.
+    UPDATE AuditLog A
+    SET Detail = ((O.Detail - 'userSessionGuid')
+        || jsonb_build_object('session', COALESCE(LEFT(O.SessionHash, 8), 'none'), 'sessionHash', O.SessionHash))::TEXT
+    FROM (SELECT J.AuditLogID, J.Detail,
+                 ENCODE(SHA256(CONVERT_TO(NULLIF(NULLIF(LOWER(J.Detail ->> 'userSessionGuid'), ''),
+                                                 '00000000-0000-0000-0000-000000000000'), 'UTF8')), 'hex') AS SessionHash
+          FROM (SELECT L.AuditLogID, SamsaraTryJsonb(L.Detail) AS Detail
+                FROM AuditLog L
+                WHERE L.Source = 'publicapi'
+                  AND L.Action IN ('user_login', 'user_logout')
+                  AND L.Detail LIKE '%"userSessionGuid"%') J
+          WHERE J.Detail ? 'userSessionGuid') O
+    WHERE A.AuditLogID = O.AuditLogID;
+    GET DIAGNOSTICS _Count = ROW_COUNT;
+    RETURN _Count;
+END
+$$;
+
+SELECT HashAuditSessionGuids();
+
+-- Replaces AddStressBotPurge_2026-11-04's PurgeStressBots. Two things change. It matches logout rows by the session hash
+-- as well as by the GUID, which rows from an older public API can still hold; the 8-character 'session' is for people to
+-- read, as 32 bits are too few to delete by. And a login row is a bot's only when it is a password login: a Steam
+-- login's Actor is the player's display name, which can be anything, a bot's email included.
 --
 -- PurgeStressBots removes the zone stress test's bot accounts and every row they own or wrote, in one transaction.
 -- The stress test seeds them before a run and purges them after it (ragna-remake
@@ -67,6 +106,7 @@ BEGIN
     SELECT A.CustomerGUID, LOWER(SamsaraTryJsonb(A.Detail) ->> 'userSessionGuid')
     FROM AuditLog A
     WHERE A.Action = 'user_login'
+      AND A.Target = 'password'
       AND (A.CustomerGUID, LOWER(TRIM(A.Actor))) IN (SELECT CustomerGUID, Email FROM StressUsers)
       AND SamsaraTryJsonb(A.Detail) ->> 'userSessionGuid' NOT IN ('', '00000000-0000-0000-0000-000000000000');
 
@@ -79,6 +119,7 @@ BEGIN
     SELECT A.CustomerGUID, SamsaraTryJsonb(A.Detail) ->> 'sessionHash'
     FROM AuditLog A
     WHERE A.Action = 'user_login'
+      AND A.Target = 'password'
       AND (A.CustomerGUID, LOWER(TRIM(A.Actor))) IN (SELECT CustomerGUID, Email FROM StressUsers)
       AND SamsaraTryJsonb(A.Detail) ->> 'sessionHash' <> '';
 
@@ -177,11 +218,12 @@ BEGIN
                OR (ReporterUserGUID IS NULL
                    AND (CustomerGUID, LOWER(ReporterName)) IN (SELECT CustomerGUID, CharName FROM StressChars))$q$],
         ['AccountSanctions', 'AccountSanctions', $q$DELETE FROM AccountSanctions WHERE UserGUID IN (SELECT UserGUID FROM StressUsers)$q$],
-        -- user_login: Actor is the typed email. zone_join, trade_completed: Actor (and trade Target) are characters.
-        -- user_logout: the session GUID or its hash in Detail ties it to the bot; Actor ("unknown" after an expired
-        -- session, for players too) and Target may not.
+        -- user_login with Target "password": Actor is the typed email. zone_join, trade_completed: Actor (and trade
+        -- Target) are characters. user_logout: the session GUID or its hash in Detail ties it to the bot; Actor
+        -- ("unknown" after an expired session, for players too) and Target may not.
         ['AuditLog', 'AuditLog', $q$DELETE FROM AuditLog A
             WHERE (A.Action = 'user_login'
+                   AND A.Target = 'password'
                    AND (A.CustomerGUID, LOWER(TRIM(A.Actor))) IN (SELECT CustomerGUID, Email FROM StressUsers))
                OR (A.Action IN ('zone_join', 'trade_completed')
                    AND (A.CustomerGUID, LOWER(A.Actor)) IN (SELECT CustomerGUID, CharName FROM StressChars))

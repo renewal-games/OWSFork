@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Dapper;
 using Microsoft.AspNetCore.Mvc;
@@ -22,8 +25,8 @@ namespace OWSTests.Database
 {
     /// <summary>
     /// PurgeStressBots finds a bot's user_logout audit rows through the session in their Detail: the hash the login
-    /// and logout handlers write, or the session GUID that older rows hold. The rows of real players stay. The purge exists only
-    /// in the migrated schema.
+    /// and logout handlers write, or the session GUID that older rows hold. The rows of real players stay. The migration
+    /// that taught it the hash also replaces the GUID in stored rows. Both exist only in the migrated schema.
     /// </summary>
     public class StressBotPurgeAuditTests : IClassFixture<PostgresTestDatabases>
     {
@@ -98,6 +101,83 @@ namespace OWSTests.Database
             await Purge();
 
             Assert.Equal(new[] { ("unknown", "user_logout") }, await AuditRows());
+        }
+
+        // A Steam login's actor is the display name, which the player picks.
+        [PostgresTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Purge_KeepsASteamPlayerNamedLikeABotsEmail(bool olderRows)
+        {
+            await Register(BotEmail, "Stress");
+            Guid steam = Guid.NewGuid();
+            string hash = GrpcSessionAuth.SessionHash(steam);
+            await Audit().Add(_customer.CustomerGUID, "publicapi", BotEmail, "user_login", "steam:76561198000000001",
+                olderRows ? new { method = "steam", userSessionGuid = steam } : new { method = "steam", sessionHash = hash });
+            await Audit().Add(_customer.CustomerGUID, "publicapi", "Real", "user_logout", null,
+                olderRows ? new { userSessionGuid = steam } : new { sessionHash = hash });
+
+            await Purge();
+
+            Assert.Equal(new[] { (BotEmail, "user_login"), ("Real", "user_logout") }, await AuditRows());
+        }
+
+        // A session that is live at deploy stays valid for up to 72 hours, so its GUID must leave the stored rows too.
+        [PostgresFact]
+        public async Task Migration_ReplacesTheSessionGuidInStoredRows()
+        {
+            await Register(BotEmail, "Stress");
+            await Register(RealEmail, "Real");
+            Guid bot = Guid.NewGuid();
+            Guid live = await Login(RealEmail);
+            await ClearAudit();
+            await Audit().Add(_customer.CustomerGUID, "publicapi", RealEmail, "user_login", "password", new { method = "password", result = "ok", userSessionGuid = live });
+            await Audit().Add(_customer.CustomerGUID, "publicapi", "Persona", "user_login", "steam:1", new { method = "steam", result = "banned", userSessionGuid = (Guid?)null });
+            await Audit().Add(_customer.CustomerGUID, "publicapi", "unknown", "user_logout", null, new { userSessionGuid = Guid.Empty });
+            await Audit().Add(_customer.CustomerGUID, "publicapi", "unknown", "user_logout", null, "not json \"userSessionGuid\"");
+            await Audit().Add(_customer.CustomerGUID, "zone", "Staff", "staff_action", "x", new { userSessionGuid = "kept" });
+            await Audit().Add(_customer.CustomerGUID, "publicapi", BotEmail, "user_login", "password", new { method = "password", result = "ok", userSessionGuid = bot });
+            await Audit().Add(_customer.CustomerGUID, "publicapi", "unknown", "user_logout", null, new { userSessionGuid = bot });
+
+            await RunMigration();
+            List<string> details = await AuditDetails();
+            await RunMigration(); // idempotent
+
+            Assert.Equal(details, await AuditDetails());
+            AssertJson(new { method = "password", result = "ok", session = GrpcSessionAuth.SessionTag(live), sessionHash = GrpcSessionAuth.SessionHash(live) }, details[0]);
+            AssertJson(new { method = "steam", result = "banned", session = "none", sessionHash = (string)null }, details[1]);
+            AssertJson(new { session = "none", sessionHash = (string)null }, details[2]);
+            Assert.Equal("not json \"userSessionGuid\"", details[3]);
+            AssertJson(new { userSessionGuid = "kept" }, details[4]);
+            AssertJson(new { method = "password", result = "ok", session = GrpcSessionAuth.SessionTag(bot), sessionHash = GrpcSessionAuth.SessionHash(bot) }, details[5]);
+            AssertJson(new { session = GrpcSessionAuth.SessionTag(bot), sessionHash = GrpcSessionAuth.SessionHash(bot) }, details[6]);
+
+            await Purge(); // Still finds the bot's converted rows, and only those.
+            Assert.Equal(details.Take(5), await AuditDetails());
+        }
+
+        private static void AssertJson(object expected, string actual) =>
+            Assert.True(JsonNode.DeepEquals(JsonSerializer.SerializeToNode(expected), JsonNode.Parse(actual)), actual);
+
+        private async Task RunMigration()
+        {
+            string script = await File.ReadAllTextAsync(Path.Combine(PostgresTestDatabases.FindRepoRoot(),
+                "Databases", "Postgres", "SamsaraUpdates", "StressBotPurgeSessionHash_2026-12-29.sql"));
+            await using var connection = new NpgsqlConnection(Db);
+            await connection.ExecuteAsync(script);
+        }
+
+        private async Task ClearAudit()
+        {
+            await using var connection = new NpgsqlConnection(Db);
+            await connection.ExecuteAsync("DELETE FROM AuditLog WHERE CustomerGUID = @CustomerGUID", _customer);
+        }
+
+        private async Task<List<string>> AuditDetails()
+        {
+            await using var connection = new NpgsqlConnection(Db);
+            return (await connection.QueryAsync<string>(
+                "SELECT Detail FROM AuditLog WHERE CustomerGUID = @CustomerGUID ORDER BY AuditLogID", _customer)).ToList();
         }
 
         private string Db => _databases.ConnectionString(SchemaSource.Migrated);
