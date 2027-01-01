@@ -15,7 +15,7 @@ using Xunit;
 namespace OWSTests.Database
 {
     /// <summary>
-    /// CommitRewardClaim saves a dialogue reward's bag, quest rows and claim field together or not at all, and a retry
+    /// CommitRewardClaim saves a quest or dialogue reward's bag, quest rows and claim field together or not at all, and a retry
     /// with the same OperationId replays the committed result instead of writing again. Migrated schema only:
     /// PlayerShopOperations, EconomyRevision, InventorySaveSeq and CharQuests are not in setup.sql.
     /// </summary>
@@ -134,6 +134,66 @@ namespace OWSTests.Database
             Assert.Equal("stale_revision", refused.ReasonCode);
             Assert.True(committed.Success, committed.ReasonCode);
             Assert.Equal(new[] { "Bow" }, await Items(source, customerGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.Migrated, "CharInventoryItems")]
+        [InlineData(SchemaSource.Migrated, "CharQuests")]
+        [InlineData(SchemaSource.Migrated, "CustomCharacterData")]
+        [InlineData(SchemaSource.Migrated, "PlayerShopOperations")]
+        public async Task QuestCompletionThatFailsOnAnyWrite_KeepsNothing_AndTheResendPaysOnce(SchemaSource source, string failingTable)
+        {
+            Guid customerGUID = await SeedCharacter(source);
+            long revision = await Revision(source, customerGUID);
+            CommitRewardClaimRequest completion = Request(source, customerGUID, Guid.NewGuid(), "Potion", revision, saveSeq: 10);
+
+            await using var connection = new NpgsqlConnection(_databases.ConnectionString(source));
+            await connection.ExecuteAsync($@"CREATE FUNCTION reject_claim_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'claim write failed'; END; $$;
+                CREATE TRIGGER reject_claim_write BEFORE INSERT OR UPDATE ON {failingTable}
+                FOR EACH ROW WHEN (NEW.CustomerGUID = '{customerGUID}') EXECUTE FUNCTION reject_claim_write()");
+            UpdateCharacterDataResponse failed;
+            try
+            {
+                failed = await completion.Handle();
+            }
+            finally
+            {
+                await connection.ExecuteAsync("DROP FUNCTION reject_claim_write() CASCADE");
+            }
+
+            Assert.False(failed.Success);
+            Assert.Equal("error", failed.ReasonCode);
+            await AssertNothingWritten(source, customerGUID, revision);
+
+            UpdateCharacterDataResponse resent = await completion.Handle();
+            UpdateCharacterDataResponse again = await completion.Handle();
+
+            Assert.True(resent.Success, resent.ReasonCode);
+            Assert.True(again.Success, again.ReasonCode);
+            Assert.Equal(resent.NewEconomyRevision, again.NewEconomyRevision);
+            Assert.Equal(new[] { "Potion" }, await Items(source, customerGUID));
+            Assert.Equal(ClaimedJournal, await Journal(source, customerGUID));
+            Assert.Equal("{\"claims\":[\"Potion\"]}", await Field(source, customerGUID));
+            Assert.Equal(revision + 1, await Revision(source, customerGUID));
+        }
+
+        [PostgresTheory]
+        [InlineData(SchemaSource.Migrated)]
+        public async Task DialogueItemWithoutQuestRows_WritesTheBagAndTheClaim(SchemaSource source)
+        {
+            Guid customerGUID = await SeedCharacter(source);
+            long revision = await Revision(source, customerGUID);
+            CommitRewardClaimRequest item = Request(source, customerGUID, Guid.NewGuid(), "Potion", revision, saveSeq: 10);
+            item.CharacterQuests = new List<UpdateCharacterQuest>();
+
+            UpdateCharacterDataResponse result = await item.Handle();
+
+            Assert.True(result.Success, result.ReasonCode);
+            Assert.Equal(new[] { "Potion" }, await Items(source, customerGUID));
+            Assert.Null(await Journal(source, customerGUID));
+            Assert.Equal("{\"claims\":[\"Potion\"]}", await Field(source, customerGUID));
+            Assert.Equal(revision + 1, await Revision(source, customerGUID));
         }
 
         [PostgresTheory]

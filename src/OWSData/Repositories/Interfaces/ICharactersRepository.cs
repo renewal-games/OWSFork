@@ -74,7 +74,7 @@ namespace OWSData.Repositories.Interfaces
         Task<UpdateCharacterDataResponse> UpdateCharacterData(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests,
             IEnumerable<UpdateCharacterInventory> updateCharacterInventory, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken,
             int? callerZoneInstanceId = null, long? expectedRevision = null, bool requireExpectedRevision = false, long? saveSeq = null);
-        // A dialogue reward claim: the whole bag, quest rows and one custom data field in one transaction, all or
+        // A quest or dialogue reward claim: the whole bag, quest rows and one custom data field in one transaction, all or
         // nothing. expectedRevision is required and every bag refusal (revision_required, superseded, stale_revision)
         // refuses the whole claim. It is also "superseded" when a newer combined save already wrote its quests and stats.
         // operationId makes a retry safe: a committed claim replays its stored result.

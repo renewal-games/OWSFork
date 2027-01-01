@@ -8,8 +8,9 @@ using System.Threading.Tasks;
 
 namespace OWSCharacterPersistence.Requests.Characters
 {
-    // A dialogue reward the player may claim once (the tutorial starter weapon): the bag with the reward, the quest
-    // rows that record the choice and the custom data field that holds the claim are saved together or not at all.
+    // A reward the player may claim once (a finished quest's items, a dialogue item, the tutorial starter weapon): the bag
+    // with the reward, the quest rows it finishes or records (none for a plain dialogue item) and the custom data field
+    // that holds the claim are saved together or not at all.
     public class CommitRewardClaimRequest : IOwnedCharacterWrite
     {
         public string CharacterName { get; set; }
