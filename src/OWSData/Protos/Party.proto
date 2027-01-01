@@ -82,6 +82,9 @@ message PartyToSend
 
 service PartyApp
 {
+	// On UNAUTHENTICATED with trailer party-auth-reason=character_mismatch, reselect
+	// the character before registering again. Repeated failures return RESOURCE_EXHAUSTED
+	// during a cooldown and can carry the same trailer from the last failed check.
 	rpc RegisterParty(PartyRegister) returns (stream PartyToSend);
 	rpc SendPartyMsg (PartyToSend) returns (google.protobuf.Empty);
 }

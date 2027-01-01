@@ -222,8 +222,81 @@ namespace OWSTests.Party
                 () => service.RegisterParty(request, null, context));
 
             Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            Assert.Equal(expectedCause == "character_mismatch" ? expectedCause : null,
+                ex.Trailers.GetValue("party-auth-reason"));
             Assert.False(PartyService._partyClients.ContainsKey(LeaderName));
             log.AssertSingle("party", "invalid_session", "/party.PartyApp/RegisterParty", expectedCause);
+        }
+
+        [Theory]
+        [InlineData(OtherName)]
+        [InlineData("")]
+        public async Task RegisterParty_RepeatedMismatch_ThrottlesOnlyThatSessionBeforeLookup(string selectedName)
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            using RejectionLog log = new RejectionLog();
+            Guid session = Guid.NewGuid();
+            int lookups = 0;
+            IUsersRepository users = FakeRepository.Create<IUsersRepository>((method, args) =>
+            {
+                Assert.Equal(nameof(IUsersRepository.GetUserSession), method.Name);
+                lookups++;
+                return Task.FromResult(new GetUserSession { UserGuid = Guid.NewGuid(), SelectedCharacterName = selectedName });
+            });
+            var request = new PartyRegister { CustomerGuid = CustomerGuid.ToString(), UserName = LeaderName };
+
+            Task<RpcException> Register(Guid id)
+            {
+                // Each RPC can get a fresh service instance, even on the same connection.
+                var service = new PartyService(null, users, new HeaderCustomerGUID(), NullLogger<PartyService>.Instance);
+                return Assert.ThrowsAsync<RpcException>(() => service.RegisterParty(request, null, SessionContext(id)));
+            }
+
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                RpcException rejected = await Register(session);
+                Assert.Equal(StatusCode.Unauthenticated, rejected.StatusCode);
+            }
+
+            RpcException throttled = await Register(session);
+            Assert.Equal(StatusCode.ResourceExhausted, throttled.StatusCode);
+            Assert.Equal("character_mismatch", throttled.Trailers.GetValue("party-auth-reason"));
+            Assert.Equal(3, lookups);
+            Assert.Equal(3, log.Rejections.Count);
+            Assert.Equal(StatusCode.Unauthenticated, (await Register(Guid.NewGuid())).StatusCode);
+            Assert.Equal(4, lookups);
+        }
+
+        [Fact]
+        public async Task RegisterParty_SuccessClearsEarlierRejections()
+        {
+            using SessionAuthFlag flag = new SessionAuthFlag(true);
+            (PartyService service, List<string> calls) = CreateService();
+            var request = new PartyRegister { CustomerGuid = CustomerGuid.ToString(), UserName = OtherName };
+
+            async Task ExpectMismatch()
+            {
+                RpcException ex = await Assert.ThrowsAsync<RpcException>(() =>
+                    service.RegisterParty(request, null, SessionContext(LeaderSession)));
+                Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+            }
+
+            await ExpectMismatch();
+            await ExpectMismatch();
+
+            using var stop = new CancellationTokenSource();
+            var context = SessionContext(LeaderSession);
+            context.CallCancellation = stop.Token;
+            Task stream = service.RegisterParty(new PartyRegister
+            {
+                CustomerGuid = CustomerGuid.ToString(), UserName = LeaderName
+            }, null, context);
+            stop.Cancel();
+            await stream;
+            Assert.Equal(new[] { nameof(ICharactersRepository.GetInitialPartySettings) }, calls);
+
+            await ExpectMismatch();
+            await ExpectMismatch();
         }
 
         [Fact]
@@ -372,13 +445,14 @@ namespace OWSTests.Party
     {
         public Metadata Headers { get; } = new Metadata();
         public string MethodName { get; set; } = "/party.PartyApp/SendPartyMsg";
+        public CancellationToken CallCancellation { get; set; }
 
         protected override string MethodCore => MethodName;
         protected override string HostCore => "localhost";
         protected override string PeerCore => "ipv4:127.0.0.1:0";
         protected override DateTime DeadlineCore => DateTime.MaxValue;
         protected override Metadata RequestHeadersCore => Headers;
-        protected override CancellationToken CancellationTokenCore => CancellationToken.None;
+        protected override CancellationToken CancellationTokenCore => CallCancellation;
         protected override Metadata ResponseTrailersCore { get; } = new Metadata();
         protected override Status StatusCore { get; set; }
         protected override WriteOptions WriteOptionsCore { get; set; }
