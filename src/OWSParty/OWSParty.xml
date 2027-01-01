@@ -4,6 +4,9 @@
         <name>OWSParty</name>
     </assembly>
     <members>
+        <member name="P:OWSParty.Service.PartyService.SessionRecheckInterval">
+            <summary>How often an open party stream re-reads its session. Tests shorten it.</summary>
+        </member>
         <member name="T:Program">
             <summary>
             Auto-generated public partial Program class for top-level statement apps.
