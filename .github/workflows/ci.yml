@@ -65,6 +65,9 @@ jobs:
     - name: Check off-box backup retention
       run: bash ../scripts/hetzner/test-offbox-expiry.sh
 
+    - name: Check database password drift detection
+      run: bash ../scripts/hetzner/test-db-password-drift.sh
+
     - name: Check that backup and restore checks catch failures
       run: bash ../scripts/hetzner/test-backup-checks.sh
 
