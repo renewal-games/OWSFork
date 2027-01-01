@@ -15,6 +15,7 @@ using System;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -687,7 +688,7 @@ namespace OWSInstanceLauncher.Services
 
         private async Task ShutDownInstanceLauncherRequest(int worldServerId)
         {
-            var instanceManagementHttpClient = _httpClientFactory.CreateClient("OWSInstanceManagement");
+            using var instanceManagementHttpClient = _httpClientFactory.CreateClient("OWSInstanceManagement");
 
             var worldServerIDRequestPayload = new
             {
@@ -699,7 +700,7 @@ namespace OWSInstanceLauncher.Services
 
             var shutDownInstanceLauncherRequest = new StringContent(JsonSerializer.Serialize(worldServerIDRequestPayload), Encoding.UTF8, "application/json");
 
-            var request = new HttpRequestMessage()
+            using var request = new HttpRequestMessage()
             {
                 RequestUri = new Uri(instanceManagementHttpClient.BaseAddress + "api/Instance/ShutDownInstanceLauncher"),
                 Method = HttpMethod.Post,
@@ -707,14 +708,13 @@ namespace OWSInstanceLauncher.Services
             };
             request.Headers.Add("X-LauncherGUID", _launcherGUID.ToString());
 
-            var responseMessage = await instanceManagementHttpClient.SendAsync(request);
-
-            return;
+            using var responseMessage = await instanceManagementHttpClient.SendAsync(request);
+            responseMessage.EnsureSuccessStatusCode();
         }
 
         private async Task SetZoneInstanceStatus(int zoneInstanceID, int instanceStatus)
         {
-            var instanceManagementHttpClient = _httpClientFactory.CreateClient("OWSInstanceManagement");
+            using var instanceManagementHttpClient = _httpClientFactory.CreateClient("OWSInstanceManagement");
 
             var setZoneInstanceStatusRequestPayload = new
             {
@@ -725,11 +725,14 @@ namespace OWSInstanceLauncher.Services
                 }
             };
 
-            var setZoneInstanceStatusRequest = new StringContent(JsonSerializer.Serialize(setZoneInstanceStatusRequestPayload), Encoding.UTF8, "application/json");
-
-            var responseMessage = await instanceManagementHttpClient.PostAsync("api/Instance/SetZoneInstanceStatus", setZoneInstanceStatusRequest);
-
-            return;
+            using var setZoneInstanceStatusRequest = new StringContent(JsonSerializer.Serialize(setZoneInstanceStatusRequestPayload), Encoding.UTF8, "application/json");
+            using var responseMessage = await instanceManagementHttpClient.PostAsync("api/Instance/SetZoneInstanceStatus", setZoneInstanceStatusRequest);
+            responseMessage.EnsureSuccessStatusCode();
+            var result = await responseMessage.Content.ReadFromJsonAsync<SuccessAndErrorMessage>();
+            if (result?.Success != true)
+            {
+                throw new InvalidOperationException($"Instance Management did not acknowledge status {instanceStatus} for Zone Instance {zoneInstanceID}. {result?.ErrorMessage}");
+            }
         }
 
         // Instance Management decides expected vs unexpected from the instance's row; this only reports the exit code.
