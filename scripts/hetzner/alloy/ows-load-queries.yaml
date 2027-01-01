@@ -1,5 +1,6 @@
-# Zone and player load from the game database, for the "OWS load" Grafana dashboard. Read by the
-# prometheus.exporter.postgres "ows_load" component in api-box.alloy (postgres_exporter query format).
+# Zone and player load from the game database, for the "OWS load" Grafana dashboard, and launcher heartbeats for the
+# "Zone host launcher silent" alert. Read by the prometheus.exporter.postgres "ows_load" component in api-box.alloy
+# (postgres_exporter query format).
 # Zone columns are NULL (NaN) until a zone server built with the heartbeat stats reports.
 # The alloy_monitor role needs the column grants in docs/hosting/hetzner-dev.md (Load dashboard).
 ows_zone:
@@ -52,6 +53,31 @@ ows_zone:
     - heartbeat_age_seconds:
         usage: "GAUGE"
         description: "Seconds since the zone server's last heartbeat"
+
+# One row per launcher that started and has not shut down gracefully (ServerStatus = 1). ows_zone cannot show a dead
+# host: CleanUpInstances deletes its MapInstances rows after 2 minutes. Keep this a separate query, so a missing grant
+# here cannot take the zone metrics down. LastHeartbeat is TIMESTAMPTZ, so NOW() and not LOCALTIMESTAMP.
+ows_launcher:
+  query: |
+    SELECT WS.WorldServerID::text AS world_server,
+           WS.ServerRegion AS region,
+           EXTRACT(EPOCH FROM NOW() - WS.LastHeartbeat) AS heartbeat_age_seconds,
+           CASE WHEN WS.LastHeartbeat IS NULL THEN 1 ELSE 0 END AS heartbeat_missing
+    FROM WorldServers WS
+    WHERE WS.ServerStatus = 1
+  metrics:
+    - world_server:
+        usage: "LABEL"
+        description: "WorldServerID"
+    - region:
+        usage: "LABEL"
+        description: "World server region"
+    - heartbeat_age_seconds:
+        usage: "GAUGE"
+        description: "Seconds since the launcher's last health cycle; NaN when it has no heartbeat"
+    - heartbeat_missing:
+        usage: "GAUGE"
+        description: "1 when the launcher is marked active but has no heartbeat, else 0"
 
 ows_online:
   query: "SELECT COUNT(*) AS characters_in_zones FROM CharOnMapInstance"

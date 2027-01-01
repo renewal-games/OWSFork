@@ -176,7 +176,8 @@ prometheus.scrape "db" {
   forward_to = [prometheus.relabel.instance.receiver]
 }
 
-// Zone and player load (ows_zone_*, ows_online_*) from the game database, for the "OWS load" dashboard.
+// Zone and player load (ows_zone_*, ows_online_*) from the game database, for the "OWS load" dashboard, and launcher
+// heartbeats (ows_launcher_*) for the "Zone host launcher silent" alert.
 prometheus.exporter.postgres "ows_load" {
   data_source_names          = [string.replace(sys.env("POSTGRES_MONITOR_DSN"), "/postgres?", "/openworldserver?")]
   custom_queries_config_path = "/etc/alloy/ows-load-queries.yaml"
