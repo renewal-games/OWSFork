@@ -194,8 +194,11 @@ It sits behind the `admin` compose profile, so a plain `up -d` never starts it: 
 `https://87-99-150-89.sslip.io` while the Caddy proxy runs (`OWS_CONSOLE_DOMAIN=87-99-150-89.sslip.io` in
 `.env.hetzner-dev`, then `$C --profile tls up -d --no-deps proxy`). Caddy gets a Let's Encrypt certificate for the
 name and passes `X-Forwarded-Proto`, so the Steam return URL is the HTTPS one. Optional `.env.hetzner-dev` keys: `OWS_CUSTOMER_GUID` (else the only `Customers` row),
-`OWS_GRAFANA_URL` and `OWS_SENTRY_URL` (links on the System page). `admin-console.sh` passes the checkout's commit
-as `OWS_GIT_COMMIT`, the version the System page shows.
+`OWS_GRAFANA_URL` and `OWS_SENTRY_URL` (links on the System page).
+
+The System page shows the commit that `admin-console.sh` recorded in the console image at build time
+(`OWS_GIT_COMMIT`), or `unknown` if the image has no revision. After a pull, `admin-console.sh up` reuses
+the existing image. Run `admin-console.sh rebuild` to build and start the new version.
 
 From your Windows PC — starts it, tunnels, opens the browser, and stops it again on Ctrl+C.
 Double-click one of these in `scripts/hetzner/`:
