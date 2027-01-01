@@ -63,9 +63,9 @@ namespace OWSShared.Grpc
         }
 
         /// <summary>
-        /// Sliding-window rate limiter for one connection. Not shared between connections, so a
-        /// simple lock is cheap. Allow() returns false when the window is full; callers drop the
-        /// offending message rather than tearing down the stream.
+        /// Sliding-window rate limiter. Party creates one per connection; chat shares one between an
+        /// account's streams (ChatAdmissionGuard), which the lock makes safe. Allow() returns false when
+        /// the window is full; callers drop the offending message rather than tearing down the stream.
         /// </summary>
         public sealed class MessageRateLimiter
         {
@@ -81,11 +81,12 @@ namespace OWSShared.Grpc
 
             public bool Allow()
             {
-                long now = DateTime.UtcNow.Ticks;
-                long cutoff = now - _windowTicks;
-
                 lock (_timestamps)
                 {
+                    // Read inside the lock: streams share a limiter, and the queue must stay in time order.
+                    long now = DateTime.UtcNow.Ticks;
+                    long cutoff = now - _windowTicks;
+
                     while (_timestamps.Count > 0 && _timestamps.Peek() < cutoff)
                     {
                         _timestamps.Dequeue();

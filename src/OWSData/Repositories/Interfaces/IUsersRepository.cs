@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using OWSData.Models;
 using OWSData.Models.Composites;
@@ -22,7 +23,8 @@ namespace OWSData.Repositories.Interfaces
         Task<IEnumerable<AdminUserSummary>> SearchUsers(Guid customerGuid, string searchText);
         // Sets Users.IsInternalNetworkTestUser, the account-level LAN test flag.
         Task<SuccessAndErrorMessage> SetNetworkTestFlagForUser(Guid customerGuid, Guid userGuid, bool isInternalNetworkTestUser);
-        Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID);
+        // cancellationToken stops the query, for callers that give up waiting (the chat handshake).
+        Task<GetUserSession> GetUserSession(Guid customerGUID, Guid userSessionGUID, CancellationToken cancellationToken = default);
         Task<GetUserSession> GetUserSessionORM(Guid customerGUID, Guid userSessionGUID);
         Task<PlayerLoginAndCreateSession> LoginAndCreateSession(Guid customerGUID, string email, string password, bool dontCheckPassword = false);
         Task<PlayerLoginAndCreateSession> SteamLoginAndCreateSession(Guid customerGUID, string steamId, string personaName);
