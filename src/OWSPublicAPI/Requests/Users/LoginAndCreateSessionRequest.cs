@@ -85,10 +85,11 @@ namespace OWSPublicAPI.Requests.Users
             }
 
             // No email in the log, which leaves the box; the audit row, in our own database, keeps it.
-            Log.Information("user_login {Method} {Result} session {Session}", "password", result,
-                GrpcSessionAuth.SessionTag(output.UserSessionGuid.GetValueOrDefault()));
+            // Neither gets the session GUID: it is a bearer credential, and every moderator can read the audit log.
+            string session = GrpcSessionAuth.SessionTag(output.UserSessionGuid.GetValueOrDefault());
+            Log.Information("user_login {Method} {Result} session {Session}", "password", result, session);
             await auditRepository.Add(customerGUID, "publicapi", email, "user_login", "password",
-                new { method = "password", result, userSessionGuid = output.UserSessionGuid });
+                new { method = "password", result, session, sessionHash = GrpcSessionAuth.SessionHash(output.UserSessionGuid.GetValueOrDefault()) });
             return new OkObjectResult(output);
         }
     }

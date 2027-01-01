@@ -388,6 +388,15 @@ which an `owsinstancemanagement` image predating the change can still register a
 them needs `up -d --no-deps --force-recreate owspublicapi` (no rebuild). See
 `docs/hosting/thailand-demo.md`.
 
+`StressBotPurgeSessionHash_2026-12-29.sql` replaces the session GUIDs in stored login and logout audit rows with
+hashes. The old Public API keeps adding rows with the GUID until its container is replaced, so once the new
+`owspublicapi` is up, by a full `up` or on its own, run the same update again. It prints the number of rows it changed:
+
+```bash
+docker compose --env-file .env.hetzner-dev -f docker-compose.hetzner-dev.yml exec -T database \
+  psql -U postgres -d openworldserver -c "SELECT HashAuditSessionGuids();"
+```
+
 > **CAUTION — a full `up --build` also recreates the `database` container.**
 > During the [Postgres 17 upgrade](postgres-17.md), avoid a full `up --build` until
 > `POSTGRES_DATA_VOLUME` points to the restored volume and the cutover is verified.
@@ -544,14 +553,19 @@ whose shape depends on `Action`), and `ClientIP`, which only the admin console f
 
 | Source | Action | Actor | Target | Detail |
 | --- | --- | --- | --- | --- |
-| `publicapi` | `user_login` | Steam persona name (else Steam id), or the email for a password login | `steam:<id>` or `password` | `method`, `result` (as the `user_login` log line), `userSessionGuid` |
-| `publicapi` | `user_logout` | the account's first name | the selected character | `userSessionGuid` |
+| `publicapi` | `user_login` | Steam persona name (else Steam id), or the email for a password login | `steam:<id>` or `password` | `method`, `result` and `session` (as the `user_login` log line), `sessionHash` |
+| `publicapi` | `user_logout` | the account's first name | the selected character | `session`, `sessionHash` |
 | `publicapi` | `zone_join` | character | zone | `mapInstanceId`, `port` |
 | `management` | `console_login` | `Name (steam:<id>)`, or `steam:<id>` when refused | `ok` or `refused` | `role`, or `reason` (`no_account`, `not_staff`) |
 | `management` | `admin_change` | `Name (steam:<id>)` of the signed-in staff member | `METHOD /api/path` | the call's arguments without any password field, and `outcome` |
 | `instancemanagement` | `zone_exit` | `launcher` | map name | `zoneInstanceId`, `port`, `exitCode`. Unexpected exits only (a crash, not a shutdown the launcher asked for) |
 | `zone` | `staff_action` | staff character | action id | `role`, `source`, `scope`, `result`, `detail`, `raw` (the typed command), `userSession`. Staff callers only; a player's attempt stays in the zone log |
 | `zone` | `trade_completed` | the trade's first player | the second player | `actorGave` / `targetGave` (item tag, quantity, refine, instanceId) and `actorJuri` / `targetJuri` |
+
+`session` is the session's tag (the first 8 hex characters of the SHA-256 of its GUID, or `none` for a refused login), the
+same one the logs use. `sessionHash` is the whole hash (null for a refused login); match rows by it, as two sessions can
+share a tag. The GUID itself would let a reader act as that player. Older rows had it, as `userSessionGuid`;
+`HashAuditSessionGuids()` converts them ([Updating The Server](#updating-the-server)).
 
 Zone servers write through `OWSCharacterPersistence` `POST api/Audit/Add` with the service key. A write that fails
 is logged as `audit_write_failed` (zone log, or the service's log) and is not retried. For a `publicapi` row the

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using OWSData.Models.Composites;
@@ -10,6 +11,7 @@ using OWSData.Repositories.Interfaces;
 using OWSPublicAPI.DTOs;
 using OWSPublicAPI.Requests.Users;
 using OWSPublicAPI.Services;
+using OWSShared.Grpc;
 using OWSShared.Interfaces;
 using OWSTests.Grpc;
 using Serilog.Events;
@@ -146,6 +148,40 @@ namespace OWSTests.PublicAPI
             Assert.All(log.Events, e => AssertSessionTag(e, "e34f7b59"));
         }
 
+        // Every moderator can read the audit log, and the session GUID alone lets a caller act as the player.
+        [Fact]
+        public async Task SuccessfulLoginsAndLogout_AuditTheSessionTagAndHash_NotTheGuid()
+        {
+            var env = new Env(banned: false);
+
+            Assert.True((await env.Password()).Authenticated);
+            Assert.True((await env.Steam()).Authenticated);
+            Assert.True((await env.Logout()).Success);
+
+            Assert.Equal(new[] { "user_login", "user_login", "user_logout" }, env.Audit.Calls.Select(c => (string)c.Args[3]));
+            Assert.All(env.AuditDetails(), detail =>
+            {
+                Assert.DoesNotContain(SessionGUID.ToString(), detail, StringComparison.OrdinalIgnoreCase);
+                Assert.Equal("e34f7b59", Field(detail, "session"));
+                Assert.Equal(GrpcSessionAuth.SessionHash(SessionGUID), Field(detail, "sessionHash"));
+            });
+        }
+
+        [Fact]
+        public async Task RefusedLogins_AuditNoSession()
+        {
+            var env = new Env(banned: true);
+
+            Assert.False((await env.Password()).Authenticated);
+            Assert.False((await env.Steam()).Authenticated);
+
+            Assert.Equal(new[] { "none", "none" }, env.AuditDetails().Select(d => Field(d, "session")));
+            Assert.All(env.AuditDetails(), d => Assert.Null(Field(d, "sessionHash")));
+        }
+
+        private static string Field(string detail, string name) =>
+            JsonDocument.Parse(detail).RootElement.GetProperty(name).GetString();
+
         private static void AssertSessionTag(LogEvent logEvent, string expected)
         {
             string message = logEvent.RenderMessage();
@@ -268,6 +304,10 @@ namespace OWSTests.PublicAPI
 
             public Guid[] LoggedOutSessions() =>
                 _users.Calls.Where(c => c.Method == "Logout").Select(c => (Guid)c.Args[1]).ToArray();
+
+            /// <summary>The Detail of each audit row, as AuditRepository serializes it.</summary>
+            public string[] AuditDetails() =>
+                Audit.Calls.Select(c => JsonSerializer.Serialize(c.Args[5])).ToArray();
 
             /// <summary>The kept session of each EndEarlierSessions call.</summary>
             public Guid[] EndedEarlierThan() =>

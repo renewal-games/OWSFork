@@ -175,6 +175,13 @@ namespace OWSDatabaseMigrations
         // List only scripts that are safe to run on a database that has the rest of the schema.
         private static readonly IReadOnlyDictionary<string, string> BaselineChecks = new Dictionary<string, string>
         {
+            // Without this script, stored audit rows keep live session GUIDs that every moderator can read, and the older
+            // purge misses the logout rows that hold the hash.
+            ["SamsaraUpdates/StressBotPurgeSessionHash_2026-12-29.sql"] =
+                "SELECT to_regprocedure('public.hashauditsessionguids()') IS NOT NULL " +
+                "AND EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace " +
+                "    AND proname = 'purgestressbots' AND prosrc LIKE '%sessionHash%')",
+
             ["SamsaraUpdates/MapReservationAge_2026-12-27.sql"] =
                 "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' " +
                 "    AND table_name = 'charonmapinstance' AND column_name = 'reservedat')",

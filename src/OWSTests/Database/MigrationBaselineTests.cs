@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Dapper;
 using Npgsql;
 using OWSData.Health;
+using OWSShared.Grpc;
 using Xunit;
 
 namespace OWSTests.Database
@@ -26,6 +27,7 @@ namespace OWSTests.Database
         private const string TicketsScript = "SamsaraUpdates/AddJoinTickets_2026-10-21.sql";
         private const string OwnersScript = "SamsaraUpdates/AddCharacterOwners_2026-10-22.sql";
         private const string HandoverScript = "SamsaraUpdates/AddCharacterOwnerHandover_2026-10-22.sql";
+        private const string SessionHashScript = "SamsaraUpdates/StressBotPurgeSessionHash_2026-12-29.sql";
 
         private readonly PostgresTestDatabases _databases;
 
@@ -127,6 +129,46 @@ namespace OWSTests.Database
             await RunMigrations(connectionString, "--baseline");
 
             Assert.Equal(PostgresTestDatabases.ManifestScripts().OrderBy(s => s), (await Journal(connectionString)).OrderBy(s => s));
+        }
+
+        // Journaled without running, the script would leave live session GUIDs in the audit log and no function to convert
+        // them. Either function missing or older keeps it pending.
+        [PostgresTheory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task Baseline_LeavesSessionHashScriptPending_AndUpgradeConvertsStoredRows(bool olderPurge, bool noRewrite)
+        {
+            string connectionString = await _databases.CreateDatabaseAsync(SchemaSource.Migrated);
+            if (olderPurge)
+            {
+                await Execute(connectionString, Script("SamsaraUpdates/AddStressBotPurge_2026-11-04.sql"));
+            }
+            if (noRewrite)
+            {
+                await Execute(connectionString, "DROP FUNCTION HashAuditSessionGuids()");
+            }
+            Guid session = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.ExecuteAsync(
+                @"INSERT INTO AuditLog (CustomerGUID, Source, Actor, Action, Target, Detail)
+                  VALUES (@CustomerGUID, 'publicapi', 'player@example.com', 'user_login', 'password', @Detail)",
+                new { CustomerGUID = Guid.NewGuid(), Detail = $"{{\"method\":\"password\",\"userSessionGuid\":\"{session}\"}}" });
+
+            await RunMigrations(connectionString, "--baseline");
+
+            Assert.Equal(new[] { SessionHashScript }, PostgresTestDatabases.ManifestScripts().Except(await Journal(connectionString)));
+
+            string upgrade = await RunMigrations(connectionString);
+
+            Assert.Contains("Applied 1 script(s).", upgrade);
+            Assert.Contains(SessionHashScript, await Journal(connectionString));
+            string detail = await connection.ExecuteScalarAsync<string>("SELECT Detail FROM AuditLog");
+            Assert.DoesNotContain(session.ToString(), detail);
+            Assert.Contains(GrpcSessionAuth.SessionHash(session), detail);
+            Assert.Equal(0, await connection.ExecuteScalarAsync<long>("SELECT HashAuditSessionGuids()"));
+            Assert.Contains("sessionHash", await connection.ExecuteScalarAsync<string>(
+                "SELECT prosrc FROM pg_proc WHERE proname = 'purgestressbots'"));
         }
 
         /// <summary>The Steam first-login lock is in, and neither login function deletes the account's sessions.</summary>

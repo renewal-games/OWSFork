@@ -68,3 +68,4 @@ SamsaraUpdates/AddQuestClaimSaveSeq_2026-12-20.sql
 SamsaraUpdates/MapReservationAge_2026-12-27.sql
 SamsaraUpdates/AddSamsaraCharacterSessionExpiry_2026-12-25.sql
 SamsaraUpdates/AddForaas2Map_2026-12-31.sql
+SamsaraUpdates/StressBotPurgeSessionHash_2026-12-29.sql
