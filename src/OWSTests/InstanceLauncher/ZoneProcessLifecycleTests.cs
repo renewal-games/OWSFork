@@ -18,14 +18,22 @@ using OWSShared;
 using OWSShared.Interfaces;
 using OWSShared.Options;
 using RabbitMQ.Client.Events;
+using Serilog;
+using Serilog.Core;
+using Serilog.Events;
 using Xunit;
 
 namespace OWSTests.InstanceLauncher
 {
+    // The shutdown test captures the process-wide Serilog logger.
+    [CollectionDefinition(nameof(ZoneProcessLifecycleTests), DisableParallelization = true)]
+    public class ZoneProcessLifecycleCollection { }
+
     /// <summary>
     /// Drives the real listener against real child processes. Startup uses a fake broker, then the tests call the
     /// command handlers directly.
     /// </summary>
+    [Collection(nameof(ZoneProcessLifecycleTests))]
     public sealed class ZoneProcessLifecycleTests : IDisposable
     {
         private const int WorldServerId = 7;
@@ -107,6 +115,32 @@ namespace OWSTests.InstanceLauncher
             listener.Dispose();
 
             Assert.True(server.WaitForExit(Timeout));
+        }
+
+        [Fact]
+        public void Dispose_LogsTheRefusedShutdownAndStopsTheServers()
+        {
+            Process server = StartLongRunningProcess();
+            _processes.AddZoneServerProcess(TrackedAs(1, server, ProcessStartStamp.Read(server)));
+            ServerLauncherMQListener listener = Listener();
+            _http.ShutdownStatus = HttpStatusCode.InternalServerError;
+
+            var errors = new ErrorLog();
+            using var logger = new LoggerConfiguration().MinimumLevel.Error().WriteTo.Sink(errors).CreateLogger();
+            var previous = Log.Logger;
+            try
+            {
+                Log.Logger = logger;
+                listener.Dispose();
+            }
+            finally
+            {
+                Log.Logger = previous;
+            }
+
+            Assert.True(server.WaitForExit(Timeout));
+            Assert.Contains(errors.Events, e => e.RenderMessage().Contains("telling Instance Management")
+                && e.Exception?.GetBaseException() is HttpRequestException { StatusCode: HttpStatusCode.InternalServerError });
         }
 
         [Fact]
@@ -257,6 +291,21 @@ namespace OWSTests.InstanceLauncher
 
             Assert.Equal(1, Assert.Single(_processes.GetZoneServerProcesses()).ZoneInstanceId);
             Assert.Contains(_http.Calls, path => path.EndsWith("CompleteZoneInstanceShutdown"));
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.InternalServerError, true)]
+        [InlineData(HttpStatusCode.OK, false)]
+        public async Task SpinUp_AtTheInstanceLimit_SkipsCompletionWhenStatusChangeIsRefused(HttpStatusCode status, bool success)
+        {
+            Process running = StartLongRunningProcess();
+            _processes.AddZoneServerProcess(TrackedAs(1, running, ProcessStartStamp.Read(running)));
+            _http.StatusChangeReply = (status, success);
+
+            await SpinUp(Listener(maxNumberOfInstances: 1), 2, FreeUdpPort());
+
+            Assert.Contains(_http.Calls, path => path.EndsWith("SetZoneInstanceStatus"));
+            Assert.DoesNotContain(_http.Calls, path => path.EndsWith("CompleteZoneInstanceShutdown"));
         }
 
         [Fact]
@@ -606,6 +655,12 @@ namespace OWSTests.InstanceLauncher
             }
         }
 
+        private sealed class ErrorLog : ILogEventSink
+        {
+            public System.Collections.Concurrent.ConcurrentQueue<LogEvent> Events { get; } = new();
+            public void Emit(LogEvent logEvent) => Events.Enqueue(logEvent);
+        }
+
         private sealed class RecordingHandler : HttpMessageHandler
         {
             private readonly List<string> _calls = new();
@@ -614,6 +669,8 @@ namespace OWSTests.InstanceLauncher
             public Dictionary<int, object> Rows { get; } = new();
 
             public string FailPathsEndingWith { get; set; }
+            public HttpStatusCode ShutdownStatus { get; set; } = HttpStatusCode.OK;
+            public (HttpStatusCode Status, bool Success) StatusChangeReply { get; set; } = (HttpStatusCode.OK, true);
 
             //Answers ClaimZoneInstanceForSpinUp as for a row that went stale.
             public bool RefuseClaims { get; set; }
@@ -640,6 +697,19 @@ namespace OWSTests.InstanceLauncher
                 if (FailPathsEndingWith != null && path.EndsWith(FailPathsEndingWith))
                 {
                     throw new HttpRequestException("Instance Management is down.");
+                }
+
+                if (path.EndsWith("ShutDownInstanceLauncher"))
+                {
+                    return new HttpResponseMessage(ShutdownStatus);
+                }
+
+                if (path.EndsWith("SetZoneInstanceStatus"))
+                {
+                    return new HttpResponseMessage(StatusChangeReply.Status)
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(new { success = StatusChangeReply.Success }))
+                    };
                 }
 
                 if (path.EndsWith("GetZoneInstanceForSpinUp"))
