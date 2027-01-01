@@ -15,8 +15,6 @@ namespace OWSPublicAPI.Requests.Users
         public Guid UserSessionGUID { get; set; }
         public string SelectedCharacterName { get; set; }
 
-        private GetUserSession output;
-        private SuccessAndErrorMessage successOrError;
         private Guid customerGUID;
         private IUsersRepository usersRepository;
 
@@ -28,9 +26,18 @@ namespace OWSPublicAPI.Requests.Users
 
         public async Task<IActionResult> Handle()
         {
-            successOrError = await usersRepository.UserSessionSetSelectedCharacter(customerGUID, UserSessionGUID, SelectedCharacterName);
+            SuccessAndErrorMessage successOrError = await usersRepository.UserSessionSetSelectedCharacter(customerGUID, UserSessionGUID, SelectedCharacterName);
+            if (!successOrError.Success)
+            {
+                // The repository error can contain raw database exception text.
+                return new BadRequestObjectResult(new SuccessAndErrorMessage
+                {
+                    Success = false,
+                    ErrorMessage = "Could not select the character for this user session."
+                });
+            }
 
-            output = await usersRepository.GetUserSession(customerGUID, UserSessionGUID);
+            GetUserSession output = await usersRepository.GetUserSession(customerGUID, UserSessionGUID);
 
             return new OkObjectResult(output);
         }
