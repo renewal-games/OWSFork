@@ -325,11 +325,7 @@ namespace OWSTests.Database
             Assert.Equal(0, await Scalar<int>("SELECT COUNT(*) FROM PartyMember WHERE CustomerGUID = @Customer", new { Customer = customer }));
         }
 
-        // The sole member deletes their character while an add into that party is in flight. Without the lock the
-        // removal sees no one left and deletes the party once the add commits, stranding the new member. With it the
-        // removal waits, then sees the new member and hands them the lead.
-        [PostgresFact]
-        public async Task RemoveCharacter_WaitsForAnAddInFlight_AndHandsOverLeadership()
+        private async Task<(Guid Customer, Guid Session, Guid Party)> PrepareCharacterRemoval()
         {
             // A fresh migrated schema lacks some tables RemoveCharacter deletes from (CreateCharactersTableModificationScript
             // drops them and nothing recreates them), so give this test its own database with empty stand-ins.
@@ -354,13 +350,23 @@ namespace OWSTests.Database
             Assert.True(login.Authenticated, login.ErrorMessage);
             await SeedCharacters(customer, email, "Leader", "Target");
             Guid partyGuid = await CreateParty(customer, "Leader");
+            return (customer, login.UserSessionGuid.Value, partyGuid);
+        }
+
+        // The sole member deletes their character while an add into that party is in flight. Without the lock the
+        // removal sees no one left and deletes the party once the add commits, stranding the new member. With it the
+        // removal waits, then sees the new member and hands them the lead.
+        [PostgresFact]
+        public async Task RemoveCharacter_WaitsForAnAddInFlight_AndHandsOverLeadership()
+        {
+            var (customer, session, partyGuid) = await PrepareCharacterRemoval();
 
             await using var addInFlight = new NpgsqlConnection(Db);
             await addInFlight.OpenAsync();
             await using NpgsqlTransaction addTx = await addInFlight.BeginTransactionAsync();
             await LockPartyAndInsertMember(addInFlight, addTx, customer, partyGuid, "Target");
 
-            Task<SuccessAndErrorMessage> remove = users.RemoveCharacter(customer, login.UserSessionGuid.Value, "Leader");
+            Task<SuccessAndErrorMessage> remove = Users().RemoveCharacter(customer, session, "Leader");
             await WaitForLockWaiters(1, remove);
             await addTx.CommitAsync();
             SuccessAndErrorMessage removed = await remove;
@@ -374,6 +380,84 @@ namespace OWSTests.Database
                 JOIN Characters C ON C.CustomerGUID = PM.CustomerGUID AND C.CharacterID = PM.CharacterID
                 WHERE PM.CustomerGUID = @Customer AND P.PartyGuid = @PartyGuid AND PM.PartyLeader",
                 new { Customer = customer, PartyGuid = partyGuid }));
+        }
+
+        [PostgresTheory]
+        [InlineData("open")]
+        [InlineData("closed")]
+        public async Task RemoveCharacter_WaitsForShopCommit_AndPreservesLeaderUntilClaimed(string saleStatus)
+        {
+            var (customer, session, partyGuid) = await PrepareCharacterRemoval();
+            var users = Users();
+            var args = new { Customer = customer, PartyGuid = partyGuid, SaleStatus = saleStatus };
+            await Execute(@"INSERT INTO CharInventory (CustomerGUID, CharacterID, InventoryName, InventorySize)
+                SELECT CustomerGUID, CharacterID, 'Bag', 16 FROM Characters
+                WHERE CustomerGUID = @Customer AND CharName = 'Leader'", args);
+
+            // Hold the same character lock as CreateShop. Removal must see the shop committed during its wait.
+            await using var creation = new NpgsqlConnection(Db);
+            await creation.OpenAsync();
+            await using var tx = await creation.BeginTransactionAsync();
+            await creation.ExecuteAsync(@"SELECT CharacterID FROM Characters
+                WHERE CustomerGUID = @Customer AND CharName = 'Leader' FOR UPDATE;
+                INSERT INTO PlayerShops (CustomerGUID, OwnerCharacterID, OwnerUserGUID, OwnerCharName, ShopName, ZoneName, SaleStatus)
+                SELECT CustomerGUID, CharacterID, UserGUID, CharName, 'Test Shop', 'TestMap', @SaleStatus FROM Characters
+                WHERE CustomerGUID = @Customer AND CharName = 'Leader'", args, tx);
+            var removal = users.RemoveCharacter(customer, session, "Leader");
+            await WaitForLockWaiters(1, removal);
+            await tx.CommitAsync();
+
+            var refused = await removal;
+            Assert.False(refused.Success);
+            Assert.Contains("shop", refused.ErrorMessage);
+            Assert.Equal(saleStatus, await Scalar<string>(@"SELECT S.SaleStatus FROM Characters C
+                JOIN CharInventory I USING (CustomerGUID, CharacterID)
+                JOIN PartyMember M USING (CustomerGUID, CharacterID)
+                JOIN Party P USING (CustomerGUID, PartyID)
+                JOIN PlayerShops S ON S.CustomerGUID = C.CustomerGUID AND S.OwnerCharacterID = C.CharacterID
+                WHERE C.CustomerGUID = @Customer AND C.CharName = 'Leader' AND I.InventoryName = 'Bag'
+                    AND P.PartyGuid = @PartyGuid AND M.PartyLeader AND S.SettlementStatus = 'pending'", args));
+
+            await Execute("UPDATE PlayerShops SET SaleStatus = 'closed', SettlementStatus = 'claimed' WHERE CustomerGUID = @Customer", args);
+            var removed = await users.RemoveCharacter(customer, session, "Leader");
+            Assert.True(removed.Success, removed.ErrorMessage);
+            Assert.Equal(0, await MemberCount(customer, partyGuid));
+            Assert.Equal(0, await Scalar<int>("SELECT COUNT(*) FROM Characters WHERE CustomerGUID = @Customer AND CharName = 'Leader'", args));
+        }
+
+        [PostgresFact]
+        public async Task RemoveCharacter_RefusesBuyerUntilPurchaseDelivered()
+        {
+            var (customer, session, partyGuid) = await PrepareCharacterRemoval();
+            var users = Users();
+            var args = new { Customer = customer, Operation = Guid.NewGuid() };
+            await Execute(@"INSERT INTO PlayerShopPurchases (OperationId, CustomerGUID, PlayerShopID, PlayerShopItemID,
+                    BuyerCharacterID, Quantity, UnitPriceGold, TaxPaid, ProceedsCredited, XpCredited, ItemIDTag, State)
+                SELECT @Operation, CustomerGUID, 1, 1, CharacterID, 1, 10, 1, 10, 0, 'Sword', 'paid'
+                FROM Characters WHERE CustomerGUID = @Customer AND CharName = 'Leader'", args);
+
+            var refused = await users.RemoveCharacter(customer, session, "Leader");
+            Assert.False(refused.Success);
+            Assert.Contains("purchase", refused.ErrorMessage);
+            Assert.Equal(1, await MemberCount(customer, partyGuid));
+            Assert.Equal("paid", await Scalar<string>(@"SELECT P.State FROM PlayerShopPurchases P
+                JOIN Characters C ON C.CustomerGUID = P.CustomerGUID AND C.CharacterID = P.BuyerCharacterID
+                WHERE P.OperationId = @Operation", args));
+
+            await Execute("UPDATE PlayerShopPurchases SET State = 'delivered' WHERE OperationId = @Operation", args);
+            var removed = await users.RemoveCharacter(customer, session, "Leader");
+            Assert.True(removed.Success, removed.ErrorMessage);
+            Assert.Equal(0, await MemberCount(customer, partyGuid));
+        }
+
+        [PostgresFact]
+        public async Task RemoveCharacter_StillWorksWithoutShopTables()
+        {
+            var (customer, session, partyGuid) = await PrepareCharacterRemoval();
+            await Execute("DROP TABLE PlayerShopPurchases, PlayerShopItems, PlayerShops", null);
+            var removed = await Users().RemoveCharacter(customer, session, "Leader");
+            Assert.True(removed.Success, removed.ErrorMessage);
+            Assert.Equal(0, await MemberCount(customer, partyGuid));
         }
 
         private string RepositoryConnectionString => new NpgsqlConnectionStringBuilder(Db)
