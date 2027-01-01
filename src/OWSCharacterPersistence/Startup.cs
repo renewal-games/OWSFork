@@ -45,7 +45,16 @@ namespace OWSCharacterPersistence
         {
             services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo("./temp/DataProtection-Keys"));
             services.AddPostgresStorage(Configuration);
-            services.AddHealthChecks().AddOWSPostgres(Configuration);
+            // Read by the gate in Configure and by its health check. Unlike InstanceManagement there is no off switch:
+            // OWS_REQUIRE_SERVICE_KEY is not read here. A process with no key rejects every caller, except in Development,
+            // where it lets them through.
+            services.AddSingleton(new ServiceKeyGateSettings
+            {
+                Required = true,
+                ConfiguredKey = SamsaraServiceKeyCheck.ConfiguredKey,
+                IsDevelopment = SamsaraServiceKeyCheck.IsDevelopment
+            });
+            services.AddHealthChecks().AddOWSPostgres(Configuration).AddOWSServiceKey();
 
             services.AddHttpContextAccessor();
             services.AddHttpClient("Discord", client => client.Timeout = TimeSpan.FromSeconds(10));
@@ -108,14 +117,8 @@ namespace OWSCharacterPersistence
 
             // X-CustomerGUID only names the tenant and every game client sends it, and these routes write gold, inventory,
             // positions and the quest catalog by caller-supplied name, so they also need the service key, which the zone
-            // server sends on its persistence calls. Unlike InstanceManagement there is no off switch: OWS_REQUIRE_SERVICE_KEY
-            // is not read here. A process with no key rejects every caller, except in Development, where it lets them through.
-            var serviceKeyGate = new ServiceKeyGateSettings
-            {
-                Required = true,
-                ConfiguredKey = SamsaraServiceKeyCheck.ConfiguredKey,
-                IsDevelopment = SamsaraServiceKeyCheck.IsDevelopment
-            };
+            // server sends on its persistence calls.
+            var serviceKeyGate = app.ApplicationServices.GetRequiredService<ServiceKeyGateSettings>();
             string serviceKeyWarning = serviceKeyGate.PostureWarning("CharacterPersistence");
             if (serviceKeyWarning != null) Serilog.Log.Warning(serviceKeyWarning);
             app.UseMiddleware<RequireServiceKeyMiddleware>(serviceKeyGate);

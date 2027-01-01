@@ -39,6 +39,9 @@ namespace OWSShared.Middleware
             };
         }
 
+        /// <summary>True when the key is required but this process has none, so no caller can pass the gate.</summary>
+        public bool RejectsEveryCaller => Required && !IsDevelopment && string.IsNullOrEmpty(ConfiguredKey);
+
         /// <summary>What startup should log about this posture outside Development, or null when it is the secure one.</summary>
         public string PostureWarning(string serviceName)
         {
@@ -46,7 +49,7 @@ namespace OWSShared.Middleware
             if (!Required)
                 return $"{serviceName} internal API: {RequireEnvVar}=false, so X-CustomerGUID (not a secret) is the only gate for callers that send no {SamsaraServiceKeyCheck.Header}. " +
                        $"Remove it once every zone server sends the key.";
-            if (string.IsNullOrEmpty(ConfiguredKey))
+            if (RejectsEveryCaller)
                 return $"{serviceName} internal API: OWS_SAMSARA_SERVICE_KEY is unset, so every {string.Join(", ", ProtectedPathPrefixes)} call is rejected with 401.";
             return null;
         }

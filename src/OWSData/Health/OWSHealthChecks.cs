@@ -5,6 +5,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Npgsql;
+using OWSShared.Middleware;
 using RabbitMQ.Client;
 
 namespace OWSData.Health
@@ -13,6 +14,7 @@ namespace OWSData.Health
     /// Dependency checks behind each service's /health. Every probe logs in fresh, so a stale password fails
     /// even while pooled connections still work; results are cached so the endpoint cannot flood the database.
     /// The Postgres check also fails when the schema is behind this build (<see cref="SchemaVersionCheck"/>).
+    /// A required setting that is missing fails its check too, instead of leaving the check out.
     /// </summary>
     public static class OWSHealthChecks
     {
@@ -21,8 +23,8 @@ namespace OWSData.Health
         public static IHealthChecksBuilder AddOWSPostgres(this IHealthChecksBuilder builder, IConfiguration configuration)
         {
             string connectionString = configuration["OWSStorageConfig:OWSDBConnectionString"];
-            if (string.IsNullOrEmpty(connectionString))
-                return builder;
+            if (string.IsNullOrWhiteSpace(connectionString))
+                return builder.AddCheck("postgres", () => HealthCheckResult.Unhealthy("OWSStorageConfig:OWSDBConnectionString is not set."));
 
             var csb = new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false, Timeout = 5, CommandTimeout = 5 };
             return builder.AddCheck("postgres", new CachedCheck(async ct =>
@@ -48,6 +50,25 @@ namespace OWSData.Health
                 using IConnection connection = factory.CreateConnection();
                 return (string)null;
             }, ct)));
+        }
+
+        /// <summary>
+        /// Unhealthy while the service key gate rejects every caller because this process has no key. Needs the gate's
+        /// <see cref="ServiceKeyGateSettings"/> as a service.
+        /// </summary>
+        public static IHealthChecksBuilder AddOWSServiceKey(this IHealthChecksBuilder builder) =>
+            builder.AddCheck<ServiceKeyCheck>("service-key");
+
+        private sealed class ServiceKeyCheck : IHealthCheck
+        {
+            private readonly ServiceKeyGateSettings _gate;
+
+            public ServiceKeyCheck(ServiceKeyGateSettings gate) => _gate = gate;
+
+            public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default) =>
+                Task.FromResult(_gate.RejectsEveryCaller
+                    ? new HealthCheckResult(context.Registration.FailureStatus, "OWS_SAMSARA_SERVICE_KEY is not set, so every protected call is rejected with 401.")
+                    : HealthCheckResult.Healthy());
         }
 
         private sealed class CachedCheck : IHealthCheck
