@@ -619,6 +619,48 @@ The CPU and memory alerts read Windows metrics only. On a Linux zone host the pr
 server into one `zone_server` series, so extend them (per-process grouping or the heartbeat's `ows_zone_cpu_pct` and
 `ows_zone_memory_mb`) when that host gets Alloy.
 
+None of these fires when a whole zone host dies: its CPU, memory and frame time series stop, its `MapInstances` rows are
+deleted after 2 minutes, and no launcher is left to report an exit. The next rule covers that.
+
+#### Rule: Zone host launcher silent
+
+Each launcher's health cycle (every 30 s) stamps `WorldServers.LastHeartbeat`. A graceful stop sets `ServerStatus` to 0;
+a crash, a power cut or a lost network leaves it at 1. `ows_launcher_heartbeat_age_seconds` and
+`ows_launcher_heartbeat_missing` (1 when there is no heartbeat at all; labels `world_server`, the `WorldServerID`, and
+`region`) cover only the `ServerStatus = 1` rows, so a host stopped on purpose has no series and stays quiet.
+
+Like the other rules, this one is not provisioned from this repo: create it in Grafana (folder `OWS zone servers`,
+group `zone-servers`, contact point `discord-dev-observation`), in this order.
+
+1. Run the grants under [Load dashboard](#load-dashboard) again (`serverstatus` and `lastheartbeat` are new), then
+   `install-alloy.sh api-box.alloy` on the API box. Without the grants, `journalctl -u alloy` shows
+   `permission denied for table worldservers` and there is no `ows_launcher_*` series; the zone metrics keep working.
+2. With a launcher running, check in Explore that `ows_launcher_heartbeat_age_seconds` has a series that stays below
+   about a minute. The rule treats no series as healthy, so a missing grant would otherwise go unnoticed.
+3. Query A, Prometheus, type **Instant**:
+
+   ```promql
+   ows_launcher_heartbeat_age_seconds > 120 or ows_launcher_heartbeat_missing > 0
+   ```
+
+   Expression B (the alert condition): Threshold, A is above 0. Pending period 1 minute.
+4. Set *Alert state if no data* to **Normal**: no launcher running, or every launcher healthy, returns no series. Leave
+   *Alert state if execution error* on **Error**. `OWS service unhealthy` (below) covers Alloy or the API box being down.
+
+Verify: kill a test launcher's process (no graceful stop); the alert must reach Discord within about 5 minutes and
+resolve after the launcher starts again. Then stop it gracefully (Ctrl+C in its console, or `systemctl stop`); the
+alert must stay quiet.
+
+The alert also fires when the launcher runs but cannot reach InstanceManagement. It keeps firing until that launcher
+checks in again, so for a host that is not coming back, or a launcher that registered again under a new `LauncherGuid`,
+clear the old row as `postgres` in `openworldserver`, with the `world_server` value from the alert:
+
+```sql
+UPDATE WorldServers SET ServerStatus = 0, ActiveStartTime = NULL
+WHERE WorldServerID = <world_server> AND ServerStatus = 1
+  AND (LastHeartbeat IS NULL OR LastHeartbeat < NOW() - INTERVAL '2 minutes');
+```
+
 ### Service health
 
 Every app service answers `GET /health` with `Healthy` (200) or `Unhealthy` (503). The check logs in to
@@ -756,13 +798,15 @@ The zone and player panels read `ows_zone_*` (per instance: `players`, `frame_ms
 `ows_online_characters_in_zones`, which a second Alloy postgres exporter (`ows_load`) reads from the game database
 with the queries in `scripts/hetzner/alloy/ows-load-queries.yaml` (installed next to the config by
 `install-alloy.sh`). A column stays empty until zone servers built with that heartbeat field report (`cpu_pct`, in
-percent of one core, came after the others). The
-monitor role needs read access to those columns only, granted once, as `postgres`, in `openworldserver`:
+percent of one core, came after the others). The same file exports `ows_launcher_*` for the
+[silent launcher alert](#rule-zone-host-launcher-silent). The
+monitor role needs read access to those columns only, granted as `postgres`, in `openworldserver` (safe to run again;
+do so when this list grows):
 
 ```sql
 GRANT SELECT ON mapinstances TO alloy_monitor;
 GRANT SELECT (mapid, customerguid, zonename) ON maps TO alloy_monitor;
-GRANT SELECT (worldserverid, customerguid, serverregion) ON worldservers TO alloy_monitor;
+GRANT SELECT (worldserverid, customerguid, serverregion, serverstatus, lastheartbeat) ON worldservers TO alloy_monitor;
 GRANT SELECT (mapinstanceid) ON charonmapinstance TO alloy_monitor;
 ```
 
