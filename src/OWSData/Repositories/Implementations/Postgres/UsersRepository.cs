@@ -394,12 +394,24 @@ namespace OWSData.Repositories.Implementations.Postgres
             return outputObject;
         }
 
-        public async Task<IReadOnlyList<Guid>> EndEarlierSessions(Guid customerGUID, Guid userSessionGUID)
+        public async Task<EarlierSessionsEnded> EndEarlierSessions(Guid customerGUID, Guid userSessionGUID)
         {
-            using IDbConnection connection = CreateConnection();
-            IEnumerable<Guid> ended = await connection.QueryAsync<Guid>(PostgresQueries.EndEarlierSessionsSQL,
-                new { CustomerGUID = customerGUID, UserSessionGUID = userSessionGUID });
-            return ended.ToList();
+            var p = new { CustomerGUID = customerGUID, UserSessionGUID = userSessionGUID };
+            await using DbConnection connection = CreateConnection();
+            await connection.OpenAsync();
+            // The lock is a statement of its own: under READ COMMITTED the next statement then takes its snapshot after
+            // the lock is granted, so it sees what the login that held the lock before this one deleted.
+            await using DbTransaction transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+            await connection.ExecuteAsync(PostgresQueries.LockSessionAccountSQL, p, transaction);
+            EndEarlierSessionsRow row = await connection.QuerySingleAsync<EndEarlierSessionsRow>(PostgresQueries.EndEarlierSessionsSQL, p, transaction);
+            await transaction.CommitAsync();
+            return new EarlierSessionsEnded { KeptSessionLive = row.KeptSessionLive, Ended = row.Ended ?? Array.Empty<Guid>() };
+        }
+
+        private sealed class EndEarlierSessionsRow
+        {
+            public bool KeptSessionLive { get; set; }
+            public Guid[] Ended { get; set; }
         }
 
         public async Task<SuccessAndErrorMessage> Logout(Guid customerGuid, Guid userSessionGuid)

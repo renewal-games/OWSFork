@@ -873,6 +873,7 @@ namespace OWSTests.SessionCache
                 switch (targetMethod.Name)
                 {
                     case "GetUserSession":
+                    case "GetUserSessionORM":
                         GetUserSession read = Session;
                         Action afterRead = AfterNextRead;
                         AfterNextRead = null;
@@ -892,7 +893,7 @@ namespace OWSTests.SessionCache
                         return Task.FromResult(new SuccessAndErrorMessage { Success = true });
                     case "EndEarlierSessions":
                         EndedCount = EarlierSessions.Count;
-                        return Task.FromResult<IReadOnlyList<Guid>>(EarlierSessions.ToArray());
+                        return Task.FromResult(new EarlierSessionsEnded { KeptSessionLive = true, Ended = EarlierSessions.ToArray() });
                     case "UpdateUserRole":
                         Session = JsonSerializer.Deserialize<GetUserSession>(JsonSerializer.Serialize(Session));
                         Session.Role = (string)args[2];
