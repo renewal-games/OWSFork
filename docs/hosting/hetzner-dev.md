@@ -406,8 +406,11 @@ them needs `up -d --no-deps --force-recreate owspublicapi` (no rebuild). See
 >   the DB — `... up -d --no-deps --build <service>`.
 > - **After any DB restart/recreate:** force every app service to reconnect with the current
 >   env — `... up -d --no-deps --force-recreate owspublicapi owscharacterpersistence owsinstancemanagement owsglobaldata owschat owsparty`.
-> - **Verify no drift first:** run `scripts/hetzner/check-db-password-drift.sh` (compares each
->   running container's DB password to `.env.hetzner-dev`). A green `docker compose exec
+>   If the admin console was running, also run `... --profile admin up -d --no-deps --force-recreate owsmanagement`.
+> - **Verify no drift first:** run `scripts/hetzner/check-db-password-drift.sh`. It compares running
+>   services (including `owsmanagement`) against `.env.hetzner-dev` and skips stopped services.
+>   Exit 0 reports how many matched. Exit 1 means drift. Exit 2 means the check failed or
+>   no services were running. A green `docker compose exec
 >   database psql -U postgres` does NOT prove network creds are valid — that path uses local
 >   trust auth and never checks the password.
 
