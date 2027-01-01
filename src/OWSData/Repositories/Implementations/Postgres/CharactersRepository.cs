@@ -391,7 +391,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
-        public Task<string> AddOrUpdateOwnedCustomCharacterData(Guid customerGUID, AddOrUpdateCustomCharacterData addOrUpdateCustomCharacterData, Guid? ownerToken) =>
+        public Task<string> AddOrUpdateOwnedCustomCharacterData(Guid customerGUID, AddOrUpdateCustomCharacterData addOrUpdateCustomCharacterData, Guid? ownerToken, long? saveSeq = null) =>
             WriteAsCharacterOwner(customerGUID, addOrUpdateCustomCharacterData.CharacterName, ownerToken, null, (conn, tx, characterID) =>
                 conn.ExecuteAsync(PostgresQueries.AddOrUpdateCharacterCustomDataField,
                     new
@@ -401,7 +401,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                         addOrUpdateCustomCharacterData.CustomFieldName,
                         addOrUpdateCustomCharacterData.FieldValue
                     },
-                    transaction: tx, commandType: CommandType.Text));
+                    transaction: tx, commandType: CommandType.Text), "custom:" + addOrUpdateCustomCharacterData.CustomFieldName, saveSeq);
 
         public async Task<MapInstances> CheckMapInstanceStatus(Guid customerGUID, int mapInstanceID)
         {
@@ -886,9 +886,10 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         // A standalone zone save. The character row stays locked through the write, as in UpdateCharacterInventory, so a
         // save that passed the controller's check cannot land after a claim or a restore that replaced the owner.
-        // Null when written, else why not: "character_not_found", "stale_owner" or "stale_zone".
+        // Null when written, else why not: "character_not_found", "stale_owner", "stale_zone" or "superseded" (see
+        // Superseding). savedPart names the CharacterSaveOrders row that saveSeq is compared with and stored in.
         private async Task<string> WriteAsCharacterOwner(Guid customerGUID, string characterName, Guid? ownerToken, int? callerZoneInstanceId,
-            Func<DbConnection, DbTransaction, int, Task> write)
+            Func<DbConnection, DbTransaction, int, Task> write, string savedPart = null, long? saveSeq = null)
         {
             using DbConnection conn = CreateConnection();
             await conn.OpenAsync();
@@ -912,6 +913,16 @@ namespace OWSData.Repositories.Implementations.Postgres
                 {
                     refusal = "stale_zone";
                 }
+                else if (saveSeq.HasValue)
+                {
+                    SaveOrderRow order = await conn.QuerySingleOrDefaultAsync<SaveOrderRow>(PostgresQueries.GetPartSaveOrder,
+                        new { CustomerGUID = customerGUID, CharacterID = characterID.Value, SavedPart = savedPart },
+                        transaction: tx, commandType: CommandType.Text);
+                    if (Superseding(order, ownerToken, saveSeq, order?.PartSaveSeq ?? 0, order?.PartSaveSeqOwner, resendSupersedes: true).HasValue)
+                    {
+                        refusal = "superseded";
+                    }
+                }
 
                 if (refusal != null)
                 {
@@ -920,6 +931,12 @@ namespace OWSData.Repositories.Implementations.Postgres
                 }
 
                 await write(conn, tx, characterID.Value);
+                if (saveSeq.HasValue)
+                {
+                    await conn.ExecuteAsync(PostgresQueries.SetPartSaveOrder,
+                        new { CustomerGUID = customerGUID, CharacterID = characterID.Value, SavedPart = savedPart, SaveSeq = saveSeq.Value, OwnerToken = ownerToken },
+                        transaction: tx, commandType: CommandType.Text);
+                }
                 await tx.CommitAsync();
                 return null;
             }
@@ -930,7 +947,7 @@ namespace OWSData.Repositories.Implementations.Postgres
             }
         }
 
-        public Task<string> UpdateCharacterStats(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken, int? callerZoneInstanceId = null) =>
+        public Task<string> UpdateCharacterStats(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken, int? callerZoneInstanceId = null, long? saveSeq = null) =>
             WriteAsCharacterOwner(customerGUID, characterName, ownerToken, callerZoneInstanceId, (conn, tx, characterID) =>
             {
                 var statIds = updateCharacterStats.Select(s => s.StatIdentifier).ToArray();
@@ -943,7 +960,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                 p.Add("@StatValues", statVals, dbType: DbType.Object, direction: ParameterDirection.Input);
 
                 return conn.ExecuteAsync(GenericQueries.UpsertManyCharacterStats, p, transaction: tx, commandType: CommandType.Text);
-            });
+            }, "stats", saveSeq);
 
         private const string LockCharacterIdByNameSql = @"SELECT CharacterID FROM Characters
                 WHERE CustomerGUID = @CustomerGUID AND CharName = @CharName
@@ -1310,6 +1327,8 @@ namespace OWSData.Repositories.Implementations.Postgres
             public Guid? InventorySaveSeqOwner { get; set; }
             public long ProgressSaveSeq { get; set; }
             public Guid? ProgressSaveSeqOwner { get; set; }
+            public long PartSaveSeq { get; set; }
+            public Guid? PartSaveSeqOwner { get; set; }
             public Guid? CurrentOwner { get; set; }
         }
 
@@ -1331,7 +1350,8 @@ namespace OWSData.Repositories.Implementations.Postgres
 
         // Null when the save may write the part of the character one stored (SaveSeq, owner) pair orders, otherwise
         // the stored SaveSeq that outranks it. Characters.InventorySaveSeq orders bags; ProgressSaveSeq orders the
-        // quests and stats of UpdateCharacterData. Null too when order is null (the save sent no SaveSeq).
+        // quests and stats of UpdateCharacterData; a CharacterSaveOrders row orders one part saved on its own. Null
+        // too when order is null (the save sent no SaveSeq, or no numbered save wrote that part yet).
         //
         // A SaveSeq orders the saves of one owner token only. Two owners are never compared by SaveSeq: each zone
         // server numbers its saves from its own counter and clock, so a new owner whose numbers start below the last
@@ -1888,7 +1908,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     transaction: tx, commandType: CommandType.Text);
             });
 
-        public Task<string> UpdateCharacterAbilities(Guid customerGUID, string charName, string abilitiesJson, Guid? ownerToken) =>
+        public Task<string> UpdateCharacterAbilities(Guid customerGUID, string charName, string abilitiesJson, Guid? ownerToken, long? saveSeq = null) =>
             WriteAsCharacterOwner(customerGUID, charName, ownerToken, null, (conn, tx, characterID) =>
             {
                 var p = new DynamicParameters();
@@ -1900,9 +1920,9 @@ namespace OWSData.Repositories.Implementations.Postgres
                     PostgresQueries.UpsertCharacterAbilitiesJson,
                     p,
                     transaction: tx, commandType: CommandType.Text);
-            });
+            }, "abilities", saveSeq);
 
-        public Task<string> UpdateCharacterQuests(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken, int? callerZoneInstanceId = null) =>
+        public Task<string> UpdateCharacterQuests(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken, int? callerZoneInstanceId = null, long? saveSeq = null) =>
             WriteAsCharacterOwner(customerGUID, characterName, ownerToken, callerZoneInstanceId, async (conn, tx, characterID) =>
             {
                 foreach (UpdateCharacterQuest Quest in updateCharacterQuests)
@@ -1916,7 +1936,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                     await conn.ExecuteAsync(PostgresQueries.UpdateCharacterQuest, p, transaction: tx);
                 }
-            });
+            }, "quests", saveSeq);
 
         public async Task<PartyToSend> CreatePartyOrAddMember(Guid customerGUID, PartyToSend partyRequest, Guid? mutationId = null, Guid? actorRegistration = null, Guid? inviteeRegistration = null, bool requiresFormIntent = false)
         {

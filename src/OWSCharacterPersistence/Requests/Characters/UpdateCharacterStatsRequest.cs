@@ -23,6 +23,10 @@ namespace OWSCharacterPersistence.Requests.Characters
         // the player just left cannot overwrite the destination's newer state. Omit for legacy callers.
         public int? ZoneInstanceID { get; set; }
 
+        // Order of this owner's stats saves, as UpdateCharacterInventoryRequest.SaveSeq. One that is not newer than the
+        // stored save writes nothing and is answered as a success. Omitting it, 0 or a negative: last write wins.
+        public long? SaveSeq { get; set; }
+
         private Guid customerGUID;
         private ICharactersRepository charactersRepository;
 
@@ -39,7 +43,7 @@ namespace OWSCharacterPersistence.Requests.Characters
 
             try
             {
-                string refusal = await charactersRepository.UpdateCharacterStats(customerGUID, CharacterName, CharacterStats, OwnerToken, ZoneInstanceID);
+                string refusal = await charactersRepository.UpdateCharacterStats(customerGUID, CharacterName, CharacterStats, OwnerToken, ZoneInstanceID, SaveSeq > 0 ? SaveSeq : null);
                 if (refusal == "stale_owner")
                 {
                     return new StaleOwnerResult();

@@ -17,6 +17,8 @@ namespace OWSCharacterPersistence.Requests.Characters
         public Guid? OwnerToken { get; set; }
         string IOwnedCharacterWrite.OwnedCharacterName => CharacterName;
         public List<CharacterAbilityDto> CharacterAbilities { get; set; } = new();
+        // Order of this owner's abilities saves, see UpdateCharacterStatsRequest.SaveSeq.
+        public long? SaveSeq { get; set; }
 
         private ICharactersRepository _repo = default!;
         private IHeaderCustomerGUID _cust = default!;
@@ -37,7 +39,8 @@ namespace OWSCharacterPersistence.Requests.Characters
                     _cust.CustomerGUID,
                     CharacterName,
                     json,
-                    OwnerToken);
+                    OwnerToken,
+                    SaveSeq > 0 ? SaveSeq : null);
 
             if (refusal == "stale_owner")
             {

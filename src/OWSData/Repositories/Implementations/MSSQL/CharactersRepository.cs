@@ -123,8 +123,8 @@ namespace OWSData.Repositories.Implementations.MSSQL
             return outputCustomCharacterDataRows;
         }
 
-        // Character ownership is Postgres only, so ownerToken is not checked here.
-        public async Task<string> AddOrUpdateOwnedCustomCharacterData(Guid customerGUID, AddOrUpdateCustomCharacterData addOrUpdateCustomCharacterData, Guid? ownerToken)
+        // Character ownership and save order are Postgres only, so ownerToken and saveSeq are not checked here.
+        public async Task<string> AddOrUpdateOwnedCustomCharacterData(Guid customerGUID, AddOrUpdateCustomCharacterData addOrUpdateCustomCharacterData, Guid? ownerToken, long? saveSeq = null)
         {
             await AddOrUpdateCustomCharacterData(customerGUID, addOrUpdateCustomCharacterData);
             return null;
@@ -571,7 +571,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
         // MSSQL is not a deployment target (Postgres only), so the zone-ownership guard is not
         // implemented here. The parameter is accepted and ignored rather than refused: refusing would
         // block every save instead of only the stale ones.
-        public async Task<string> UpdateCharacterStats(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken, int? callerZoneInstanceId = null)
+        public async Task<string> UpdateCharacterStats(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterStats> updateCharacterStats, Guid? ownerToken, int? callerZoneInstanceId = null, long? saveSeq = null)
         {
             using (Connection)
             {
@@ -588,7 +588,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
                 return null;
             }
         }
-        public async Task<string> UpdateCharacterQuests(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken, int? callerZoneInstanceId = null)
+        public async Task<string> UpdateCharacterQuests(Guid customerGUID, string characterName, IEnumerable<UpdateCharacterQuest> updateCharacterQuests, Guid? ownerToken, int? callerZoneInstanceId = null, long? saveSeq = null)
         {
             using (Connection)
             {
@@ -1167,7 +1167,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
             return guildInfo;
         }
 
-        public Task<string> UpdateCharacterAbilities(Guid customerGUID, string characterName, string characterAbilities, Guid? ownerToken)
+        public Task<string> UpdateCharacterAbilities(Guid customerGUID, string characterName, string characterAbilities, Guid? ownerToken, long? saveSeq = null)
         {
             throw new NotImplementedException();
         }

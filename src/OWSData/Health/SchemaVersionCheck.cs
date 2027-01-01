@@ -16,7 +16,7 @@ namespace OWSData.Health
     public static class SchemaVersionCheck
     {
         /// <summary>The last line of migration-manifest.txt. OWSTests fails until this follows a new script.</summary>
-        public const string ExpectedLastScript = "SamsaraUpdates/AddSamsaraCharacterSessionExpiry_2026-12-25.sql";
+        public const string ExpectedLastScript = "SamsaraUpdates/AddCharacterSaveOrders_2027-01-01.sql";
 
         /// <summary>Tables and columns the code reads directly, as (table, column); a null column checks the table only.</summary>
         public static readonly IReadOnlyList<(string Table, string Column)> RequiredObjects = new[]
@@ -32,6 +32,7 @@ namespace OWSData.Health
             ("characters", "progresssaveseqowner"),
             ("charquests", "claimsaveseq"),         // AddQuestClaimSaveSeq_2026-12-20.sql, used by UpdateCharacterData and CommitRewardClaim with a SaveSeq
             ("charquests", "claimsaveseqowner"),
+            ("charactersaveorders", (string)null),  // AddCharacterSaveOrders_2027-01-01.sql, used by every standalone stats, quests, abilities and custom data save with a SaveSeq
             ("quest", (string)null),
             ("jointickets", (string)null),
             ("jointickets", "claimedat"),

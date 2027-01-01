@@ -12,6 +12,8 @@ namespace OWSCharacterPersistence.Requests.Characters
     {
         public AddOrUpdateCustomCharacterData addOrUpdateCustomCharacterData { get; set; }
         public Guid? OwnerToken { get; set; }
+        // Order of this owner's saves of the same field, see UpdateCharacterStatsRequest.SaveSeq.
+        public long? SaveSeq { get; set; }
         string IOwnedCharacterWrite.OwnedCharacterName => addOrUpdateCustomCharacterData?.CharacterName;
 
         private Guid customerGUID;
@@ -23,10 +25,10 @@ namespace OWSCharacterPersistence.Requests.Characters
             customerGUID = customerGuid.CustomerGUID;
         }
 
-        // Null when written or the character is unknown; "stale_owner" when the owner check refused the write.
+        // Null when written, superseded or the character is unknown; "stale_owner" when the owner check refused the write.
         public async Task<string> Handle()
         {
-            string refusal = await charactersRepository.AddOrUpdateOwnedCustomCharacterData(customerGUID, addOrUpdateCustomCharacterData, OwnerToken);
+            string refusal = await charactersRepository.AddOrUpdateOwnedCustomCharacterData(customerGUID, addOrUpdateCustomCharacterData, OwnerToken, SaveSeq > 0 ? SaveSeq : null);
 
             return refusal == "stale_owner" ? refusal : null;
         }
