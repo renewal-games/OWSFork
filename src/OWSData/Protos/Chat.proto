@@ -47,6 +47,9 @@ message ServerMessage
 	ChatType message_type = 1;
 	string player_name = 2;
 	ServerMessageChat chat = 3;
+	// Whispers only: the connected recipient's character name, or the name as typed when the whisper
+	// was not delivered (player_name is then "[Server]"). Empty on every other message.
+	string recipient_name = 4;
 }
 
 message EmptyMsg

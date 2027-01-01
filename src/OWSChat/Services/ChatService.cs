@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -12,6 +13,7 @@ using OWSData.Models.StoredProcs;
 using OWSData.Repositories.Interfaces;
 using OWSShared;
 using OWSShared.Grpc;
+using OWSShared.Implementations;
 
 namespace OWSChat.Service
 {
@@ -35,10 +37,11 @@ namespace OWSChat.Service
         public const int MaxReceiveMessageSize = 16 * 1024;
 
         /// <summary>
-        /// Largest frame the chat stream sends. Every ServerMessage holds one name taken from a received
-        /// frame plus at most MaxMessageLength chars of text, so it stays under twice the receive limit.
+        /// Largest frame the chat stream sends. Every ServerMessage holds at most two names taken from received
+        /// frames (a whisper's sender and recipient) plus at most MaxMessageLength chars of text, so it stays
+        /// under three times the receive limit.
         /// </summary>
-        public const int MaxSendMessageSize = 2 * MaxReceiveMessageSize;
+        public const int MaxSendMessageSize = 3 * MaxReceiveMessageSize;
 
         /// <summary>Message size limits for the chat gRPC service; Program.cs and the tests both apply this.</summary>
         public static void ConfigureGrpc(GrpcServiceOptions options)
@@ -382,6 +385,12 @@ namespace OWSChat.Service
                 }
             }
 
+            if (messageType == ChatType.MessageTypeWhisper)
+            {
+                SendWhisper(sender, recipientName, text);
+                return;
+            }
+
             LogChat(sender, messageType, recipientName, text, dropped: false);
             var outgoing = new ServerMessage
             {
@@ -396,20 +405,73 @@ namespace OWSChat.Service
 
             foreach (var client in _clients.Values)
             {
-                // Every channel names its audience; a channel without a case here reaches no one.
+                // Every channel names its audience; a channel without a case here reaches no one. Whispers went out above.
                 bool deliver = messageType switch
                 {
                     ChatType.MessageTypeGeneral or ChatType.MessageTypeTrade => true,
                     ChatType.MessageTypeParty or ChatType.MessageTypeGuild =>
                         client.CustomerGuid == sender.CustomerGuid && groupMembers.Contains(client.Name),
-                    ChatType.MessageTypeWhisper =>
-                        client.CustomerGuid == sender.CustomerGuid
-                        && (string.Equals(client.Name, sender.Name, StringComparison.Ordinal)
-                            || string.Equals(client.Name, recipientName, StringComparison.Ordinal)),
                     _ => false
                 };
 
                 if (deliver)
+                    client.Outbox.Writer.TryWrite(outgoing);
+            }
+        }
+
+        /// <summary>
+        /// Delivers a whisper and echoes it to the sender, or tells the sender it was not delivered. Only a recipient
+        /// stream that took the message counts: one can close between being found and being written to.
+        /// </summary>
+        private void SendWhisper(Client sender, string recipientName, string text)
+        {
+            // Character names are unique per customer ignoring case, so a match in any case is the right player.
+            List<Client> recipients = _clients.Values.Where(client =>
+                client.CustomerGuid == sender.CustomerGuid
+                && string.Equals(client.Name, recipientName, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            var outgoing = new ServerMessage
+            {
+                MessageType = ChatType.MessageTypeWhisper,
+                PlayerName = sender.Name,
+                RecipientName = recipients.FirstOrDefault()?.Name ?? recipientName,
+                Chat = new ServerMessageChat
+                {
+                    Now = DateTime.UtcNow.ToString("O"),
+                    Text = text
+                }
+            };
+
+            bool delivered = false;
+            foreach (var recipient in recipients)
+                delivered |= recipient.Outbox.Writer.TryWrite(outgoing);
+
+            LogChat(sender, ChatType.MessageTypeWhisper, outgoing.RecipientName, text, dropped: !delivered);
+
+            if (!delivered)
+            {
+                // The text shortens the typed name, which can be almost as long as a received frame.
+                string shownName = TextTruncation.Truncate(recipientName, DefaultPublicAPIInputValidation.MaxCharacterNameLength);
+                sender.Outbox.Writer.TryWrite(new ServerMessage
+                {
+                    MessageType = ChatType.MessageTypeWhisper,
+                    PlayerName = "[Server]",
+                    RecipientName = recipientName,
+                    Chat = new ServerMessageChat
+                    {
+                        Now = DateTime.UtcNow.ToString("O"),
+                        Text = $"Message not delivered: {shownName} is not online."
+                    }
+                });
+                return;
+            }
+
+            // A whisper to oneself already arrived above; don't echo it a second time.
+            foreach (var client in _clients.Values)
+            {
+                if (client.CustomerGuid == sender.CustomerGuid
+                    && string.Equals(client.Name, sender.Name, StringComparison.Ordinal)
+                    && !recipients.Contains(client))
                     client.Outbox.Writer.TryWrite(outgoing);
             }
         }
