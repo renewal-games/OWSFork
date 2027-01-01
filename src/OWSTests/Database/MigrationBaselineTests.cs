@@ -36,6 +36,7 @@ namespace OWSTests.Database
 
         [PostgresTheory]
         [InlineData("DROP TABLE Quest", "quest", QuestScript)]
+        [InlineData("DROP TABLE CharacterSaveOrders", "charactersaveorders", "SamsaraUpdates/AddCharacterSaveOrders_2027-01-01.sql")]
         [InlineData("DROP TABLE JoinTickets", "jointickets", TicketsScript, OwnersScript, HandoverScript)]
         [InlineData("DROP TABLE CharacterOwners", "characterowners", OwnersScript, HandoverScript)]
         [InlineData("ALTER TABLE JoinTickets DROP COLUMN CancelledAt", "jointickets.cancelledat", OwnersScript)]
@@ -53,7 +54,8 @@ namespace OWSTests.Database
             Assert.Equal(pending, PostgresTestDatabases.ManifestScripts().Except(await Journal(connectionString)));
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
-            Assert.Contains(missingObject, await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None));
+            // For the last script in the manifest the problem names the script instead, in its own casing.
+            Assert.Contains(missingObject, await SchemaVersionCheck.FindProblemAsync(connection, CancellationToken.None), StringComparison.OrdinalIgnoreCase);
 
             await RunMigrations(connectionString);
 

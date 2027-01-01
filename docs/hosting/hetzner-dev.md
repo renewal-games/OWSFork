@@ -312,7 +312,7 @@ dc exec messaging rabbitmqctl version
    ```
 
    Require exit code zero with `Applied N script(s).` or `Database is up to date.` before
-   starting any service. Every script up to `AddSamsaraCharacterSessionExpiry_2026-12-25.sql`
+   starting any service. Every script up to `AddCharacterSaveOrders_2027-01-01.sql`
    runs on 14; check any later one first. The local development Compose file has no
    `migrations` service, so run the `OWSDatabaseMigrations` project against that database.
 

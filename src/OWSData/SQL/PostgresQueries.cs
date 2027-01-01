@@ -653,6 +653,19 @@ ON CONFLICT ON CONSTRAINT ak_zoneservers
         public static readonly string SetQuestClaimOrder = @"UPDATE CharQuests
                 SET ClaimSaveSeq = @SaveSeq, ClaimSaveSeqOwner = @OwnerToken
                 WHERE CustomerGUID = @CustomerGUID AND CharacterID = @CharacterID AND QuestIDTag = ANY(@QuestIDTags)";
+
+        // The order of one part saved on its own (AddCharacterSaveOrders_2027-01-01.sql). Same row lock as above. No
+        // row: no save with a SaveSeq has written that part yet.
+        public static readonly string GetPartSaveOrder = @"SELECT S.SaveSeq AS PartSaveSeq, S.OwnerToken AS PartSaveSeqOwner,
+                    CO.OwnerToken AS CurrentOwner
+                FROM CharacterSaveOrders S
+                LEFT JOIN CharacterOwners CO ON CO.CustomerGUID = S.CustomerGUID AND CO.CharacterID = S.CharacterID
+                WHERE S.CustomerGUID = @CustomerGUID AND S.CharacterID = @CharacterID AND S.SavedPart = @SavedPart";
+
+        public static readonly string SetPartSaveOrder = @"INSERT INTO CharacterSaveOrders (CustomerGUID, CharacterID, SavedPart, SaveSeq, OwnerToken)
+                VALUES (@CustomerGUID, @CharacterID, @SavedPart, @SaveSeq, @OwnerToken)
+                ON CONFLICT (CustomerGUID, CharacterID, SavedPart)
+                DO UPDATE SET SaveSeq = EXCLUDED.SaveSeq, OwnerToken = EXCLUDED.OwnerToken";
         }
 
         #endregion

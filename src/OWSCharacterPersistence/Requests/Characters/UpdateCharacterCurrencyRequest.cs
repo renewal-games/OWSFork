@@ -22,6 +22,9 @@ namespace OWSCharacterPersistence.Requests.Characters
         // refused with "revision_required" once EconomyOptions.RequireExpectedRevision is on.
         public long? ExpectedRevision { get; set; }
 
+        // Order of this owner's currency saves, see UpdateCharacterStatsRequest.SaveSeq.
+        public long? SaveSeq { get; set; }
+
         private Guid customerGUID;
         private ICharactersRepository charactersRepository;
         private EconomyOptions economyOptions;
@@ -62,7 +65,7 @@ namespace OWSCharacterPersistence.Requests.Characters
 
             try
             {
-                response = await charactersRepository.UpdateCharacterCurrency(customerGUID, CharacterName, Gold, OwnerToken, ExpectedRevision);
+                response = await charactersRepository.UpdateCharacterCurrency(customerGUID, CharacterName, Gold, OwnerToken, ExpectedRevision, SaveSeq > 0 ? SaveSeq : null);
             }
             catch (Exception ex)
             {
