@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -17,6 +18,7 @@ using OWSInstanceLauncher.Services;
 using OWSShared;
 using OWSShared.Interfaces;
 using OWSShared.Options;
+using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using Serilog;
 using Serilog.Core;
@@ -141,6 +143,58 @@ namespace OWSTests.InstanceLauncher
             Assert.True(server.WaitForExit(Timeout));
             Assert.Contains(errors.Events, e => e.RenderMessage().Contains("telling Instance Management")
                 && e.Exception?.GetBaseException() is HttpRequestException { StatusCode: HttpStatusCode.InternalServerError });
+        }
+
+        [Theory]
+        [InlineData("GetZoneInstanceForSpinUp")]
+        [InlineData("ClaimZoneInstanceForSpinUp")]
+        public async Task Dispose_DoesNotStartAServer_FromAnInFlightSpinUp(string heldPath)
+        {
+            ServerLauncherMQListener listener = Listener();
+            _http.HoldPathsEndingWith = heldPath;
+            Task spinUp = SpinUp(listener, 1, FreeUdpPort());
+            await _http.ResponseHeld.Task.WaitAsync(Timeout);
+
+            //Close waits for the handler, so disposal cannot rely on RabbitMQ abandoning callbacks.
+            var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            IModel channel = DispatchProxy.Create<IModel, ClosingChannel>();
+            ((ClosingChannel)channel).CloseAction = () =>
+            {
+                closing.TrySetResult();
+                spinUp.WaitAsync(Timeout).GetAwaiter().GetResult();
+            };
+            typeof(ServerLauncherMQListener).GetField("serverSpinUpChannel", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(listener, channel);
+
+            Task disposal = Task.Run(listener.Dispose);
+            try
+            {
+                //The channel closes after the shutdown snapshot, so the response is still held when that is taken.
+                await closing.Task.WaitAsync(Timeout);
+            }
+            finally
+            {
+                _http.ReleaseHeldResponse.TrySetResult();
+                await Task.WhenAll(spinUp, disposal).WaitAsync(Timeout);
+            }
+
+            Assert.Empty(_processes.GetZoneServerProcesses());
+        }
+
+        public class ClosingChannel : DispatchProxy
+        {
+            public Action CloseAction { get; set; }
+
+            protected override object Invoke(MethodInfo targetMethod, object[] args)
+            {
+                if (targetMethod.Name == nameof(IModel.Close))
+                {
+                    CloseAction();
+                    return null;
+                }
+
+                throw new NotSupportedException(targetMethod.Name);
+            }
         }
 
         [Fact]
@@ -675,6 +729,11 @@ namespace OWSTests.InstanceLauncher
             //Answers ClaimZoneInstanceForSpinUp as for a row that went stale.
             public bool RefuseClaims { get; set; }
 
+            //Requests to this path are answered only once ReleaseHeldResponse completes.
+            public string HoldPathsEndingWith { get; set; }
+            public TaskCompletionSource ResponseHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource ReleaseHeldResponse { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
             public List<string> Calls
             {
                 get
@@ -697,6 +756,12 @@ namespace OWSTests.InstanceLauncher
                 if (FailPathsEndingWith != null && path.EndsWith(FailPathsEndingWith))
                 {
                     throw new HttpRequestException("Instance Management is down.");
+                }
+
+                if (HoldPathsEndingWith != null && path.EndsWith(HoldPathsEndingWith))
+                {
+                    ResponseHeld.TrySetResult();
+                    await ReleaseHeldResponse.Task.WaitAsync(cancellationToken);
                 }
 
                 if (path.EndsWith("ShutDownInstanceLauncher"))
