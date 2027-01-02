@@ -43,6 +43,15 @@ namespace OWSTests.InstanceLauncher
             Assert.Matches(@"(?m)^src/\.env\.rabbitmq\.local\s*$", Repo(".gitignore"));
         }
 
+        //Every service image is built from src/, so an ignored-by-git env file would still be sent to the builder.
+        [Theory]
+        [InlineData(@"\.env\.rabbitmq\.local")]
+        [InlineData(@"\.env\.hetzner-dev")]
+        public void PrivateEnvFilesStayOutOfTheImageBuildContext(string file)
+        {
+            Assert.Matches(@"(?m)^\*\*/" + file + @"\s*$", Source(".dockerignore"));
+        }
+
         [Fact]
         public void LiteHarnessWrapperKeepsThePasswordOffTheCommandLine()
         {

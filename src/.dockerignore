@@ -1,6 +1,8 @@
 **/.classpath
 **/.dockerignore
 **/.env
+**/.env.hetzner-dev
+**/.env.rabbitmq.local
 **/.git
 **/.gitignore
 **/.project

@@ -53,11 +53,14 @@ restart the IDE so it inherits them.
 **Hetzner.** Set both in `.env.hetzner-dev`, the profile's complete env file, along with
 `RABBITMQ_NODE_HOSTNAME` (see [Broker node name](#broker-node-name)).
 
-Compose supplies the same credentials to the broker and container clients. For a
-launcher or API running directly on the host, supply
-`RabbitMQOptions__RabbitMQUserName` and `RabbitMQOptions__RabbitMQPassword` through
-its process environment or .NET user secrets. Compose's env files do not configure
-host .NET processes. Set its broker host to `127.0.0.1` (the appsettings default).
+### Host launchers and APIs
+
+Compose supplies the same credentials to the broker and container clients. Its env files
+do not configure .NET processes running directly on a host. Give those the same values as
+`RabbitMQOptions__RabbitMQUserName` and `RabbitMQOptions__RabbitMQPassword` in the
+process environment, and set the broker host to `127.0.0.1` (the appsettings default).
+
+### Management access
 
 The application user has no management tags and only launcher resource permissions.
 It cannot log into the management UI/API. For routine diagnostics use
@@ -79,9 +82,16 @@ volume. Durable queues and the commands waiting in them stay behind in the old d
 - The Hetzner profile takes it from `RABBITMQ_NODE_HOSTNAME`. Compose refuses to start
   without it. For a new volume, use `ows-rabbitmq` (the value in `.env.hetzner-dev.example`).
   Earlier versions of this profile set no hostname, so an existing broker runs under its
-  container ID. Capture it before recreating, as described below.
+  container ID. To keep a 4.4 broker's database, capture it before recreating, as
+  described below.
 
 ## Existing volumes
+
+**Still on 3.9?** Follow the [3.9 to 4.4 runbook](hetzner-dev.md#rabbitmq-39-to-44) and skip
+the rest of this section. It drains the old broker and starts 4.4 on a fresh volume, which
+creates the application account from your settings.
+
+**Already on a 4.4 volume (`-v4`) with the `dev` account?** Rotate the account in place.
 
 RabbitMQ's bootstrap settings apply only to an empty broker database, as described
 in [RabbitMQ access control](https://www.rabbitmq.com/docs/access-control).

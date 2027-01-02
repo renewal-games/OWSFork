@@ -9,7 +9,7 @@ nav_order: 1
 
 Before launching either Compose stack, [configure RabbitMQ credentials](../hosting/rabbitmq.md#credentials).
 The broker requires a supplied username and unique password; host launchers need
-the same credentials in their process environment or user secrets.
+the same credentials in their [process environment](../hosting/rabbitmq.md#host-launchers-and-apis).
 
 * Command line: put `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` in the gitignored
   `src/.env.rabbitmq.local`. The commands below load it after `src/.env` and need
