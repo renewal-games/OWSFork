@@ -89,6 +89,9 @@ builder.Services.AddPostgresStorage(builder.Configuration);
 container.Register<ICharactersRepository, OWSData.Repositories.Implementations.Postgres.CharactersRepository>(Lifestyle.Transient);
 container.Register<IUsersRepository, OWSData.Repositories.Implementations.Postgres.UsersRepository>(Lifestyle.Transient);
 
+// Guild storage is Postgres-only, like the other server-owned economy writes.
+container.Register<IGuildStorageRepository, OWSData.Repositories.Implementations.Postgres.GuildStorageRepository>(Lifestyle.Transient);
+
 container.Register<IPublicAPIInputValidation, DefaultPublicAPIInputValidation>(Lifestyle.Singleton);
 container.Register<ICustomCharacterDataSelector, DefaultCustomCharacterDataSelector>(Lifestyle.Singleton);
 container.Register<IGetReadOnlyPublicCharacterData, DefaultGetReadOnlyPublicCharacterData>(Lifestyle.Singleton);

@@ -3092,6 +3092,7 @@ namespace OWSData.Repositories.Implementations.Postgres
                     p.Add("@CustomerGUID", customerGUID);
                     p.Add("@GuildGuid", Guid.Parse(guildInfo.GuildInfo.GuildGuid));
 
+                    guildInfo.GuildMembers.Clear();
                     guildInfo.GuildMembers.Add(await Connection.QueryAsync<GuildMemberInfo>("GetGuildMembers",
                    p,
                    commandType: CommandType.StoredProcedure));
