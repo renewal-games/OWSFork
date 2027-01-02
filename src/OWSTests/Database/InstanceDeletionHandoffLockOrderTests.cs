@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using Dapper;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using OWSData.Repositories.Implementations.Postgres;
 using OWSShared.Options;
@@ -58,11 +59,11 @@ namespace OWSTests.Database
 
             Task deleting = deletion == "ShutDownWorldServer"
                 ? Task.Run(() => new InstanceManagementRepository(storage).ShutDownWorldServer(customerGUID, WorldServerID))
-                : Task.Run(() => new CharactersRepository(storage).CleanUpInstances(customerGUID));
+                : Task.Run(() => new CharactersRepository(storage, NullLogger<CharactersRepository>.Instance).CleanUpInstances(customerGUID));
             await WaitUntilWaitingOnLock(connectionString, deleting);
 
             // The handoff's share lock is compatible with the holder's, and it needs nothing the parked deletion holds.
-            Task<bool> handingOff = Task.Run(() => new CharactersRepository(storage).AddCharacterToMapInstanceByCharName(customerGUID, "Joiner", DestinationInstanceID));
+            Task<bool> handingOff = Task.Run(() => new CharactersRepository(storage, NullLogger<CharactersRepository>.Instance).AddCharacterToMapInstanceByCharName(customerGUID, "Joiner", DestinationInstanceID));
             bool handoffFinishedWhileDeletionWaited = await Task.WhenAny(handingOff, Task.Delay(TimeSpan.FromSeconds(10))) == handingOff;
 
             await holding.CommitAsync();
@@ -84,13 +85,42 @@ namespace OWSTests.Database
                 new { CustomerGUID = customerGUID, CharacterID = characterID }));
         }
 
+        [PostgresFact]
+        public async Task ShutDownWorldServer_WaitsForAJoinAddingAnInstance_ThenRemovesIt()
+        {
+            Guid customerGUID = Guid.NewGuid();
+            string connectionString = _databases.ConnectionString(Source);
+            var key = new { CustomerGUID = customerGUID, Destination = DestinationInstanceID, WorldServerID };
+            var storage = Microsoft.Extensions.Options.Options.Create(new StorageOptions { OWSDBBackend = "postgres", OWSDBConnectionString = connectionString });
+
+            // A join that has added an instance and its reservation but not committed: no row lock of the shutdown can see it.
+            await using var join = new NpgsqlConnection(connectionString);
+            await join.OpenAsync();
+            await using var joining = await join.BeginTransactionAsync();
+            await join.ExecuteAsync(OWSData.SQL.PostgresQueries.AcquireMapAllocationLock, key, joining);
+            await join.ExecuteAsync(@"INSERT INTO MapInstances (CustomerGUID, MapInstanceID, WorldServerID, MapID, Port, Status, LastUpdateFromServer)
+                VALUES (@CustomerGUID, @Destination, @WorldServerID, 1, 7777, 1, NOW());
+                INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID) VALUES (@CustomerGUID, 1, @Destination)", key, joining);
+
+            Task deleting = Task.Run(() => new InstanceManagementRepository(storage).ShutDownWorldServer(customerGUID, WorldServerID));
+            await WaitUntilWaitingOnLock(connectionString, deleting);
+            await joining.CommitAsync();
+            await deleting;
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            Assert.Equal(0, await connection.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*)::INT FROM MapInstances WHERE CustomerGUID = @CustomerGUID", key));
+            Assert.Equal(0, await connection.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*)::INT FROM CharOnMapInstance WHERE CustomerGUID = @CustomerGUID", key));
+        }
+
         // Each test class has its own databases and runs its tests one at a time, so only the parked deletion waits here.
         private static async Task WaitUntilWaitingOnLock(string connectionString, Task deleting)
         {
             await using var connection = new NpgsqlConnection(connectionString);
             for (int attempt = 0; attempt < 200; attempt++)
             {
-                Assert.False(deleting.IsCompleted, "The deletion finished while the destination instance was share-locked.");
+                Assert.False(deleting.IsCompleted, "The deletion finished without waiting on the other transaction.");
                 int waiting = await connection.ExecuteScalarAsync<int>(@"SELECT COUNT(*)::INT FROM pg_stat_activity
                     WHERE datname = current_database() AND wait_event_type = 'Lock'");
                 if (waiting >= 1)
@@ -99,7 +129,7 @@ namespace OWSTests.Database
                 }
                 await Task.Delay(50);
             }
-            throw new TimeoutException("The deletion never waited on the destination instance's row lock.");
+            throw new TimeoutException("The deletion never waited on the other transaction's lock.");
         }
     }
 }

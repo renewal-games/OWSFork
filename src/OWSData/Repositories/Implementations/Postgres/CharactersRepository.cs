@@ -270,7 +270,7 @@ namespace OWSData.Repositories.Implementations.Postgres
 
                 // The instance can disappear after the caller's readiness check. The share lock keeps it live through the
                 // handoff writes. Lock order is instance before CharOnMapInstance, the same order ShutDownWorldServer,
-                // ShutDownServerInstance, CleanUpInstances and RemoveUnstartedMapInstance take, so a handoff overlapping
+                // CompleteZoneInstanceShutdown, CleanUpInstances and RemoveUnstartedMapInstance take, so a handoff overlapping
                 // an instance deletion waits on it instead of deadlocking with it.
                 var outputZone = await conn.QuerySingleOrDefaultAsync<Maps>(GenericQueries.GetZoneName + @"
                     AND MI.Status IN (1, 2)

@@ -300,6 +300,13 @@ namespace OWSData.Repositories.Implementations.Postgres
                 parameter.Add("@WorldServerID", worldServerID);
                 parameter.Add("@ServerStatus", 0);
 
+                // Joins add an instance and reserve a character on it while holding this lock, so once it is taken no new
+                // instance can appear on this world between the row locks below and the deletes.
+                await conn.ExecuteAsync(PostgresQueries.AcquireMapAllocationLock,
+                    parameter,
+                    transaction: transaction,
+                    commandType: CommandType.Text);
+
                 // Instances before memberships: a handoff share-locks its destination instance and then rewrites the
                 // character's CharOnMapInstance rows, so deleting the memberships first would deadlock with it.
                 await conn.ExecuteAsync(PostgresQueries.LockMapInstancesForWorldServer,

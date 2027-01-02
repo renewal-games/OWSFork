@@ -59,7 +59,7 @@ namespace OWSTests.Database
             var repository = new CharactersRepository(Microsoft.Extensions.Options.Options.Create(new StorageOptions
             {
                 OWSDBConnectionString = _databases.ConnectionString(source)
-            }));
+            }), Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
             bool valid = !deleteDestination && status is 1 or 2 && !string.IsNullOrWhiteSpace(zoneName);
             // A refused destination is an expected race, reported as false so the caller can fail the join normally.
             Assert.Equal(valid, await repository.AddCharacterToMapInstanceByCharName(customerGUID, "Joiner", instanceID));
