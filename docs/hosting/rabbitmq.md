@@ -82,8 +82,36 @@ volume. Durable queues and the commands waiting in them stay behind in the old d
 - The Hetzner profile takes it from `RABBITMQ_NODE_HOSTNAME`. Compose refuses to start
   without it. For a new volume, use `ows-rabbitmq` (the value in `.env.hetzner-dev.example`).
   Earlier versions of this profile set no hostname, so an existing broker runs under its
-  container ID. To keep a 4.4 broker's database, capture it before recreating, as
-  described below.
+  container ID. Set that value [before updating the checkout](#before-updating-a-hetzner-checkout).
+
+## Before updating a Hetzner checkout
+
+An `.env.hetzner-dev` from before these settings has no `RABBITMQ_NODE_HOSTNAME`, and the
+new Compose file rejects every command without it, even for `database` or `migrations`
+alone. Do this before pulling, whichever cutover comes next. It changes nothing that is
+running. Plain `docker` also works if the new checkout is already in place.
+
+```bash
+broker=$(docker ps -q --filter label=com.docker.compose.project=ows-hetzner-dev --filter label=com.docker.compose.service=messaging)
+docker inspect -f '{{.Config.Hostname}}' "$broker"     # e.g. 3f2a9c1b7d4e
+docker exec "$broker" rabbitmqctl list_users
+```
+
+1. Set `RABBITMQ_NODE_HOSTNAME` in `.env.hetzner-dev` to the hostname printed.
+2. Keep `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` at the **running broker's current**
+   account, `dev` / `test` if it was never changed. Services rebuilt before the broker's own
+   cutover still log in to that broker, so new values would lock them out. Check the pair with
+   `docker exec "$broker" rabbitmqctl authenticate_user <user> <password>`.
+3. Once the new checkout is in place, and before stopping anything, require both of these
+   to succeed (`dc` is the function from the [runbook](hetzner-dev.md#rabbitmq-39-to-44)):
+
+   ```bash
+   dc --profile admin config --quiet
+   test "$(dc config --format json | jq -r '.services.messaging.hostname')" = "$(docker inspect -f '{{.Config.Hostname}}' "$broker")"
+   ```
+
+Until the broker's own cutover or account rotation, name the services and pass `--no-deps`
+on every `up`. A full `up` recreates the broker without draining it.
 
 ## Existing volumes
 
@@ -92,44 +120,35 @@ the rest of this section. It drains the old broker and starts 4.4 on a fresh vol
 creates the application account from your settings.
 
 **Already on a 4.4 volume (`-v4`) with the `dev` account?** Rotate the account in place.
-
 RabbitMQ's bootstrap settings apply only to an empty broker database, as described
-in [RabbitMQ access control](https://www.rabbitmq.com/docs/access-control).
-Recreating a container does **not** rotate the old `dev/test` account or its permissions.
-Do not delete a volume containing queued commands to apply this change.
+in [RabbitMQ access control](https://www.rabbitmq.com/docs/access-control), so
+recreating the container does **not** replace the old account or its permissions.
 
-1. Stop launchers and command publishers. Launcher queues are deleted by the broker after
-   10 minutes without a consumer (`x-expires`), and their pending commands go with them, so
-   finish the migration within that window or expect to re-issue those commands.
-2. **Hetzner only:** before editing `.env.hetzner-dev`, record the running broker's node
-   name and queue state. Use plain `docker`, because `docker compose` stops at the
-   new required variables until the env file is updated:
+Drain first. Keeping the queues does not keep the commands in them useful: a launcher that
+stops also stops its zone servers and deletes its map instances, so a spin-up still queued
+is later acknowledged without starting a zone.
 
-   ```sh
-   C=$(docker ps -q --filter label=com.docker.compose.project=ows-hetzner-dev --filter label=com.docker.compose.service=messaging)
-   docker exec "$C" rabbitmqctl eval 'node().'          # e.g. 'rabbit@3f2a9c1b7d4e'
-   docker exec "$C" rabbitmqctl list_queues name durable messages > rabbitmq-queues-before.txt
-   ```
-
-   Set `RABBITMQ_NODE_HOSTNAME` to the part after `rabbit@` (here `3f2a9c1b7d4e`). The
-   volume may hold other `rabbit@...` directories from earlier recreations. The running
-   node's name is the one that holds the current data.
-3. Set a new application username (different from `dev`) and password in your private
-   environment file (`.env.rabbitmq.local` or `.env.hetzner-dev`). Recreate only the
-   messaging container so it receives those variables, the loopback port bindings and,
-   on Hetzner, the fixed hostname. Keep the existing data volume:
+1. **Hetzner only:** complete [Before updating a Hetzner checkout](#before-updating-a-hetzner-checkout),
+   including the pull and its step 3 checks, while everything is still running.
+2. Follow steps 1 to 3 of the [3.9 to 4.4 runbook](hetzner-dev.md#rabbitmq-39-to-44), which
+   apply to 4.4 as well: block new work, stop the command sources, wait until no message is
+   ready or unacknowledged, stop the launchers while Instance Management is still
+   reachable, and check the database. Then stop Instance Management and recheck both
+   message counts. If either is nonzero, start Instance Management and the launchers again
+   and repeat the drain. Keep the broker's volume; the rest of step 4 is only for 3.9.
+3. In local development, update the checkout now. Set a new application username (different from
+   `dev`) and password in your private environment file (`.env.rabbitmq.local` or
+   `.env.hetzner-dev`). On Hetzner, leave `RABBITMQ_NODE_HOSTNAME` as set in step 1.
+   Recreate only the messaging container, on the same volume:
 
    ```sh
    docker compose <profile -f/--env-file options> up -d --no-deps --force-recreate messaging
    ```
 
-4. **Hetzner only:** before going further, confirm the container reopened the old
-   database. `docker compose exec messaging rabbitmqctl eval 'node().'` must print the
-   node name recorded in step 2. `list_queues name durable messages` must show the same
-   durable queues and message counts as `rabbitmq-queues-before.txt`. Allow for launcher
-   queues that expired as described in step 1. If the node name differs, the container
-   is on an empty database: correct `RABBITMQ_NODE_HOSTNAME` and repeat step 3. The old
-   directory is untouched, so nothing is lost.
+4. Confirm the container reopened the old database: `docker compose exec messaging rabbitmqctl
+   list_users` must still list `dev`. If it lists only the new account, the broker is on an
+   empty database: on Hetzner, correct `RABBITMQ_NODE_HOSTNAME` and repeat step 3. The old
+   directory is untouched.
 5. Create and restrict the new user using the container's supplied environment
    (the following commands use POSIX shell quoting on the host):
 
@@ -139,11 +158,16 @@ Do not delete a volume containing queued commands to apply this change.
    docker compose exec messaging sh -c 'rabbitmqctl set_permissions -p / "$RABBITMQ_DEFAULT_USER" "^ows\.(serverspinup|servershutdown)(\.[0-9]+\.launcher)?$" "^ows\.(serverspinup|servershutdown)(\.[0-9]+\.launcher)?$" "^ows\.(serverspinup|servershutdown)(\.[0-9]+\.launcher)?$"'
    ```
 
-6. Configure all host launchers with the new credentials and recreate container
-   clients. Remove the old account with `docker compose exec messaging rabbitmqctl
+   `list_users` must show it with an empty tag list, and `list_permissions -p /` with only
+   the launcher patterns.
+6. Keep the `dev` account for now. Bring the services back with the runbook's step 5, from
+   the migrations onwards, then its step 6. Give every launcher the
+   [new credentials](#host-launchers-and-apis). With traffic still restricted,
+   `rabbitmqctl list_connections user peer_host` must show no `dev` connection, and a new
+   zone must start and then shut down when idle.
+7. Only then remove the old account with `docker compose exec messaging rabbitmqctl
    delete_user dev`. Review `list_users` and `list_permissions -p /` for other old
-   accounts, including `guest`. Verify the new user has an empty tag list and only
-   the launcher patterns. Resume publishers and launchers and verify spin-up/shutdown.
+   accounts, including `guest`, and reopen traffic.
 
 ## Verification
 
