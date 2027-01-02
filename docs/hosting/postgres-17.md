@@ -30,11 +30,23 @@ docker exec "$live" cat /etc/alpine-release
 docker exec "$live" psql -U postgres -d openworldserver -c '\l+' -c '\du'
 ```
 
-Once the rollback tag exists, pull the Postgres 17 Dockerfile and Compose changes.
+The new Compose file also requires RabbitMQ settings that an older `.env.hetzner-dev` lacks.
+Before pulling, [add them](rabbitmq.md#before-updating-a-hetzner-checkout):
+`RABBITMQ_NODE_HOSTNAME` is the running broker's hostname, and `RABBITMQ_DEFAULT_USER` and
+`RABBITMQ_DEFAULT_PASS` stay at its current account. Change them only in the broker's own
+cutover. If that is already done, they are set; leave them as they are.
+
+Once the rollback tag and these settings exist, pull the Postgres 17 Dockerfile and Compose changes.
 
 ```bash
 git pull --ff-only origin main
+dc --profile admin config --quiet
+broker=$(docker ps -q --filter label=com.docker.compose.project=ows-hetzner-dev --filter label=com.docker.compose.service=messaging)
+test "$(dc config --format json | jq -r '.services.messaging.hostname')" = "$(docker inspect -f '{{.Config.Hostname}}' "$broker")"
 ```
+
+**Stop here if either check fails.** Every later command uses this Compose file, so fix the
+settings while the services are still running, before freezing writers.
 
 **Do not run a full `dc up --build` until `POSTGRES_DATA_VOLUME` points to the
 restored 17 volume and the cutover is verified.** This applies even if you resume
@@ -43,6 +55,7 @@ service on 14 between rehearsal and cutover. The updated checkout would start
 use `dc up -d --no-deps --build <service>`. The checkout also moves the broker to
 RabbitMQ 4.4. Until the [RabbitMQ cutover](hetzner-dev.md#rabbitmq-39-to-44) is done,
 name the services and pass `--no-deps` when restarting them after the database cutover.
+Otherwise Compose recreates the broker without draining it.
 
 Drain game traffic and stop all writers including the
 admin console, external jobs and PIE purge timer. Record which services and

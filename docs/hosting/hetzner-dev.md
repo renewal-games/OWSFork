@@ -61,10 +61,21 @@ cp .env.hetzner-dev.example .env.hetzner-dev
 Edit `.env.hetzner-dev` and set a unique Postgres password. Keep
 `DATABASE_CONNECTION_STRING` in sync with `DATABASE_PASSWORD`.
 
-RabbitMQ uses the existing repo config at `.docker/rabbitmq/rabbitmq.conf`, which
-defaults to `dev` / `test`. The broker ports are bound to `127.0.0.1` on the host
-and are only used internally by OWS services in this profile.
-For an existing 3.9 broker, [drain launcher commands before updating](#rabbitmq-39-to-44).
+Set `RABBITMQ_DEFAULT_USER` and a unique `RABBITMQ_DEFAULT_PASS` in `.env.hetzner-dev`;
+Compose refuses to start without both. The application account has no management tags
+and can access only launcher exchanges and queues. Broker ports are loopback-only
+(Docker Engine 28.0.0 or newer; older engines need a host firewall rule).
+
+Also set `RABBITMQ_NODE_HOSTNAME`, which fixes the broker's node name and so its data
+directory in the volume. Use `ows-rabbitmq` on a new volume.
+
+- **Existing 3.9 broker:** [drain launcher commands before updating](#rabbitmq-39-to-44).
+  4.4 starts on a new volume.
+- **Existing 4.4 broker (`-v4` volume) with the `dev` account:**
+  [drain it and replace the account](rabbitmq.md#existing-volumes).
+
+On an existing stack, do [this check](rabbitmq.md#before-updating-a-hetzner-checkout) before
+pulling. Without `RABBITMQ_NODE_HOSTNAME` every Compose command fails.
 
 Additional env vars for production hardening (set in `.env.hetzner-dev`):
 
@@ -262,9 +273,11 @@ The ten-minute queue expiry does not guarantee delivery.
 
 The same checkout also moves the database to Postgres 17. On a Postgres 14 volume,
 tag the running database image as the [Postgres 17 upgrade](postgres-17.md) describes
-before updating the checkout. The two cutovers can run in either order. Until both are
-done, name the services and pass `--no-deps` on every `up`. Otherwise Compose can
-recreate the database or broker before its own cutover.
+before updating the checkout. The two cutovers can run in either order. If Postgres goes
+first, its runbook pulls this checkout while 3.9 is still running, so the
+[broker settings](rabbitmq.md#before-updating-a-hetzner-checkout) must be in place before
+that pull. Until both are done, name the services and pass `--no-deps` on every `up`.
+Otherwise Compose can recreate the database or broker before its own cutover.
 
 From `src/`, use the current deployment's Compose files and environment. For
 local development substitute your usual Compose command for `dc` below.
@@ -301,6 +314,10 @@ dc exec messaging rabbitmqctl version
    `messaging`. Keep the old revision and volume for rollback. Update the checkout. The new
    volume adds `-v4` to `<project>-rabbitmq-data` (local development uses
    `ows2-messaging-v4`). Check that it is unused before starting the new broker.
+   Set the [broker credentials](rabbitmq.md#credentials) the new Compose files require:
+   a new `RABBITMQ_DEFAULT_USER` (not `dev`) and `RABBITMQ_DEFAULT_PASS`, and on Hetzner
+   `RABBITMQ_NODE_HOSTNAME=ows-rabbitmq`. Replace any values kept for the 3.9 broker. The new
+   volume creates that account on first start.
 5. Run `dc up -d --no-deps messaging`. Check `dc logs messaging` for startup
    errors and verify `dc exec messaging rabbitmq-diagnostics -q server_version`
    reports 4.4.2. Then apply the new checkout's migrations, which `--no-deps` skips on
@@ -325,7 +342,8 @@ dc exec messaging rabbitmqctl version
    dc up -d --no-deps --build owscharacterpersistence owsglobaldata owschat owsparty
    ```
 
-   Update the launchers to the same revision and start them. Verify
+   Update the launchers to the same revision, give them the
+   [new broker credentials](rabbitmq.md#host-launchers-and-apis) and start them. Verify
    `dc exec messaging rabbitmqctl list_queues name consumers` shows exactly one
    consumer per World Server on both `ows.serverspinup.<id>.launcher` and
    `ows.servershutdown.<id>.launcher`. Run
@@ -345,6 +363,11 @@ and 6, expecting version 3.9.0 on its original volume. Skip the deprecated featu
 check, which 3.9 does not have. The app services and launchers stay on the new revision,
 so leave the applied migrations in place.
 
+They also keep the new broker credentials. On Hetzner the new node hostname gives 3.9 an
+empty database on its original volume, and it creates that account there. In local
+development the hostname is unchanged and the volume only has the `dev` account, so
+[add the new one](rabbitmq.md#existing-volumes) (its step 5) before starting the services.
+
 ## Updating The Server
 
 The server should usually follow `origin/main`.
@@ -357,6 +380,11 @@ The server should usually follow `origin/main`.
 >
 > **Still using a RabbitMQ 3.9 broker?** Complete the [RabbitMQ cutover](#rabbitmq-39-to-44) first.
 > A full `up` would replace the broker without draining launcher commands.
+>
+> **Broker on 4.4 still using the `dev` account?** Follow [Existing volumes](rabbitmq.md#existing-volumes)
+> instead of the commands below. Until `RABBITMQ_NODE_HOSTNAME` and both credentials are set, every
+> Compose command on the new checkout stops with an error, including the ones
+> `scripts/hetzner/admin-console.sh` runs.
 
 ```bash
 cd /opt/owsfork/src
@@ -1028,6 +1056,8 @@ Point the local Instance Launcher at:
 
 - RabbitMQ host: `127.0.0.1`
 - RabbitMQ port: `56720`
+- RabbitMQ user and password: the values in the server's `.env.hetzner-dev`, set as
+  [environment variables](rabbitmq.md#host-launchers-and-apis)
 - Instance Management URL: `http://127.0.0.1:18028/`
 - Character Persistence URL: `http://127.0.0.1:18023/`
 - Global Data URL: `http://127.0.0.1:18025/`

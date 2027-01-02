@@ -59,6 +59,8 @@ To hide the SEA row again without tearing anything down, set `OWS_SERVER_SEA_STA
   `.env.hetzner-dev`. The launcher sends it to InstanceManagement (register, zone status,
   shutdown, cleanup), and the **zone servers it spawns** use it for player-shop calls. Without
   it the SEA launcher cannot register or report zones, and shops fail on SEA-hosted zones.
+  It also needs `RabbitMQOptions__RabbitMQUserName` and `RabbitMQOptions__RabbitMQPassword`, the
+  API box's `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS`. They override the VM appsettings.
 
 ## API box config
 

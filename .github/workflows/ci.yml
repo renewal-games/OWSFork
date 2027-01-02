@@ -75,6 +75,8 @@ jobs:
       env:
         OWS_SAMSARA_SERVICE_KEY: test
         APPDATA: /tmp
+        RABBITMQ_DEFAULT_USER: ci-launcher
+        RABBITMQ_DEFAULT_PASS: ci-secret
       run: |
         for platform in windows linux osx; do
           docker compose -f docker-compose.yml -f "docker-compose.override.$platform.yml" config --format json |
@@ -86,6 +88,8 @@ jobs:
       env:
         APPDATA: /tmp
         OWS_SAMSARA_SERVICE_KEY: test
+        RABBITMQ_DEFAULT_USER: ci-launcher
+        RABBITMQ_DEFAULT_PASS: ci-secret
       run: |
         local_config=$(docker compose -f docker-compose.yml -f docker-compose.override.linux.yml config --format json)
         hosted_config=$(docker compose --env-file .env.hetzner-dev.example -f docker-compose.hetzner-dev.yml config --format json)
@@ -96,12 +100,23 @@ jobs:
         jq -e --arg image "$image" '.services.messaging.image == $image and
           .volumes["hetzner-rabbitmq-data"].name == "ows-hetzner-dev-rabbitmq-data-v4"' <<< "$hosted_config"
 
-        broker=$(docker run -d -v "$PWD/.docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" "$image")
+        # Both stacks publish the broker on loopback only and refuse to start without a password.
+        for config in "$local_config" "$hosted_config"; do
+          jq -e '.services.messaging.ports | length == 2 and all(.host_ip == "127.0.0.1")' <<< "$config"
+        done
+        if RABBITMQ_DEFAULT_PASS= docker compose -f docker-compose.yml -f docker-compose.override.linux.yml config --quiet; then exit 1; fi
+        if RABBITMQ_DEFAULT_PASS= docker compose --env-file .env.hetzner-dev.example -f docker-compose.hetzner-dev.yml config --quiet; then exit 1; fi
+
+        broker=$(docker run -d -e RABBITMQ_DEFAULT_USER -e RABBITMQ_DEFAULT_PASS \
+          -v "$PWD/.docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" "$image")
         trap 'docker logs "$broker"; docker rm -fv "$broker"' EXIT
         timeout 90 docker exec --user rabbitmq "$broker" sh -c '
           until rabbitmq-diagnostics -q check_running; do sleep 2; done'
         test "$(docker exec "$broker" rabbitmq-diagnostics -q server_version)" = "$version"
-        docker exec "$broker" rabbitmqctl authenticate_user dev test
+        docker exec "$broker" rabbitmqctl authenticate_user "$RABBITMQ_DEFAULT_USER" "$RABBITMQ_DEFAULT_PASS"
+        # The supplied account is the only one, and it has no management tags.
+        docker exec "$broker" rabbitmqctl -q list_users --formatter json |
+          jq -e '. == [{user: env.RABBITMQ_DEFAULT_USER, tags: []}]'
         docker exec "$broker" rabbitmq-diagnostics check_if_any_deprecated_features_are_used
 
     - name: Setup .NET
