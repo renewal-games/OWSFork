@@ -4,7 +4,8 @@ namespace OWSData.Models.Composites
     {
         // Post-write Characters.EconomyRevision. The zone server resyncs its cached revision from
         // this so shop ops keep passing their optimistic-lock check after heartbeat gold saves.
-        // 0 when the write failed or the backend/DB does not support the revision protocol.
+        // On "stale_revision" and "superseded" nothing was written and this is the current revision. 0 on any other
+        // failure, or when the backend/DB does not support the revision protocol.
         public long NewEconomyRevision { get; set; }
 
         // "" on success. "stale_revision" when the caller supplied an ExpectedRevision that no longer

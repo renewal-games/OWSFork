@@ -25,25 +25,26 @@ namespace OWSTests.CharacterPersistence
             DateTime now = new DateTime(2026, 11, 13, 12, 0, 0, DateTimeKind.Utc);
             var monitor = new RevisionlessSaveMonitor(new LoggerConfiguration().WriteTo.Sink(sink).CreateLogger(), () => now, Interval);
 
-            monitor.Record(RevisionlessSaveMonitor.Inventory, refused: false);
+            monitor.Record(RevisionlessSaveMonitor.Inventory, enforced: false);
             Assert.Single(sink.Events);
             Assert.Equal(LogEventLevel.Warning, sink.Events[0].Level);
             Assert.Equal(1L, Scalar(sink.Events[0], "Count"));
 
             now += TimeSpan.FromMinutes(1);
-            monitor.Record(RevisionlessSaveMonitor.Currency, refused: false);
-            monitor.Record(RevisionlessSaveMonitor.CharacterData, refused: true);
+            monitor.Record(RevisionlessSaveMonitor.Currency, enforced: false);
+            monitor.Record(RevisionlessSaveMonitor.CharacterData, enforced: true);
             Assert.Single(sink.Events);
 
             now += Interval;
-            monitor.Record(RevisionlessSaveMonitor.Inventory, refused: true);
+            monitor.Record(RevisionlessSaveMonitor.Inventory, enforced: true);
             Assert.Equal(2, sink.Events.Count);
             LogEvent summary = sink.Events[1];
             Assert.Equal(3L, Scalar(summary, "Count"));
             Assert.Equal(1L, Scalar(summary, "Inventory"));
             Assert.Equal(1L, Scalar(summary, "Currency"));
             Assert.Equal(1L, Scalar(summary, "CharacterData"));
-            Assert.Equal(2L, Scalar(summary, "Refused"));
+            Assert.Equal(2L, Scalar(summary, "Enforced"));
+            Assert.Equal(1L, Scalar(summary, "NotEnforced"));
             Assert.Equal(4L, monitor.Total);
         }
 
@@ -54,12 +55,12 @@ namespace OWSTests.CharacterPersistence
             DateTime now = new DateTime(2026, 11, 13, 12, 0, 0, DateTimeKind.Utc);
             var monitor = new RevisionlessSaveMonitor(new LoggerConfiguration().WriteTo.Sink(sink).CreateLogger(), () => now, Interval);
 
-            monitor.Record(RevisionlessSaveMonitor.Inventory, refused: false);
+            monitor.Record(RevisionlessSaveMonitor.Inventory, enforced: false);
             Assert.Single(sink.Events);
 
             // A legacy autosave inside the throttle window, then only saves that carry a revision.
             now += TimeSpan.FromMinutes(1);
-            monitor.Record(RevisionlessSaveMonitor.Currency, refused: false);
+            monitor.Record(RevisionlessSaveMonitor.Currency, enforced: false);
             monitor.RecordWithRevision();
 
             now += TimeSpan.FromMinutes(1);
@@ -121,9 +122,9 @@ namespace OWSTests.CharacterPersistence
             var worker = new RevisionlessSaveFlushWorker(monitor);
             await worker.StartAsync(CancellationToken.None);
 
-            monitor.Record(RevisionlessSaveMonitor.Inventory, refused: false);
+            monitor.Record(RevisionlessSaveMonitor.Inventory, enforced: false);
             now += TimeSpan.FromMinutes(1);
-            monitor.Record(RevisionlessSaveMonitor.CharacterData, refused: false);
+            monitor.Record(RevisionlessSaveMonitor.CharacterData, enforced: false);
             Assert.Single(sink.Events);
 
             await worker.StopAsync(CancellationToken.None);

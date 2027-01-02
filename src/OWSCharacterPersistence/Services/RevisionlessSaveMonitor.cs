@@ -4,8 +4,9 @@ using Serilog;
 namespace OWSCharacterPersistence.Services
 {
     /// <summary>
-    /// Counts bag and wallet saves by whether they carry ExpectedRevision. With
-    /// EconomyOptions.RequireExpectedRevision off, each one without it is written last-write-wins and can put back
+    /// Counts submitted bag and wallet saves by whether they carry ExpectedRevision, before the repository decides
+    /// what happens to them (one can still be superseded by a newer SaveSeq or fail the owner check). With
+    /// EconomyOptions.RequireExpectedRevision off, one without it is stored last-write-wins and can put back
     /// items or gold a shop transaction just took (docs/mvp-hardening-spec.md item 2). The flag can only go on once
     /// the zone server stops sending them, so this makes that visible: the first revision-less save logs at once,
     /// then every interval one summary of the window. A window with revision-less saves logs the
@@ -39,7 +40,7 @@ namespace OWSCharacterPersistence.Services
         private long inventory;
         private long currency;
         private long characterData;
-        private long refused;
+        private long enforced;
         private long withRevision;
 
         // logger null = the process-wide Serilog logger, resolved when a line is written so the one Program
@@ -66,8 +67,9 @@ namespace OWSCharacterPersistence.Services
         }
 
         // A save that omitted ExpectedRevision. save is one of Inventory, Currency or CharacterData.
-        // refused = RequireExpectedRevision was on, so the save was answered revision_required instead of written.
-        public void Record(string save, bool refused)
+        // enforced = RequireExpectedRevision was on when it arrived. This is not the outcome: it is counted before the
+        // repository runs.
+        public void Record(string save, bool enforced)
         {
             Summary summary;
             lock (gate)
@@ -79,7 +81,7 @@ namespace OWSCharacterPersistence.Services
                     case Currency: currency++; break;
                     default: characterData++; break;
                 }
-                if (refused) this.refused++;
+                if (enforced) this.enforced++;
 
                 DateTime now = utcNow();
                 windowStartUtc ??= now;
@@ -142,10 +144,10 @@ namespace OWSCharacterPersistence.Services
                 Inventory = inventory,
                 Currency = currency,
                 CharacterData = characterData,
-                Refused = refused,
+                Enforced = enforced,
                 WithRevision = withRevision
             };
-            inventory = currency = characterData = refused = withRevision = 0;
+            inventory = currency = characterData = enforced = withRevision = 0;
             windowStartUtc = now;
             return summary;
         }
@@ -157,16 +159,16 @@ namespace OWSCharacterPersistence.Services
             if (count > 0)
             {
                 log.Warning(
-                    "economy_revisionless_saves {Count} in {WindowSeconds:0}s (inventory {Inventory}, currency {Currency}, characterData {CharacterData}), " +
-                    "{Refused} refused as revision_required; {WithRevision} saves carried ExpectedRevision. The unrefused ones were written " +
-                    "last-write-wins and can overwrite a committed shop transaction; RequireExpectedRevision can go on once every zone server " +
-                    "sends ExpectedRevision (docs/mvp-hardening-spec.md item 2).",
-                    count, s.WindowSeconds, s.Inventory, s.Currency, s.CharacterData, s.Refused, s.WithRevision);
+                    "economy_revisionless_saves {Count} revision-less submissions received in {WindowSeconds:0}s (inventory {Inventory}, " +
+                    "currency {Currency}, characterData {CharacterData}): {Enforced} with RequireExpectedRevision on, {NotEnforced} with it off; " +
+                    "{WithRevision} submissions carried ExpectedRevision. With it off, such a save can overwrite a committed shop transaction. " +
+                    "Before turning it on, see docs/mvp-hardening-spec.md item 2.",
+                    count, s.WindowSeconds, s.Inventory, s.Currency, s.CharacterData, s.Enforced, count - s.Enforced, s.WithRevision);
             }
             else
             {
                 log.Information(
-                    "economy_revision_saves_ok {WithRevision} saves carried ExpectedRevision in {WindowSeconds:0}s and none omitted it.",
+                    "economy_revision_saves_ok {WithRevision} submissions carried ExpectedRevision in {WindowSeconds:0}s and none omitted it.",
                     s.WithRevision, s.WindowSeconds);
             }
         }
@@ -177,7 +179,7 @@ namespace OWSCharacterPersistence.Services
             public long Inventory;
             public long Currency;
             public long CharacterData;
-            public long Refused;
+            public long Enforced;
             public long WithRevision;
         }
     }

@@ -65,6 +65,32 @@ namespace OWSTests.Database
         }
 
         [PostgresFact]
+        public async Task StaleNumberedWallet_IsRefusedWithoutUsingUpItsSaveSeq()
+        {
+            Scenario s = await BuyAndDeliverOneSword();
+
+            // SaveSeq orders saves against each other, not against the shop commit: the stale wallet is the newest
+            // save, so only its revision can refuse it.
+            UpdateCharacterCurrencyResponse stale = await Currency(s, BuyerStartingGold, StartingRevision, new EconomyOptions(), saveSeq: 7).Handle();
+            Assert.False(stale.Success);
+            Assert.Equal("stale_revision", stale.ReasonCode);
+            Assert.Equal(BuyerGoldAfterPurchase, await Gold(s));
+
+            // The corrected wallet goes out again under the same number and is stored, not "superseded".
+            UpdateCharacterCurrencyResponse resent = await Currency(s, stale.AuthoritativeGold, stale.NewEconomyRevision, new EconomyOptions(), saveSeq: 7).Handle();
+            Assert.True(resent.Success);
+            Assert.Equal("", resent.ReasonCode);
+            Assert.Equal(s.RevisionAfterDelivery + 1, resent.NewEconomyRevision);
+
+            // An older number with an old revision is superseded, which stays a success: a newer wallet is stored.
+            UpdateCharacterCurrencyResponse older = await Currency(s, BuyerStartingGold, StartingRevision, new EconomyOptions(), saveSeq: 6).Handle();
+            Assert.True(older.Success);
+            Assert.Equal("superseded", older.ReasonCode);
+            Assert.Equal(BuyerGoldAfterPurchase, await Gold(s));
+            Assert.Equal(resent.NewEconomyRevision, await Revision(s));
+        }
+
+        [PostgresFact]
         public async Task SavesWithoutARevision_AreCounted()
         {
             Scenario s = await BuyAndDeliverOneSword();
@@ -154,7 +180,7 @@ namespace OWSTests.Database
             new(Microsoft.Extensions.Options.Options.Create(new StorageOptions
             {
                 OWSDBBackend = "postgres", OWSDBConnectionString = _databases.ConnectionString(SchemaSource.Migrated)
-            }));
+            }), Microsoft.Extensions.Logging.Abstractions.NullLogger<CharactersRepository>.Instance);
 
         private UpdateCharacterInventoryRequest Inventory(Scenario s, List<UpdateCharacterInventory> bag, long? expectedRevision,
             EconomyOptions options, RevisionlessSaveMonitor monitor = null)
@@ -166,9 +192,9 @@ namespace OWSTests.Database
         }
 
         private UpdateCharacterCurrencyRequest Currency(Scenario s, int gold, long? expectedRevision,
-            EconomyOptions options, RevisionlessSaveMonitor monitor = null)
+            EconomyOptions options, RevisionlessSaveMonitor monitor = null, long? saveSeq = null)
         {
-            var request = new UpdateCharacterCurrencyRequest { CharacterName = s.BuyerName, Gold = gold, ExpectedRevision = expectedRevision };
+            var request = new UpdateCharacterCurrencyRequest { CharacterName = s.BuyerName, Gold = gold, ExpectedRevision = expectedRevision, SaveSeq = saveSeq };
             request.SetData(Characters(), new HeaderCustomerGUID { CustomerGUID = s.CustomerGUID }, options,
                 monitor ?? new RevisionlessSaveMonitor(Serilog.Core.Logger.None));
             return request;
