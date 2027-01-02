@@ -32,7 +32,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
 
         private IDbConnection Connection => new SqlConnection(_storageOptions.Value.OWSDBConnectionString);
 
-        public async Task AddCharacterToMapInstanceByCharName(Guid customerGUID, string characterName, int mapInstanceID)
+        public async Task<bool> AddCharacterToMapInstanceByCharName(Guid customerGUID, string characterName, int mapInstanceID)
         {
             IDbConnection conn = Connection;
             conn.Open();
@@ -70,6 +70,7 @@ namespace OWSData.Repositories.Implementations.MSSQL
                         commandType: CommandType.Text);
                 }
                 transaction.Commit();
+                return true;
             }
             catch
             {

@@ -141,6 +141,7 @@ namespace OWSTests.Database
                     SELECT CustomerGUID, CharacterID, @Destination FROM Characters WHERE CustomerGUID = @CustomerGUID",
                     new { CustomerGUID = customerGUID, Destination = destination });
             }
+            await LiveMapInstanceSeed.SeedAsync(_databases.ConnectionString(source), customerGUID, destination);
 
             UpdateCharacterDataResponse beforeHandoff = await Request(source, customerGUID, NewQuests("Quest.Second"), NewInventory(), NewStats(), OwningZone).Handle();
 
@@ -148,7 +149,7 @@ namespace OWSTests.Database
             Assert.Equal("", beforeHandoff.ErrorMessage ?? "");
             Assert.Equal(7, await Stat(source, customerGUID));
 
-            await Characters(source).AddCharacterToMapInstanceByCharName(customerGUID, CharName, destination);
+            Assert.True(await Characters(source).AddCharacterToMapInstanceByCharName(customerGUID, CharName, destination));
             var laterStats = new List<UpdateCharacterStats> { new() { StatIdentifier = "BaseLevel", Value = 9 } };
 
             SuccessAndErrorMessage afterHandoff = await Request(source, customerGUID, NewQuests("Quest.Third"), NewInventory(), laterStats, OwningZone).Handle();

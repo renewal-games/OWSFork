@@ -121,7 +121,12 @@ namespace OWSInstanceManagement.Requests.Instance
                 return await ReleaseReservationAndReturnFailure(joinMapByCharacterName, "GetServerToConnectTo: Zone server did not become ready before the timeout.");
             }
 
-            await charactersRepository.AddCharacterToMapInstanceByCharName(CustomerGUID, CharacterName, joinMapByCharacterName.MapInstanceID);
+            //A shutdown can delete the instance between the last readiness poll and the handoff. The join then fails like
+            //a timeout: the destination reservation goes and the character keeps its source zone, so the client can retry.
+            if (!await charactersRepository.AddCharacterToMapInstanceByCharName(CustomerGUID, CharacterName, joinMapByCharacterName.MapInstanceID))
+            {
+                return await ReleaseReservationAndReturnFailure(joinMapByCharacterName, "GetServerToConnectTo: The zone server stopped accepting players before the character joined it.");
+            }
 
             Output = joinMapByCharacterName;
             return new OkObjectResult(Output);

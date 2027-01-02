@@ -183,6 +183,7 @@ namespace OWSTests.Database
             Restored character = await SeedLoggedOutCharacter("Reserved" + kind);
             int destination = MapInstanceID + 1;
             await using var live = new NpgsqlConnection(LiveConnectionString);
+            await LiveMapInstanceSeed.SeedAsync(LiveConnectionString, character.CustomerGUID, destination);
             await live.ExecuteAsync(@"INSERT INTO CharOnMapInstance (CustomerGUID, CharacterID, MapInstanceID)
                 VALUES (@CustomerGUID, @CharacterID, @MapInstanceID), (@CustomerGUID, @CharacterID, @Destination)",
                 new { character.CustomerGUID, character.CharacterID, MapInstanceID, Destination = destination });
@@ -192,7 +193,7 @@ namespace OWSTests.Database
             string saved = await StoredValue(kind, character);
             Assert.NotEqual(before, saved);
 
-            await Characters().AddCharacterToMapInstanceByCharName(character.CustomerGUID, character.Name, destination);
+            Assert.True(await Characters().AddCharacterToMapInstanceByCharName(character.CustomerGUID, character.Name, destination));
             await live.ExecuteAsync(@"UPDATE CharStats SET Value = @BackupLevel WHERE CustomerGUID = @CustomerGUID
                 AND CharacterID = @CharacterID AND StatIdentifier = 'BaseLevel';
                 UPDATE CharQuests SET QuestJournalTagContainer = @BackupValue WHERE CustomerGUID = @CustomerGUID
